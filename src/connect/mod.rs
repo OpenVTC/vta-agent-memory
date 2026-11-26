@@ -10,3 +10,4 @@
 
 pub mod host;
 pub mod keys;
+pub mod pairing;
