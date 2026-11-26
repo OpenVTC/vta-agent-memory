@@ -13,6 +13,7 @@
 pub mod authorship;
 pub mod bundle;
 pub mod config;
+pub mod connect;
 pub mod enrol;
 pub mod fence;
 pub mod lazy;
