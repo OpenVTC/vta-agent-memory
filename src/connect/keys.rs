@@ -56,6 +56,10 @@ pub struct PendingPairing {
     /// Session store coordinates, so the rest of the pairing opens exactly what was minted.
     pub session_key: String,
     pub sessions_dir: PathBuf,
+    /// When the owner's grant first let the agent in (seconds since the epoch). The session store has rotated off
+    /// `K_t` by then, so a pairing with this set is not started over without `--force`. Absent until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authenticated_at: Option<u64>,
 }
 
 impl PendingPairing {
@@ -78,6 +82,7 @@ impl PendingPairing {
             link_exp,
             requested,
             sessions_dir,
+            authenticated_at: None,
         }
     }
 

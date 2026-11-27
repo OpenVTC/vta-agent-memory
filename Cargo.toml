@@ -55,7 +55,7 @@ vti-secrets = { version = "0.44", default-features = false, features = ["onboard
 
 rmcp = { version = "3", features = ["server", "transport-io", "macros", "schemars"] }
 schemars = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
@@ -71,12 +71,16 @@ toml = "1.1"
 # render mints a fresh random nonce from the OS RNG — never a time seed.
 # Already in the graph transitively; named here because we call it directly.
 getrandom = "0.4"
+# The pairing link as a terminal QR code (`pair`). Text rendering only: no image backend.
+qrcode = { version = "0.14", default-features = false }
 # A sealed room record's body arrives base64url (`rooms/keys/read`), and is
 # verified here, so it is decoded here (#34). Already in the graph.
 base64 = "0.23"
 
 [dev-dependencies]
 tempfile = "3"
+# Decodes the terminal QR code back to the link, so the code `pair` prints is checked by a reader, not by its encoder.
+rqrr = "0.9"
 # `test-loopback` answers the Trust-Task surface in-process, so the integration
 # tests exercise the real payloads `memory_{put,list,delete}` build without a
 # VTA, a mediator, or a socket. Additive and zero-cost outside tests.

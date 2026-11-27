@@ -89,6 +89,39 @@ enum Command {
     /// somebody has executed the grant `init` printed.
     Connect,
 
+    /// Pair this machine's agent with your Keyring phone: print a link and a
+    /// QR code for the phone to scan, then wait for your approval there. Only
+    /// your own VTA is contacted: the configured one, or the one you type.
+    Pair {
+        /// Your VTA's DID. Needed only when this machine has no config yet;
+        /// you are asked to type it again to confirm.
+        #[arg(long, value_name = "DID")]
+        vta_did: Option<String>,
+        /// A memory capability to ask for (`memory-read`, `memory-write`),
+        /// shown on the phone as a starting choice. Repeatable.
+        #[arg(long = "capability", value_name = "NAME")]
+        capabilities: Vec<String>,
+        /// A purpose to ask for (`personalisation`, `taskExecution`). Repeatable.
+        #[arg(long = "purpose", value_name = "NAME")]
+        purposes: Vec<String>,
+        /// How long the link stays valid, in seconds (at most 300).
+        #[arg(long, default_value_t = vta_agent_memory::connect::pairing::MAX_LINK_LIFETIME_SECS)]
+        lifetime: u64,
+        /// Mediator DID, for a VTA whose DID document does not advertise one.
+        #[arg(long, value_name = "DID")]
+        mediator_did: Option<String>,
+        /// REST URL, likewise.
+        #[arg(long)]
+        url: Option<String>,
+        /// The terminal has a light background (the QR code is drawn the
+        /// other way round).
+        #[arg(long)]
+        light_terminal: bool,
+        /// Replace a pairing still under way.
+        #[arg(long)]
+        force: bool,
+    },
+
     /// Do both phases at once, using a `pnm` login on *this* machine to make
     /// the grant itself. Convenient, but needs an operator credential here —
     /// prefer `init` + `connect` otherwise.
@@ -294,6 +327,29 @@ async fn main() -> anyhow::Result<()> {
             .await?;
             print_setup_outcome(&outcome);
             Ok(())
+        }
+        Command::Pair {
+            vta_did,
+            capabilities,
+            purposes,
+            lifetime,
+            mediator_did,
+            url,
+            light_terminal,
+            force,
+        } => {
+            pair(PairCommand {
+                config_path,
+                vta_did,
+                capabilities,
+                purposes,
+                lifetime,
+                mediator_did,
+                url,
+                light_terminal,
+                force,
+            })
+            .await
         }
         Command::Setup {
             vta,
@@ -925,6 +981,114 @@ fn truncate_at_char_boundary(s: &str, max: usize) -> &str {
 /// Phase-1 output. The grant command is the deliverable — it is meant to be
 /// copied into a ticket or a chat message and run by somebody else, so it is
 /// printed on its own line, unadorned and unwrapped.
+struct PairCommand {
+    config_path: PathBuf,
+    vta_did: Option<String>,
+    capabilities: Vec<String>,
+    purposes: Vec<String>,
+    lifetime: u64,
+    mediator_did: Option<String>,
+    url: Option<String>,
+    light_terminal: bool,
+    force: bool,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// `pair`: start a pairing, show its link, and wait for the owner's grant at the pinned VTA.
+async fn pair(c: PairCommand) -> anyhow::Result<()> {
+    use vta_agent_memory::connect::keys::{PendingPairing, RequestedScope};
+    use vta_agent_memory::connect::pair;
+
+    let configured = pair::configured_vta(&c.config_path)?;
+    let confirmed = match (&configured, &c.vta_did) {
+        (None, Some(_)) => {
+            eprint!("Type your VTA's DID again to confirm: ");
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line)?;
+            Some(line)
+        }
+        _ => None,
+    };
+    let vta_did = pair::pinned_vta(
+        configured.as_deref(),
+        c.vta_did.as_deref(),
+        confirmed.as_deref(),
+    )?;
+    let requested =
+        (!c.capabilities.is_empty() || !c.purposes.is_empty()).then_some(RequestedScope {
+            capabilities: c.capabilities,
+            purposes: c.purposes,
+        });
+    let started = pair::begin(
+        pair::PairArgs {
+            vta_did,
+            requested,
+            lifetime_secs: c.lifetime,
+            config_path: c.config_path.clone(),
+            force: c.force,
+        },
+        unix_now(),
+        vta_agent_memory::enrol::sessions_dir()?,
+    )?;
+    let pending = started.pending;
+    println!("Scan this with Keyring on your phone, or open the link there:\n");
+    println!("{}", pair::terminal_qr(&started.link, !c.light_terminal)?);
+    println!("  {}\n", started.link);
+    println!("  vta         {}", pending.pinned_vta_did);
+    println!("  temp DID    {}", pending.ephemeral_did);
+    println!(
+        "\nWaiting for your approval on the phone. The link works for {} s.",
+        c.lifetime
+    );
+
+    let onboarding = vti_secrets::onboarding::IntegrationOnboarding::with_default_backend(
+        vta_agent_memory::enrol::SERVICE_NAME,
+        pending.sessions_dir.clone(),
+        pending.session_key.clone(),
+    );
+    let client = pair::wait_for_grant(
+        &pending,
+        unix_now,
+        || async {
+            onboarding
+                .connect(c.url.as_deref(), c.mediator_did.as_deref())
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        },
+        || tokio::time::sleep(std::time::Duration::from_secs(3)),
+    )
+    .await?;
+    // Close the socket before anything can fail: the mediator allows one per DID.
+    client.shutdown().await;
+
+    let session = vta_sdk::session::SessionStore::new(
+        vta_agent_memory::enrol::SERVICE_NAME,
+        pending.sessions_dir.clone(),
+    )
+    .loaded_session(&pending.session_key)
+    .ok_or_else(|| anyhow::anyhow!("signed in, but the session store has no record of it"))?;
+    pair::check_signed_in(&pending, session.vta_did.as_deref(), &session.client_did)?;
+
+    let pending_path = PendingPairing::path_beside(&c.config_path);
+    let granted = PendingPairing {
+        authenticated_at: Some(unix_now()),
+        ..pending
+    };
+    granted.save(&pending_path)?;
+    println!(
+        "\nApproved. This agent now signs in as {}",
+        session.client_did
+    );
+    println!("(the temporary DID above no longer authenticates).");
+    Ok(())
+}
+
 fn print_pending(p: &vta_agent_memory::enrol::PendingEnrolment) {
     println!("This machine minted a temporary identity and needs it authorized.\n");
     println!("  temp DID    {}", p.ephemeral_did);
