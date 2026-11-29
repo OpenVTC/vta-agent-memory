@@ -412,3 +412,213 @@ async fn an_introduction_of_another_payload_major_is_refused_after_its_proof() {
         Handled::Introduced(_)
     ));
 }
+
+// --- the VDC grant over the chat (plan §11 Q7(b), option A; persona rule 1a) ---------------------------------------
+
+/// The generator's pinned seed for `agentDid` (SHA-256 of "keyring agent-connect vectors 1: agentDid"), so the owner
+/// here is the very agent `vdc.json`'s grant is issued to.
+const VDC_AGENT_SEED_HEX: &str = "2e300a2408279dc78cb144e112d487702331be147d7967296288bb49ecd02491";
+
+fn vdc_vectors() -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/agent-connect/vdc.json");
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+fn vdc_agent_key(v: &Value) -> HolderKey {
+    let seed: Vec<u8> = (0..32)
+        .map(|i| u8::from_str_radix(&VDC_AGENT_SEED_HEX[2 * i..2 * i + 2], 16).unwrap())
+        .collect();
+    let private = multibase::encode(multibase::Base::Base58Btc, &seed);
+    HolderKey::from_did_key(v["agentDid"].as_str().unwrap(), &private).unwrap()
+}
+
+struct VdcFixture {
+    _dir: tempfile::TempDir,
+    owner: Owner,
+    chat: HolderKey,
+    agent_did: String,
+    now: DateTime<Utc>,
+}
+
+/// An owner that is `vdc.json`'s agent, holding its key, introduced (by a granter this test holds) to a chat identity
+/// this test holds and to `persona` as the owner's persona, at the introduction vectors' VTA.
+async fn vdc_owner(persona: &str) -> VdcFixture {
+    let v = vdc_vectors();
+    let agent = vdc_agent_key(&v);
+    let agent_did = v["agentDid"].as_str().unwrap().to_string();
+    let (granter_did, granter_private) = common::did_key();
+    let granter = HolderKey::from_did_key(&granter_did, &granter_private).unwrap();
+    let (chat_did, chat_private) = common::did_key();
+    let chat = HolderKey::from_did_key(&chat_did, &chat_private).unwrap();
+    let now = at("2026-11-20T11:01:00Z");
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    SeenIds::open(
+        vta_agent_memory::connect::seen::path_beside(&config),
+        DateTime::UNIX_EPOCH,
+    )
+    .unwrap();
+    save_granter(
+        &config,
+        &Granter {
+            did: granter_did.clone(),
+            source: GranterSource::DeclaredByHand,
+        },
+    )
+    .unwrap();
+    let vta = intro()["valid"][0]["receiver"]["vtaDid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut doc = intro()["valid"][0]["document"].clone();
+    doc.as_object_mut().unwrap().remove("proof");
+    doc["issuer"] = json!(granter_did);
+    doc["recipient"] = json!(agent_did);
+    doc["id"] = json!("urn:uuid:00000000-0000-4000-8000-000000000901");
+    doc["issuedAt"] = json!("2026-11-20T11:00:30Z");
+    doc["payload"]["chatDid"] = json!(chat_did);
+    doc["payload"]["ownerPersonaDid"] = json!(persona);
+    doc["payload"]["vtaDid"] = json!(vta);
+    vta_sdk::trust_task_sign::sign_object_for_assertion(&mut doc, &granter)
+        .await
+        .unwrap();
+    let mut owner = Owner::open(&config, &agent_did, &vta, DateTime::UNIX_EPOCH)
+        .unwrap()
+        .with_agent_key(agent);
+    assert!(matches!(
+        owner.handle(&wrap(&doc), now).await.unwrap(),
+        Handled::Introduced(_)
+    ));
+    VdcFixture {
+        _dir: dir,
+        owner,
+        chat,
+        agent_did,
+        now,
+    }
+}
+
+/// `grant` in a `vdc-grant` envelope from the fixture's chat identity, as Keyring's carrier sends it.
+async fn grant_message(f: &VdcFixture, grant: &Value, n: u32) -> String {
+    let doc = sign(
+        &f.chat,
+        types::VDC_GRANT,
+        &format!("urn:uuid:00000000-0000-4000-8000-{n:012}"),
+        &f.agent_did,
+        f.now - Duration::seconds(15),
+        json!({ "vdc": grant }).as_object().unwrap().clone(),
+    )
+    .await
+    .unwrap();
+    json!({ "id": doc["id"], "type": doc["type"], "from": f.chat.holder_did(), "to": [f.agent_did], "body": doc })
+        .to_string()
+}
+
+#[tokio::test]
+async fn the_vectors_grant_is_accepted_and_its_acceptance_queued_for_chat_did_only() {
+    use vta_agent_memory::connect::mediator::InboundSink;
+    use vta_agent_memory::connect::owner::VdcOutcome;
+    let v = vdc_vectors();
+    let mut f = vdc_owner(v["ownerPersonaDid"].as_str().unwrap()).await;
+    let msg = grant_message(&f, &v["grant"], 902).await;
+    let handled = f.owner.handle(&msg, f.now).await.unwrap();
+    assert!(
+        matches!(&handled, Handled::Vdc(e, VdcOutcome::Accepted) if e.kind == types::VDC_GRANT),
+        "{handled:?}"
+    );
+    let out = f.owner.take_outgoing();
+    assert_eq!(out.len(), 1);
+    let chat_did = f.chat.holder_did().to_string();
+    assert_eq!(out[0].recipient, chat_did, "to chatDid and no one else");
+    assert_eq!(out[0].msg_type, types::VDC_ACCEPTANCE);
+    // Keyring's side: the envelope verifies by its rules, and the acceptance it carries is the vectors' acceptance in
+    // every member but its proof, and checks against the grant.
+    let mut keyring_seen = SeenIds::in_memory(DateTime::UNIX_EPOCH);
+    let at_keyring = vta_agent_memory::connect::envelope::verify(
+        &out[0].body,
+        &vta_agent_memory::connect::envelope::Expect {
+            receiver: &chat_did,
+            issuer: &f.agent_did,
+            now: f.now,
+        },
+        &mut keyring_seen,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let acceptance = at_keyring.payload["vdc"].clone();
+    let without_proof = |a: &Value| {
+        let mut a = a.clone();
+        a.as_object_mut().unwrap().remove("proof");
+        a
+    };
+    assert_eq!(without_proof(&acceptance), without_proof(&v["acceptance"]));
+    assert_eq!(
+        vta_agent_memory::connect::vdc::check_acceptance(
+            &acceptance,
+            &v["grant"],
+            v["ownerPersonaDid"].as_str().unwrap(),
+            &f.agent_did,
+            &vta_sdk::trust_task_proof::TrustTaskVmResolver::did_key_only(),
+        )
+        .await
+        .unwrap(),
+        Ok(())
+    );
+    assert!(f.owner.take_outgoing().is_empty(), "taken once");
+}
+
+#[tokio::test]
+async fn a_grant_from_a_persona_off_the_vtas_host_is_kept_but_not_accepted() {
+    use vta_agent_memory::connect::mediator::InboundSink;
+    use vta_agent_memory::connect::owner::VdcOutcome;
+    let v = vdc_vectors();
+    // The introduction vectors' persona is published at persona.example.org; their VTA at vta.example.org.
+    let mut f = vdc_owner("did:webvh:QmPersona:persona.example.org").await;
+    let msg = grant_message(&f, &v["grant"], 903).await;
+    match f.owner.handle(&msg, f.now).await.unwrap() {
+        Handled::Vdc(e, VdcOutcome::PersonaNotResolved(words)) => {
+            assert_eq!(e.kind, types::VDC_GRANT, "the line is kept");
+            assert!(words.contains("persona.example.org"), "{words}");
+            assert!(words.contains("vta.example.org"), "{words}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(f.owner.take_outgoing().is_empty(), "nothing is sent");
+}
+
+#[tokio::test]
+async fn a_grant_that_breaks_a_vdc_rule_is_refused_by_its_name_and_nothing_is_sent() {
+    use vta_agent_memory::connect::mediator::InboundSink;
+    use vta_agent_memory::connect::owner::VdcOutcome;
+    let v = vdc_vectors();
+    let mut f = vdc_owner(v["ownerPersonaDid"].as_str().unwrap()).await;
+    let case = v["refuse"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["role"] == "grant" && c["reason"] == "wrong-subject")
+        .expect("the vectors' grant to another agent");
+    let msg = grant_message(&f, &case["credential"], 904).await;
+    assert!(matches!(
+        f.owner.handle(&msg, f.now).await.unwrap(),
+        Handled::Vdc(_, VdcOutcome::Refused(code)) if code == "wrong-subject"
+    ));
+    assert!(f.owner.take_outgoing().is_empty());
+}
+
+#[tokio::test]
+async fn a_grant_whose_proof_names_another_did_is_refused_before_anything_is_resolved() {
+    use vta_agent_memory::connect::mediator::InboundSink;
+    use vta_agent_memory::connect::owner::VdcOutcome;
+    let v = vdc_vectors();
+    let mut f = vdc_owner(v["ownerPersonaDid"].as_str().unwrap()).await;
+    let mut grant = v["grant"].clone();
+    grant["proof"]["verificationMethod"] = json!("did:webvh:QmOther:other.example#key-0");
+    let msg = grant_message(&f, &grant, 905).await;
+    assert!(matches!(
+        f.owner.handle(&msg, f.now).await.unwrap(),
+        Handled::Vdc(_, VdcOutcome::Refused(code)) if code == "grant-proof"
+    ));
+    assert!(f.owner.take_outgoing().is_empty());
+}

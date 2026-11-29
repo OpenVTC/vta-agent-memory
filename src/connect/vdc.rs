@@ -195,6 +195,23 @@ pub fn same_digest(a: &str, b: &str) -> bool {
 /// does, so both sides give the same reason for the same credential (`vdc.json`'s two-defect case pins it). It is safe
 /// because every check before the proof only refuses: `Ok` is reached only after the proof verifies as the issuer. A
 /// change that returns `Ok` early, or keeps a value read before the proof, breaks that.
+/// Whether every proof on `doc` names a `verificationMethod` of `signer` itself: the DID before its `#` is `signer`,
+/// exactly. Checked before a proof is verified, so verifying never resolves a DID other than the one the credential
+/// must be signed by; a document with no proof answers no.
+pub fn signed_by(doc: &Value, signer: &str) -> bool {
+    let names_signer = |proof: &Value| {
+        proof
+            .get("verificationMethod")
+            .and_then(Value::as_str)
+            .is_some_and(|vm| vm.split_once('#').map_or(vm, |(did, _)| did) == signer)
+    };
+    match doc.get("proof") {
+        Some(Value::Array(proofs)) => !proofs.is_empty() && proofs.iter().all(names_signer),
+        Some(proof @ Value::Object(_)) => names_signer(proof),
+        _ => false,
+    }
+}
+
 pub async fn check_grant(
     grant: &Value,
     owner_persona_did: &str,
@@ -216,6 +233,11 @@ pub async fn check_grant(
     );
     if until - from > MAX_VALIDITY {
         return Err(VdcProblem::TooLong);
+    }
+    // The grant's signer must be the persona before it is checked: the proof is verified only against the persona's
+    // own DID, and a proof naming any other method is refused unread.
+    if !signed_by(grant, owner_persona_did) {
+        return Err(VdcProblem::GrantProof);
     }
     match verify_trust_task_proof_value(grant, resolver).await {
         Ok(signer) if signer == owner_persona_did => Ok(()),
@@ -286,6 +308,9 @@ pub async fn check_acceptance(
         .unwrap_or_default();
     if !same_digest(accepts, &digest_multibase(grant)?) {
         return Ok(Err(VdcProblem::AcceptsOtherGrant));
+    }
+    if !signed_by(acceptance, agent_did) {
+        return Ok(Err(VdcProblem::AcceptanceProof));
     }
     Ok(
         match verify_trust_task_proof_value(acceptance, resolver).await {

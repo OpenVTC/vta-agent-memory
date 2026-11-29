@@ -376,3 +376,118 @@ fn reconnect_waits_double_up_to_five_minutes_and_start_over_after_a_steady_sessi
         Duration::from_secs(80)
     );
 }
+
+// --- what the owner sends on its own (the VDC acceptance) ----------------------------------------------------------
+
+/// A sink that queues one message to send for each message it takes, and keeps what is handed back.
+#[derive(Default)]
+struct Answering {
+    queued: Vec<vta_agent_memory::connect::mediator::Outgoing>,
+    handed_back: usize,
+}
+impl InboundSink for Answering {
+    async fn accept(&mut self, raw: &str) {
+        self.queued
+            .push(vta_agent_memory::connect::mediator::Outgoing {
+                recipient: "did:key:zChat".into(),
+                msg_type: "keyring/agent/vdc-acceptance/1.0".into(),
+                body: json!({ "answers": raw }),
+            });
+    }
+    fn take_outgoing(&mut self) -> Vec<vta_agent_memory::connect::mediator::Outgoing> {
+        std::mem::take(&mut self.queued)
+    }
+    fn hand_back(&mut self, unsent: Vec<vta_agent_memory::connect::mediator::Outgoing>) {
+        self.handed_back += unsent.len();
+        let mut unsent = unsent;
+        unsent.append(&mut self.queued);
+        self.queued = unsent;
+    }
+}
+
+/// Refusals that hold sends while `held` says so.
+struct Holding<'a>(&'a RefCell<bool>);
+impl RefusalSink for Holding<'_> {
+    fn refused(&mut self, _: SendRefusal) {}
+    fn may_send(&self) -> bool {
+        !*self.0.borrow()
+    }
+}
+
+#[test]
+fn what_a_handled_message_leaves_to_send_goes_out_after_it_in_order() {
+    let port = FakePort::with(vec![Next::Message(chat("one")), Next::Message(chat("two"))]);
+    let held = RefCell::new(false);
+    let mut sink = Answering::default();
+    let polls = RefCell::new(0);
+    block_on(run_owner(
+        &port,
+        MEDIATOR,
+        &mut sink,
+        &mut Holding(&held),
+        || {
+            *polls.borrow_mut() += 1;
+            *polls.borrow() > 2
+        },
+    ));
+    let sent = port.sent.borrow();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].0, "did:key:zChat");
+    assert_eq!(sent[0].2["answers"], chat("one"));
+    assert_eq!(sent[1].2["answers"], chat("two"));
+}
+
+#[test]
+fn while_sends_are_held_the_answer_waits_and_goes_once_the_hold_has_passed() {
+    let port = FakePort::with(vec![
+        Next::Message(chat("one")),
+        Next::Nothing,
+        Next::Nothing,
+    ]);
+    let held = RefCell::new(true);
+    let mut sink = Answering::default();
+    let polls = RefCell::new(0);
+    block_on(run_owner(
+        &port,
+        MEDIATOR,
+        &mut sink,
+        &mut Holding(&held),
+        || {
+            let mut p = polls.borrow_mut();
+            *p += 1;
+            // The hold ends after the second receive.
+            if *p == 3 {
+                *held.borrow_mut() = false;
+            }
+            *p > 3
+        },
+    ));
+    assert_eq!(
+        sink.handed_back, 2,
+        "held after the first and the second receive"
+    );
+    let sent = port.sent.borrow();
+    assert_eq!(sent.len(), 1, "sent once, when the hold passed, not twice");
+    assert_eq!(sent[0].2["answers"], chat("one"));
+}
+
+#[test]
+fn an_answer_whose_frame_did_not_go_out_is_handed_back_not_dropped() {
+    let port = FakePort::with(vec![Next::Message(chat("one"))]);
+    *port.send_fails.borrow_mut() = true;
+    let held = RefCell::new(false);
+    let mut sink = Answering::default();
+    let polls = RefCell::new(0);
+    block_on(run_owner(
+        &port,
+        MEDIATOR,
+        &mut sink,
+        &mut Holding(&held),
+        || {
+            *polls.borrow_mut() += 1;
+            *polls.borrow() > 1
+        },
+    ));
+    assert_eq!(sink.handed_back, 1);
+    assert_eq!(sink.queued.len(), 1, "kept for the next try");
+}

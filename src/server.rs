@@ -356,7 +356,7 @@ impl MemoryMcp {
             "content".into(),
             serde_json::json!({ "format": "text/plain", "text": p.text }),
         );
-        let id = format!("urn:uuid:{}", new_uuid_v4().map_err(to_mcp)?);
+        let id = crate::connect::envelope::new_envelope_id().map_err(to_mcp)?;
         let doc = envelope::sign(
             &key,
             envelope::types::CHAT,
@@ -854,25 +854,6 @@ fn send_error_words(e: &crate::connect::mediator::SendError) -> String {
         }
         SendError::Transport(e) => format!("the reply did not go: {e}"),
     }
-}
-
-/// A random v4 UUID, lower-case. A failing OS random source fails the call: a reply id made of zeros would be refused
-/// as repeated from the second reply on.
-fn new_uuid_v4() -> anyhow::Result<String> {
-    let mut b = [0u8; 16];
-    getrandom::fill(&mut b)
-        .map_err(|e| anyhow::anyhow!("the system's random source failed, so no reply id: {e}"))?;
-    b[6] = (b[6] & 0x0f) | 0x40;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
-    Ok(format!(
-        "{}-{}-{}-{}-{}",
-        &h[0..8],
-        &h[8..12],
-        &h[12..16],
-        &h[16..20],
-        &h[20..32]
-    ))
 }
 
 #[cfg(test)]

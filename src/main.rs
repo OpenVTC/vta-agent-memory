@@ -533,12 +533,19 @@ async fn run_connect_owner(
     )
     .loaded_session(session_key)
     .ok_or_else(|| anyhow::anyhow!("no session `{session_key}` in the session store"))?;
+    // `K_a`'s key, so the owner answers Keyring's VDC grant with a signed acceptance.
+    let agent_key = vta_sdk::trust_task_sign::HolderKey::from_did_key(
+        &session.client_did,
+        &session.private_key_multibase,
+    )
+    .map_err(|e| anyhow::anyhow!("this agent's key cannot sign: {e}"))?;
     let mut inbound = owner::Owner::open(
         config_path,
         session.client_did,
         cfg.identity.vta_did.clone(),
         chrono::Utc::now(),
-    )?;
+    )?
+    .with_agent_key(agent_key);
     let mut refusals = owner::Refusals(outbox);
     let mut source = ServeSession {
         lazy,

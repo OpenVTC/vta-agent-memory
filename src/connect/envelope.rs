@@ -386,6 +386,31 @@ pub async fn sign(
     Ok(doc)
 }
 
+/// A new envelope id: `urn:uuid:` and a random v4 UUID. A failing OS random source is an error rather than an id of
+/// zeros, which Keyring would refuse as `repeated` from the second message on.
+pub fn new_envelope_id() -> anyhow::Result<String> {
+    Ok(format!("urn:uuid:{}", new_uuid_v4()?))
+}
+
+/// A random v4 UUID, lower-case. A failing OS random source fails the call: a reply id made of zeros would be refused
+/// as repeated from the second reply on.
+fn new_uuid_v4() -> anyhow::Result<String> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b)
+        .map_err(|e| anyhow::anyhow!("the system's random source failed, so no reply id: {e}"))?;
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    ))
+}
+
 /// Backlog 2, §P1's controls: each refusal in the shared vectors is accepted when its one rule is off, and is still
 /// refused for its own reason when a different rule is off. So every case breaks its rule alone, and the switch is
 /// the only thing that lets it through.

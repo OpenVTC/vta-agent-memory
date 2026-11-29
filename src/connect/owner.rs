@@ -168,6 +168,21 @@ pub enum Handled {
     IntroductionRefused(String),
     Taken(Taken),
     Dropped(Dropped),
+    /// A `vdc-grant` the inbox kept, and what became of the grant.
+    Vdc(super::inbox::Event, VdcOutcome),
+}
+
+/// What became of a VDC grant the inbox kept (plan §11 Q7(b): the grant and its acceptance travel over the chat).
+#[derive(Debug, Clone, PartialEq)]
+pub enum VdcOutcome {
+    /// It passed `vdc::accept_grant`, and the acceptance is queued for `chatDid` only.
+    Accepted,
+    /// It failed a VDC rule, by its name.
+    Refused(String),
+    /// The persona cannot be resolved here (option 1a), in the words logged.
+    PersonaNotResolved(String),
+    /// This owner was opened without the agent's key, so it signs nothing.
+    NoKey,
 }
 
 /// The owner's inbound side.
@@ -178,6 +193,9 @@ pub struct Owner {
     vta_did: String,
     granter: Option<Granter>,
     introduced: Option<Introduction>,
+    /// `K_a`'s key, for the VDC acceptance and its envelope; `None` for an owner that signs nothing.
+    agent_key: Option<vta_sdk::trust_task_sign::HolderKey>,
+    outgoing: std::collections::VecDeque<super::mediator::Outgoing>,
 }
 
 impl Owner {
@@ -195,7 +213,15 @@ impl Owner {
             vta_did: vta_did.into(),
             granter: load(&granter_path(config_path)),
             introduced: load(&introduction_path(config_path)),
+            agent_key: None,
+            outgoing: std::collections::VecDeque::new(),
         })
+    }
+
+    /// The agent's key `K_a`, so this owner answers a VDC grant with a signed acceptance.
+    pub fn with_agent_key(mut self, key: vta_sdk::trust_task_sign::HolderKey) -> Self {
+        self.agent_key = Some(key);
+        self
     }
 
     pub fn introduced(&self) -> Option<&Introduction> {
@@ -232,10 +258,85 @@ impl Owner {
                 .accept(raw, &self.agent_did, chat_did.as_deref(), now)
                 .await?
             {
+                Ok(Taken::Kept(event))
+                    if super::envelope::base_type(&event.kind) == "keyring/agent/vdc-grant" =>
+                {
+                    let outcome = self.answer_vdc_grant(&event, now).await?;
+                    Handled::Vdc(event, outcome)
+                }
                 Ok(taken) => Handled::Taken(taken),
                 Err(dropped) => Handled::Dropped(dropped),
             },
         )
+    }
+
+    /// Check a kept `vdc-grant` (its payload's `vdc`) against the introduced persona and, when it passes, queue the
+    /// acceptance, signed as `K_a`, in a `vdc-acceptance` envelope to `chatDid` only. The persona is resolved by
+    /// [`super::persona`]'s rule (option 1a): offline for a `did:key`, at the pinned VTA's own host for a `did:webvh`
+    /// there, and not at all otherwise.
+    async fn answer_vdc_grant(
+        &mut self,
+        event: &super::inbox::Event,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<VdcOutcome> {
+        let Some(key) = self.agent_key.clone() else {
+            return Ok(VdcOutcome::NoKey);
+        };
+        // The inbox takes nothing before the introduction, so it is here.
+        let Some(introduced) = self.introduced.clone() else {
+            return Ok(VdcOutcome::Refused("not-introduced".into()));
+        };
+        let grant = event
+            .payload
+            .as_ref()
+            .and_then(|p| p.get("vdc"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        // The persona's own rule first, with no network; then the grant's signer must be the persona before anything
+        // is resolved, so a resolver is built only for a grant whose proof names the persona's own DID.
+        if let super::persona::PersonaResolution::Refused(words) =
+            super::persona::persona_resolution(&introduced.owner_persona_did, &self.vta_did)
+        {
+            return Ok(VdcOutcome::PersonaNotResolved(words));
+        }
+        if !super::vdc::signed_by(&grant, &introduced.owner_persona_did) {
+            return Ok(VdcOutcome::Refused(
+                super::vdc::VdcProblem::GrantProof.code().into(),
+            ));
+        }
+        let resolver = match super::persona::resolver_for(
+            &introduced.owner_persona_did,
+            &self.vta_did,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(words) => return Ok(VdcOutcome::PersonaNotResolved(words)),
+        };
+        let acceptance = match super::vdc::accept_grant(
+            &grant,
+            &introduced.owner_persona_did,
+            &key,
+            &resolver,
+            now,
+        )
+        .await?
+        {
+            Ok(a) => a,
+            Err(problem) => return Ok(VdcOutcome::Refused(problem.code().into())),
+        };
+        let mut payload = serde_json::Map::new();
+        payload.insert("vdc".into(), acceptance);
+        let id = super::envelope::new_envelope_id()?;
+        let kind = super::envelope::types::VDC_ACCEPTANCE;
+        let body =
+            super::envelope::sign(&key, kind, &id, &introduced.chat_did, now, payload).await?;
+        self.outgoing.push_back(super::mediator::Outgoing {
+            recipient: introduced.chat_did,
+            msg_type: kind.to_string(),
+            body,
+        });
+        Ok(VdcOutcome::Accepted)
     }
 
     async fn introduce(&mut self, doc: &Value, now: DateTime<Utc>) -> anyhow::Result<Handled> {
@@ -302,10 +403,31 @@ impl InboundSink for Owner {
                     tracing::info!(seq = e.seq, kind = %e.kind, "inbox: kept")
                 }
                 Ok(Handled::Taken(Taken::Settings(_))) => tracing::info!("inbox: settings applied"),
+                Ok(Handled::Vdc(e, VdcOutcome::Accepted)) => {
+                    tracing::info!(
+                        seq = e.seq,
+                        "inbox: kept a VDC grant, and its acceptance is queued for Keyring"
+                    )
+                }
+                Ok(Handled::Vdc(e, outcome)) => {
+                    tracing::warn!(
+                        seq = e.seq,
+                        ?outcome,
+                        "inbox: kept a VDC grant, and did not accept it"
+                    )
+                }
                 Ok(Handled::Dropped(d)) => tracing::warn!(dropped = ?d, "inbox: dropped"),
                 // The message was not kept and its id, if any, released: the mediator's next copy is taken.
                 Err(e) => tracing::warn!(error = %e, "inbox: could not keep a message"),
             }
+        }
+    }
+    fn take_outgoing(&mut self) -> Vec<super::mediator::Outgoing> {
+        self.outgoing.drain(..).collect()
+    }
+    fn hand_back(&mut self, unsent: Vec<super::mediator::Outgoing>) {
+        for o in unsent.into_iter().rev() {
+            self.outgoing.push_front(o);
         }
     }
 }
@@ -319,6 +441,11 @@ impl RefusalSink for Refusals {
         if let Ok(mut outbox) = self.0.lock() {
             outbox.note(refusal, std::time::Instant::now());
         }
+    }
+    fn may_send(&self) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|outbox| outbox.ready(std::time::Instant::now()).is_ok())
     }
 }
 

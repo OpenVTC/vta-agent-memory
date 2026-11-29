@@ -194,11 +194,30 @@ pub fn send_refusal(message: &Value, mediator_did: &str) -> Option<SendRefusal> 
 /// Async, because the inbox verifies each document's proof before it keeps anything.
 pub trait InboundSink {
     fn accept(&mut self, raw: &str) -> impl Future<Output = ()>;
+    /// What handling a message left to send (the VDC acceptance, say), oldest first. Taken by [`run_owner`], which
+    /// sends each one through the session; none by default.
+    fn take_outgoing(&mut self) -> Vec<Outgoing> {
+        Vec::new()
+    }
+    /// One [`run_owner`] could not send yet, handed back to be tried again, at the front.
+    fn hand_back(&mut self, _unsent: Vec<Outgoing>) {}
+}
+
+/// A message the owner sends on its own: to one recipient, of one type, with a signed body.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outgoing {
+    pub recipient: String,
+    pub msg_type: String,
+    pub body: Value,
 }
 
 /// Where the owner reports a refusal of one of its sends.
 pub trait RefusalSink {
     fn refused(&mut self, refusal: SendRefusal);
+    /// Whether a send may be made now: not inside a refusal's hold. Yes by default.
+    fn may_send(&self) -> bool {
+        true
+    }
 }
 
 /// Why the owner stopped.
@@ -212,7 +231,9 @@ pub enum Stopped {
 
 /// The owner's loop: receive until `stop` says so, sorting the mediator's refusals of this agent's sends (from
 /// `mediator_did` only) from everything else. Message by message, in order; a message that is not JSON is still
-/// handed on (the inbox refuses it and says so).
+/// handed on (the inbox refuses it and says so). After each receive, what the sink left to send goes out, in order,
+/// while the refusals allow it; what cannot go yet (a hold, or a frame that did not go out) is handed back and tried
+/// after the next receive, so it is sent once the hold has passed or the socket carries it, never twice.
 pub async fn run_owner<P: MediatorPort>(
     port: &P,
     mediator_did: &str,
@@ -235,6 +256,27 @@ pub async fn run_owner<P: MediatorPort>(
             },
             Ok(None) => {}
             Err(e) => return Stopped::Session(e),
+        }
+        let mut pending: std::collections::VecDeque<Outgoing> = inbox.take_outgoing().into();
+        while let Some(next) = pending.front() {
+            if !refusals.may_send() {
+                break;
+            }
+            match port
+                .send(&next.recipient, &next.msg_type, next.body.clone())
+                .await
+            {
+                Ok(()) => {
+                    pending.pop_front();
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, kind = %next.msg_type, "a message the owner sends did not go; it is tried again");
+                    break;
+                }
+            }
+        }
+        if !pending.is_empty() {
+            inbox.hand_back(pending.into());
         }
     }
 }

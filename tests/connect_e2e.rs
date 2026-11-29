@@ -358,3 +358,94 @@ async fn a_strangers_refusal_report_does_not_stop_the_agents_sends() {
         "no second send was made"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn keyrings_vdc_grant_is_answered_over_the_chat_with_an_acceptance_keyring_accepts() {
+    use vta_agent_memory::connect::vdc::check_acceptance;
+    use vta_sdk::trust_task_proof::TrustTaskVmResolver;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let (agent, granter, keyring_chat, persona) = (party(), party(), party(), party());
+    let now = Utc::now();
+    start_after_pairing(&config, now - Duration::minutes(2), Some(&granter.did)).unwrap();
+    let mediator = FakeMediator::default();
+    let q = |m: String| mediator.to_agent.borrow_mut().push_back(m);
+    // The introduction names a did:key persona, which resolves with no network (persona rule 1a).
+    q(from(
+        &granter,
+        &agent.did,
+        INTRODUCTION,
+        1,
+        now - Duration::seconds(40),
+        json!({
+        "chatDid": keyring_chat.did, "ownerPersonaDid": persona.did,
+        "mediatorDid": "did:webvh:QmMediator:mailbox.example.org", "vtaDid": VTA }),
+    )
+    .await);
+    // The owner's grant to the agent, issued by the persona, as the shared vectors shape it.
+    let mut grant = json!({
+        "@context": ["https://www.w3.org/ns/credentials/v2", "https://registry.trustoverip.org/dtg/context/v1"],
+        "type": ["VerifiableCredential", "DTGCredential", "DelegationCredential"],
+        "issuer": persona.did,
+        "issuerScope": "directed",
+        "validFrom": envelope::wire_timestamp(now - Duration::minutes(1)),
+        "validUntil": envelope::wire_timestamp(now + Duration::days(6)),
+        "credentialSubject": { "id": agent.did, "delegation": { "scope": ["keyring.agent.chat", "keyring.agent.memory"] } },
+    });
+    vta_sdk::trust_task_sign::sign_object_for_assertion(&mut grant, &persona.key)
+        .await
+        .unwrap();
+    // Over the chat, from chatDid: the route plan §11 Q7(b) decided.
+    q(from(
+        &keyring_chat,
+        &agent.did,
+        types::VDC_GRANT,
+        2,
+        now - Duration::seconds(30),
+        json!({ "vdc": grant }),
+    )
+    .await);
+
+    let mut owner = Owner::open(&config, &agent.did, VTA, now)
+        .unwrap()
+        .with_agent_key(agent.key.clone());
+    let outbox = std::sync::Arc::new(std::sync::Mutex::new(Outbox::new()));
+    let mut refusals = Refusals(outbox);
+    run_owner(&mediator, MEDIATOR_DID, &mut owner, &mut refusals, || {
+        mediator.to_agent.borrow().is_empty()
+    })
+    .await;
+
+    // One message went out: the acceptance, to chatDid and no one else.
+    let sent = mediator.from_agent.borrow().clone();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let (to, kind, body) = &sent[0];
+    assert_eq!(to, &keyring_chat.did);
+    assert_eq!(kind, types::VDC_ACCEPTANCE);
+    // Keyring's side: the envelope verifies by its rules, and the acceptance checks against the grant it sent.
+    let mut keyring_seen = SeenIds::in_memory(now - Duration::minutes(5));
+    let accepted = envelope::verify(
+        body,
+        &Expect {
+            receiver: &keyring_chat.did,
+            issuer: &agent.did,
+            now: Utc::now(),
+        },
+        &mut keyring_seen,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        check_acceptance(
+            &accepted.payload["vdc"],
+            &grant,
+            &persona.did,
+            &agent.did,
+            &TrustTaskVmResolver::did_key_only()
+        )
+        .await
+        .unwrap(),
+        Ok(())
+    );
+}

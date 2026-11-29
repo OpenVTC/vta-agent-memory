@@ -19,6 +19,7 @@ pub mod oob;
 pub mod owner;
 pub mod pair;
 pub mod pairing;
+pub mod persona;
 pub mod seen;
 pub mod settings;
 pub mod vdc;
