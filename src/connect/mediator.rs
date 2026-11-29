@@ -201,10 +201,14 @@ pub trait InboundSink {
     }
     /// One [`run_owner`] could not send yet, handed back to be tried again, at the front.
     fn hand_back(&mut self, _unsent: Vec<Outgoing>) {}
+    /// One [`run_owner`] sent: the sink may forget it now. Until then a sink that keeps its queue across a restart
+    /// still holds it, so a message is sent at least once.
+    fn sent(&mut self, _sent: &Outgoing) {}
 }
 
 /// A message the owner sends on its own: to one recipient, of one type, with a signed body.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Outgoing {
     pub recipient: String,
     pub msg_type: String,
@@ -267,7 +271,9 @@ pub async fn run_owner<P: MediatorPort>(
                 .await
             {
                 Ok(()) => {
-                    pending.pop_front();
+                    if let Some(done) = pending.pop_front() {
+                        inbox.sent(&done);
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, kind = %next.msg_type, "a message the owner sends did not go; it is tried again");

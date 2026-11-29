@@ -55,6 +55,11 @@ pub fn introduction_path(config_path: &Path) -> PathBuf {
     config_path.with_file_name("connect-introduction.json")
 }
 
+/// The messages the owner has queued and not yet seen sent, kept so a restart sends them.
+pub fn outgoing_path(config_path: &Path) -> PathBuf {
+    config_path.with_file_name("connect-outgoing.json")
+}
+
 fn load<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
     std::fs::read_to_string(path)
         .ok()
@@ -102,8 +107,9 @@ pub fn start_after_pairing(
     std::fs::remove_file(granter_path(config_path)).ok();
     let declared = parse_granter_did(granter_did)?;
     std::fs::remove_file(introduction_path(config_path)).ok();
-    // The room registry belongs to the pairing that offered its rooms.
+    // The room registry belongs to the pairing that offered its rooms, and so does the send queue.
     std::fs::remove_file(super::room_offer::registry_path(config_path)).ok();
+    std::fs::remove_file(outgoing_path(config_path)).ok();
     super::seen::SeenIds::ensure(
         &super::seen::path_beside(config_path),
         link_shown_at - super::seen::MAX_AHEAD,
@@ -211,6 +217,9 @@ pub struct Owner {
     /// `K_a`'s key, for the VDC acceptance and its envelope; `None` for an owner that signs nothing.
     agent_key: Option<vta_sdk::trust_task_sign::HolderKey>,
     outgoing: std::collections::VecDeque<super::mediator::Outgoing>,
+    /// Every message queued and not yet reported sent, whether still in `outgoing` or taken for sending: what
+    /// `connect-outgoing.json` holds.
+    unconfirmed: Vec<super::mediator::Outgoing>,
 }
 
 impl Owner {
@@ -230,9 +239,50 @@ impl Owner {
             introduced: load(&introduction_path(config_path)),
             agent_key: None,
             outgoing: std::collections::VecDeque::new(),
+            unconfirmed: Vec::new(),
         };
+        let mut owner = owner;
+        owner.reload_outgoing();
         owner.reapply_room_offers();
         Ok(owner)
+    }
+
+    /// The queue kept across a restart: messages to the current introduction's `chatDid` only, so one queued for an
+    /// earlier pairing is not sent to this one.
+    fn reload_outgoing(&mut self) {
+        let Some(chat_did) = self.introduced.as_ref().map(|i| i.chat_did.clone()) else {
+            return;
+        };
+        let kept: Vec<super::mediator::Outgoing> =
+            load(&outgoing_path(&self.config_path)).unwrap_or_default();
+        let current: Vec<_> = kept
+            .into_iter()
+            .filter(|o| o.recipient == chat_did)
+            .collect();
+        self.outgoing = current.iter().cloned().collect();
+        self.unconfirmed = current;
+        self.persist_outgoing();
+    }
+
+    /// Write [`Self::unconfirmed`] through a temporary file renamed over `connect-outgoing.json`. A write that fails
+    /// is logged: the message is still sent from memory, and only a restart before it goes would lose it.
+    fn persist_outgoing(&self) {
+        let path = outgoing_path(&self.config_path);
+        let written = serde_json::to_string_pretty(&self.unconfirmed)
+            .map_err(anyhow::Error::from)
+            .and_then(|raw| {
+                let mut tmp = path.as_os_str().to_owned();
+                tmp.push(".tmp");
+                let tmp = PathBuf::from(tmp);
+                crate::config::write_owner_only(&tmp, &raw)?;
+                std::fs::rename(&tmp, &path).inspect_err(|_| {
+                    std::fs::remove_file(&tmp).ok();
+                })?;
+                Ok(())
+            });
+        if let Err(e) = written {
+            tracing::warn!(error = %e, "the owner's send queue could not be kept on disk");
+        }
     }
 
     /// Apply again every room offer the inbox kept, oldest first: one whose registry write failed is recorded now,
@@ -420,11 +470,14 @@ impl Owner {
         let kind = super::envelope::types::VDC_ACCEPTANCE;
         let body =
             super::envelope::sign(&key, kind, &id, &introduced.chat_did, now, payload).await?;
-        self.outgoing.push_back(super::mediator::Outgoing {
+        let queued = super::mediator::Outgoing {
             recipient: introduced.chat_did,
             msg_type: kind.to_string(),
             body,
-        });
+        };
+        self.outgoing.push_back(queued.clone());
+        self.unconfirmed.push(queued);
+        self.persist_outgoing();
         Ok(VdcOutcome::Accepted)
     }
 
@@ -532,6 +585,12 @@ impl InboundSink for Owner {
     fn hand_back(&mut self, unsent: Vec<super::mediator::Outgoing>) {
         for o in unsent.into_iter().rev() {
             self.outgoing.push_front(o);
+        }
+    }
+    fn sent(&mut self, sent: &super::mediator::Outgoing) {
+        if let Some(i) = self.unconfirmed.iter().position(|o| o == sent) {
+            self.unconfirmed.remove(i);
+            self.persist_outgoing();
         }
     }
 }

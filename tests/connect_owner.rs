@@ -983,3 +983,84 @@ async fn a_re_pair_to_the_same_chat_did_brings_its_rooms_back() {
             .any(|r| r.room_id == room_x)
     );
 }
+
+// --- the send queue across a restart -------------------------------------------------------------------------------
+
+/// An owner of `vdc.json`'s agent with one VDC acceptance queued for its chat identity, and what it needs to reopen.
+async fn owner_with_a_queued_acceptance() -> (VdcFixture, std::path::PathBuf, String) {
+    use vta_agent_memory::connect::owner::VdcOutcome;
+    let v = vdc_vectors();
+    let mut f = vdc_owner(v["ownerPersonaDid"].as_str().unwrap()).await;
+    let msg = grant_message(&f, &v["grant"], 960).await;
+    assert!(matches!(
+        f.owner.handle(&msg, f.now).await.unwrap(),
+        Handled::Vdc(_, VdcOutcome::Accepted)
+    ));
+    let config = f._dir.path().join("config.json");
+    let vta = intro()["valid"][0]["receiver"]["vtaDid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    (f, config, vta)
+}
+
+fn reopen(config: &std::path::Path, agent_did: &str, vta: &str) -> Owner {
+    Owner::open(config, agent_did, vta, DateTime::UNIX_EPOCH).unwrap()
+}
+
+#[tokio::test]
+async fn a_queued_acceptance_survives_a_restart_until_it_is_reported_sent() {
+    use vta_agent_memory::connect::mediator::InboundSink;
+    let (f, config, vta) = owner_with_a_queued_acceptance().await;
+    let agent_did = f.agent_did.clone();
+    let chat_did = f.chat.holder_did().to_string();
+    // serve stops before the queue is sent.
+    drop(f.owner);
+    let mut owner = reopen(&config, &agent_did, &vta);
+    let queued = owner.take_outgoing();
+    assert_eq!(queued.len(), 1, "kept across the restart");
+    assert_eq!(queued[0].recipient, chat_did);
+    // Taken for sending, then the process stops before the send is reported: it is still kept (at least once).
+    drop(owner);
+    let mut owner = reopen(&config, &agent_did, &vta);
+    let again = owner.take_outgoing();
+    assert_eq!(again, queued, "an unreported send is kept");
+    // Control: once reported sent, a restart no longer has it.
+    owner.sent(&again[0]);
+    drop(owner);
+    let mut owner = reopen(&config, &agent_did, &vta);
+    assert!(owner.take_outgoing().is_empty());
+}
+
+#[tokio::test]
+async fn a_queue_for_another_pairing_is_not_sent_and_a_re_pair_drops_the_queue() {
+    use vta_agent_memory::connect::mediator::{InboundSink, Outgoing};
+    use vta_agent_memory::connect::owner::outgoing_path;
+    let (f, config, vta) = owner_with_a_queued_acceptance().await;
+    let agent_did = f.agent_did.clone();
+    drop(f.owner);
+    // A message kept for another chat identity is not sent to this pairing's.
+    let kept: Vec<Outgoing> =
+        serde_json::from_str(&std::fs::read_to_string(outgoing_path(&config)).unwrap()).unwrap();
+    let mut mixed = kept.clone();
+    mixed.push(Outgoing {
+        recipient: "did:key:z6MkiCYBdNEg4Mi2tLFFt2RXjDZbechGkR4UbYu1ZL7JqFYh".into(),
+        msg_type: types::VDC_ACCEPTANCE.into(),
+        body: json!({}),
+    });
+    std::fs::write(
+        outgoing_path(&config),
+        serde_json::to_string(&mixed).unwrap(),
+    )
+    .unwrap();
+    let mut owner = reopen(&config, &agent_did, &vta);
+    assert_eq!(
+        owner.take_outgoing(),
+        kept,
+        "only the current pairing's message"
+    );
+    drop(owner);
+    // A re-pair removes the queue.
+    start_after_pairing(&config, f.now, Some("did:key:zGranterB")).unwrap();
+    assert!(!outgoing_path(&config).exists());
+}
