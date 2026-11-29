@@ -9,9 +9,11 @@
 //! library or crate, and `tests/connect_core_is_vendor_neutral.rs` fails on one.
 
 pub mod agent_enrol;
+pub mod envelope;
 pub mod host;
 pub mod introduction;
 pub mod keys;
 pub mod mediator;
 pub mod pair;
 pub mod pairing;
+pub mod seen;
