@@ -1170,10 +1170,15 @@ async fn a_serve_still_running_through_a_re_pair_does_not_write_its_old_queue_ba
     let taken = f.owner.take_outgoing();
     start_after_pairing(&config, f.now, Some("did:key:zGranterB")).unwrap();
     assert!(!outgoing_path(&config).exists());
-    // This process still holds the old queue in memory; handing it back or reporting it sent writes nothing back.
+    // This process still holds the old queue in memory: handed back, it is not sent again to the old chat identity,
+    // and reporting the earlier send writes nothing back.
+    let old = taken[0].clone();
     f.owner.hand_back(taken);
-    let taken = f.owner.take_outgoing();
-    f.owner.sent(&taken[0]);
+    assert!(
+        f.owner.take_outgoing().is_empty(),
+        "nothing more goes to the old chat identity"
+    );
+    f.owner.sent(&old);
     assert!(
         !outgoing_path(&config).exists(),
         "the old queue is not written back"

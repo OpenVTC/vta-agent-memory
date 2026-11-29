@@ -129,6 +129,41 @@ pub fn write_owner_only(path: &Path, contents: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Sync the folder that holds `path`, so a rename into it is durable. A bare file name's folder is the current one.
+/// Unix only: on Windows a folder cannot be opened to sync, and the rename is left to the file system.
+pub fn sync_folder_of(path: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        let dir = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Where an unreadable `path` is moved aside: `<path>.unreadable-<when>`, to the nanosecond, and `-<n>` after it when
+/// that name is taken, so a second unreadable file never replaces the first.
+pub fn aside_path(path: &Path, now: chrono::DateTime<chrono::Utc>) -> std::path::PathBuf {
+    let mut base = path.as_os_str().to_owned();
+    base.push(format!(".unreadable-{}", now.format("%Y%m%dT%H%M%S%.9fZ")));
+    let first = std::path::PathBuf::from(&base);
+    if !first.exists() {
+        return first;
+    }
+    (1u32..)
+        .map(|n| {
+            let mut name = base.clone();
+            name.push(format!("-{n}"));
+            std::path::PathBuf::from(name)
+        })
+        .find(|p| !p.exists())
+        .expect("some suffix is free")
+}
+
 /// The whole config file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -270,6 +305,35 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_bare_file_names_folder_is_the_current_one_and_syncs() {
+        // `--config config.json`: the parent is empty, which is the current folder, not an error.
+        super::sync_folder_of(std::path::Path::new("config.json")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        super::sync_folder_of(&dir.path().join("config.json")).unwrap();
+        // Control: a folder that does not exist is an error.
+        #[cfg(unix)]
+        assert!(super::sync_folder_of(&dir.path().join("missing/config.json")).is_err());
+    }
+
+    #[test]
+    fn an_aside_name_is_never_one_already_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connect-outgoing.json");
+        let now = chrono::Utc::now();
+        let first = super::aside_path(&path, now);
+        std::fs::write(&first, "a").unwrap();
+        let second = super::aside_path(&path, now);
+        assert_ne!(first, second, "the same instant gives another name");
+        assert!(
+            first.to_string_lossy().contains(".unreadable-")
+                && first.to_string_lossy().ends_with('Z')
+        );
+        // Control: with nothing there, the first name is the plain one.
+        std::fs::remove_file(&first).unwrap();
+        assert_eq!(super::aside_path(&path, now), first);
+    }
     use super::*;
 
     fn agent_config() -> Config {

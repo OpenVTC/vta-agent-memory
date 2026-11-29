@@ -131,6 +131,8 @@ struct FakeHost {
     page: usize,
     endless: bool,
     refuse_get: Option<String>,
+    /// A `get` answer names this key instead of the one asked for.
+    get_key: Option<String>,
     posts: RefCell<Vec<(String, Value)>>,
     asked: RefCell<Vec<String>>,
     resolver: TrustTaskVmResolver,
@@ -147,6 +149,7 @@ impl FakeHost {
             page: 100,
             endless: false,
             refuse_get: None,
+            get_key: None,
             posts: RefCell::new(Vec::new()),
             asked: RefCell::new(Vec::new()),
             resolver: TrustTaskVmResolver::did_key_only(),
@@ -206,7 +209,8 @@ impl FakeHost {
                     .find(|r| r.key == key)
                     .cloned()
                     .unwrap();
-                json!({ "key": r.key, "version": r.version, "updatedAt": "2026-11-29T11:00:00Z",
+                let named = self.get_key.clone().unwrap_or(r.key.clone());
+                json!({ "key": named, "version": r.version, "updatedAt": "2026-11-29T11:00:00Z",
                         "createdBy": r.created_by, "author": r.created_by, "cleartext": r.body })
             }
             other => panic!("the reader asked the host for {other}"),
@@ -522,6 +526,11 @@ async fn an_endpoint_on_an_ip_literal_or_not_https_is_refused_and_nothing_is_sen
         );
     }
     assert!(h.posts.borrow().is_empty());
+    assert_eq!(
+        *vta.calls.borrow(),
+        0,
+        "no read leaf is minted for a refused endpoint"
+    );
     // Control: two TrustTaskHTTPS services name no single endpoint either.
     h.document["service"] = json!([
         { "id": "#a", "type": "TrustTaskHTTPS", "serviceEndpoint": ENDPOINT },
@@ -698,4 +707,135 @@ async fn the_places_file_is_owner_only() {
             .mode();
         assert_eq!(mode & 0o077, 0, "{mode:o}");
     }
+}
+
+// --- review follow-ups -----------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_read_leaf_is_minted_only_for_a_host_that_passed_the_checks() {
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    let vta = FakeVta::default();
+    let h = FakeHost::new(host, &agent.did);
+    poll(&config, &vta, &h, &agent.key, &agent.did, ROOM)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        *vta.calls.borrow(),
+        1,
+        "control: a host that passes gets one leaf"
+    );
+}
+
+#[tokio::test]
+async fn a_body_answered_for_another_key_is_refused() {
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    let vta = FakeVta::default();
+    let mut h = FakeHost::new(host, &agent.did);
+    let base = poll(&config, &vta, &h, &agent.key, &agent.did, ROOM)
+        .await
+        .unwrap()
+        .unwrap();
+    commit(&config, &base).unwrap();
+    h.records
+        .borrow_mut()
+        .push(held("asked", 1, OWNER, "@notes-helper-7f3k hi"));
+    h.get_key = Some("another".into());
+    assert!(matches!(
+        poll(&config, &vta, &h, &agent.key, &agent.did, ROOM)
+            .await
+            .unwrap(),
+        Err(ReadRefusal::Malformed(_))
+    ));
+    // Control: answered for the key asked, it is read.
+    h.get_key = None;
+    let read = poll(&config, &vta, &h, &agent.key, &agent.did, ROOM)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.records.len(), 1);
+}
+
+#[tokio::test]
+async fn a_page_longer_than_asked_for_is_refused_before_any_body_is_asked_for() {
+    use vta_agent_memory::connect::room_read::PAGE_LIMIT;
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    let vta = FakeVta::default();
+    let mut h = FakeHost::new(host, &agent.did);
+    let base = poll(&config, &vta, &h, &agent.key, &agent.did, ROOM)
+        .await
+        .unwrap()
+        .unwrap();
+    commit(&config, &base).unwrap();
+    let n = PAGE_LIMIT as usize;
+    h.records
+        .borrow_mut()
+        .extend((1..=n as u64 + 1).map(|v| held(&format!("k{v}"), v, OWNER, "x")));
+    h.page = n + 1;
+    h.posts.borrow_mut().clear();
+    assert!(matches!(
+        poll(&config, &vta, &h, &agent.key, &agent.did, ROOM)
+            .await
+            .unwrap(),
+        Err(ReadRefusal::Malformed(_))
+    ));
+    assert!(h.tasks().iter().all(|t| t == LIST), "no body asked for");
+    // Control: a page of exactly the limit is read.
+    h.page = n;
+    let read = poll(&config, &vta, &h, &agent.key, &agent.did, ROOM)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.records.len(), n + 1);
+}
+
+#[tokio::test]
+async fn an_unreadable_places_file_is_moved_aside_and_the_room_starts_a_new_baseline() {
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    let vta = FakeVta::default();
+    let h = FakeHost::new(host, &agent.did);
+    h.records
+        .borrow_mut()
+        .push(held("a", 1, OWNER, "@notes-helper-7f3k hi"));
+    let base = poll(&config, &vta, &h, &agent.key, &agent.did, ROOM)
+        .await
+        .unwrap()
+        .unwrap();
+    commit(&config, &base).unwrap();
+    h.records
+        .borrow_mut()
+        .push(held("b", 2, OWNER, "@notes-helper-7f3k again"));
+    // Control: a readable file is read from.
+    let read = poll(&config, &vta, &h, &agent.key, &agent.did, ROOM)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!read.baseline);
+    std::fs::write(state_path(&config), "{ not json").unwrap();
+    let polled = poll(&config, &vta, &h, &agent.key, &agent.did, ROOM)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        polled.baseline && polled.records.is_empty(),
+        "nothing delivered from an unknown place"
+    );
+    let aside: Vec<_> = std::fs::read_dir(config.parent().unwrap())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("connect-room-reads.json.unreadable-")
+        })
+        .collect();
+    assert_eq!(aside.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(aside[0].path()).unwrap(),
+        "{ not json"
+    );
 }
