@@ -273,12 +273,11 @@ impl Owner {
             {
                 Ok(kept) => kept,
                 Err(e) => {
-                    let mut aside = path.as_os_str().to_owned();
-                    aside.push(format!(".unreadable-{}", now.format("%Y%m%dT%H%M%SZ")));
+                    let aside = crate::config::aside_path(&path, now);
                     let moved = std::fs::rename(&path, &aside);
                     tracing::warn!(
                         error = %e,
-                        aside = %PathBuf::from(&aside).display(),
+                        aside = %aside.display(),
                         moved = moved.is_ok(),
                         "the owner's kept send queue could not be read, so it is moved aside and the queue starts empty"
                     );
@@ -339,9 +338,7 @@ impl Owner {
                     std::fs::remove_file(&tmp).ok();
                 })?;
                 // The rename is durable once the folder is.
-                if let Some(dir) = path.parent() {
-                    std::fs::File::open(dir)?.sync_all()?;
-                }
+                crate::config::sync_folder_of(&path)?;
                 Ok(())
             });
         if let Err(e) = written {
@@ -654,7 +651,18 @@ impl InboundSink for Owner {
             }
         }
     }
+    /// What is queued, unless this process's pairing is no longer the current one: a `serve` still running when
+    /// `pair` ran sends nothing more from memory to the old chat identity, and forgets its queue.
     fn take_outgoing(&mut self) -> Vec<super::mediator::Outgoing> {
+        if !self.outgoing.is_empty() && !self.pairing_is_current() {
+            tracing::warn!(
+                dropped = self.outgoing.len(),
+                "this process's pairing is no longer the current one, so its queued messages are not sent"
+            );
+            self.outgoing.clear();
+            self.unconfirmed.clear();
+            return Vec::new();
+        }
         self.outgoing.drain(..).collect()
     }
     fn hand_back(&mut self, unsent: Vec<super::mediator::Outgoing>) {

@@ -29,7 +29,8 @@
 //! taken as a new baseline too, and the log says so: nothing from that poll is delivered.
 //!
 //! **At least once.** [`poll`] reads; [`commit`] moves the watermark, and the caller commits after it has handled
-//! what the poll returned. A process that stops in between reads the same records again.
+//! what the poll returned. A process that stops in between reads the same records again, so **a caller drops repeats
+//! by `(key, version)`**.
 //!
 //! The watermarks are kept in `connect-room-reads.json`, owner-only, per room with the `chatDid` that offered it: a
 //! room offered again under another pairing starts from a new baseline.
@@ -48,7 +49,11 @@ use super::room_write::{
     HostPort, WriteRefusal, check_answer, endpoint_allowed, trust_task_endpoint,
 };
 
-/// The host's listing, at the version a `read` leaf from `rooms/keys/present/0.2` is for.
+/// The host's listing, at the version a `read` leaf from `rooms/keys/present/0.2` is for. At VTI `0a749f27f` this
+/// version is a draft "superseded by rooms/records/list/0.8", and the pinned host serves 0.6, 0.7 and 0.8
+/// (`vti-rooms-host/src/files.rs:214,228,250`). 0.7 adds `order` (oldest or newest first) and 0.8 an exclusive
+/// `beforeVersion`; the reader needs neither, and 0.8 requires only `roomId` and `presentation`, so its request is a
+/// valid 0.8 request and moving to 0.8 is a change of this constant.
 pub const LIST: &str = "https://trusttasks.org/spec/rooms/records/list/0.6";
 /// One record with its body.
 pub const GET: &str = "https://trusttasks.org/spec/rooms/records/get/0.3";
@@ -134,11 +139,24 @@ struct Places {
     rooms: BTreeMap<String, RoomPlace>,
 }
 
+/// The places kept beside `config_path`. A file that is there and cannot be read is moved aside
+/// (`connect-room-reads.json.unreadable-<when>`) and logged, and every room starts a new baseline, which delivers
+/// nothing.
 fn load_places(config_path: &Path) -> Places {
-    std::fs::read_to_string(state_path(config_path))
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+    let path = state_path(config_path);
+    let read = match std::fs::read_to_string(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Places::default(),
+        read => read.map_err(anyhow::Error::from),
+    };
+    match read.and_then(|raw| serde_json::from_str(&raw).map_err(anyhow::Error::from)) {
+        Ok(places) => places,
+        Err(e) => {
+            let aside = crate::config::aside_path(&path, chrono::Utc::now());
+            let moved = std::fs::rename(&path, &aside);
+            tracing::warn!(error = %e, aside = %aside.display(), moved = moved.is_ok(), "the rooms' read places could not be read, so each room starts a new baseline");
+            Places::default()
+        }
+    }
 }
 
 /// The place kept for `room_id`, if any.
@@ -186,6 +204,7 @@ pub fn commit(config_path: &Path, polled: &Polled) -> anyhow::Result<()> {
     std::fs::rename(&tmp, &path).inspect_err(|_| {
         std::fs::remove_file(&tmp).ok();
     })?;
+    crate::config::sync_folder_of(&path)?;
     Ok(())
 }
 
@@ -234,10 +253,6 @@ pub async fn poll(
     let kept = place(config_path, room_id).filter(|p| p.offered_by == room.offered_by);
     let since = kept.as_ref().map(|p| p.watermark);
     let baseline = kept.as_ref().is_none_or(|p| p.baselining);
-    let presentation = match vta.present_read(room_id).await {
-        Ok(reply) => reply.get("presentation").cloned().unwrap_or(reply),
-        Err(e) => return Ok(Err(ReadRefusal::NoReadLeaf(e.to_string()))),
-    };
     // 2 and 6. The endpoint the host DID's document names, and only a public host name over https.
     let document = match host.host_document(&room.host_did).await {
         Ok(d) => d,
@@ -252,6 +267,11 @@ pub async fn poll(
     if let Err(why) = endpoint_allowed(&endpoint) {
         return Ok(Err(ReadRefusal::NoReachableEndpoint(why)));
     }
+    // The leaf is minted only for a host that passed the checks above.
+    let presentation = match vta.present_read(room_id).await {
+        Ok(reply) => reply.get("presentation").cloned().unwrap_or(reply),
+        Err(e) => return Ok(Err(ReadRefusal::NoReadLeaf(e.to_string()))),
+    };
     // 3 and 4. The listing, page by page, each request signed as K_a and each answer checked as the host's.
     let mut listed: Vec<Value> = Vec::new();
     let mut cursor: Option<String> = None;
@@ -284,6 +304,12 @@ pub async fn poll(
                 "the listing has no records".into(),
             )));
         };
+        if records.len() > PAGE_LIMIT as usize {
+            return Ok(Err(ReadRefusal::Malformed(format!(
+                "the host listed {} records on a page of {PAGE_LIMIT}",
+                records.len()
+            ))));
+        }
         listed.extend(records.iter().cloned());
         match text(&answer, "nextCursor") {
             Some(next) => cursor = Some(next),
