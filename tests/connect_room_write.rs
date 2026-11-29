@@ -10,8 +10,8 @@ use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
 use vta_agent_memory::connect::room_offer::apply;
 use vta_agent_memory::connect::room_write::{
-    HostPort, PUT, RoomVta, WriteRefusal, build_request, check_answer, endpoint_allowed, intents,
-    intents_path, trust_task_endpoint, write,
+    HostPort, PUT, RoomVta, WriteRefusal, build_request, check_answer, endpoint_allowed,
+    host_did_allowed, intents, intents_path, trust_task_endpoint, write,
 };
 use vta_agent_memory::connect::vdc::signed_by;
 use vta_sdk::error::VtaError;
@@ -103,6 +103,8 @@ struct FakeHost {
     config: PathBuf,
     resolver: TrustTaskVmResolver,
     unreachable: bool,
+    /// The DIDs whose document was asked for.
+    asked: RefCell<Vec<String>>,
 }
 
 impl FakeHost {
@@ -118,12 +120,14 @@ impl FakeHost {
             config: config.to_path_buf(),
             resolver: TrustTaskVmResolver::did_key_only(),
             unreachable: false,
+            asked: RefCell::new(Vec::new()),
         }
     }
 }
 
 impl HostPort for FakeHost {
-    async fn host_document(&self, _: &str) -> Result<Value, String> {
+    async fn host_document(&self, host_did: &str) -> Result<Value, String> {
+        self.asked.borrow_mut().push(host_did.to_string());
         Ok(self.document.clone())
     }
     async fn post(&self, url: &str, body: String) -> Result<String, String> {
@@ -530,4 +534,93 @@ async fn the_intent_is_recorded_before_the_send_and_kept_when_the_host_is_unreac
             .mode();
         assert_eq!(mode & 0o077, 0, "{mode:o}");
     }
+}
+
+// --- the host lookup's own checks ---------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_document_asked_for_is_the_registered_host_s_never_the_room_s() {
+    let (agent, host) = (party(), party());
+    let host_did = host.did.clone();
+    let (_dir, config) = offered_room(&host_did);
+    let h = FakeHost::new(host, &agent.did, &config);
+    write(
+        &config,
+        &FakeVta::default(),
+        &h,
+        &agent.key,
+        ROOM,
+        "k1",
+        body("hi"),
+        now(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(*h.asked.borrow(), vec![host_did], "the host's DID, once");
+    assert!(!h.asked.borrow().iter().any(|d| d == ROOM));
+}
+
+#[test]
+fn the_real_lookup_takes_only_a_did_webvh_on_a_public_host_name() {
+    for did in [
+        "did:scid:vh:1:QmHost?src=localhost%3A8080",
+        "did:scid:vh:1:QmHost?src=evil.example",
+        "did:web:127.0.0.1",
+        "did:web:host.example",
+        "did:webs:host.example",
+        "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+        "did:peer:2.Ez6LS",
+        "did:webvh:QmHost:127.0.0.1",
+        "did:webvh:QmHost:10.0.0.7%3A8443",
+        "did:webvh:QmHost:localhost%3A8443",
+        "did:webvh:QmHost:host.local",
+        "did:webvh:QmHost:host",
+    ] {
+        assert!(host_did_allowed(did).is_err(), "{did}");
+    }
+    // Control: a did:webvh on a public host name, with or without a port and a path.
+    for did in [
+        "did:webvh:QmHost:community.example",
+        "did:webvh:QmHost:community.example%3A8443",
+        "did:webvh:QmHost:community.example:rooms:host",
+    ] {
+        assert!(host_did_allowed(did).is_ok(), "{did}");
+    }
+}
+
+#[tokio::test]
+async fn a_profile_that_cannot_be_read_refuses_the_write_and_nothing_is_sent() {
+    struct Unreadable;
+    impl RoomVta for Unreadable {
+        async fn present_write(&self, _: &str) -> Result<Value, VtaError> {
+            Ok(json!({ "presentation": {} }))
+        }
+        async fn check_members(&self, _: &str, _: &str, _: &Value) -> Result<(), VtaError> {
+            Err(VtaError::Other("the room profile could not be read".into()))
+        }
+    }
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    let h = FakeHost::new(host, &agent.did, &config);
+    assert!(matches!(
+        write(
+            &config,
+            &Unreadable,
+            &h,
+            &agent.key,
+            ROOM,
+            "k1",
+            body("hi"),
+            now()
+        )
+        .await
+        .unwrap(),
+        Err(WriteRefusal::ProfileUnreadable(_))
+    ));
+    assert!(h.posts.borrow().is_empty());
+    assert!(
+        h.asked.borrow().is_empty(),
+        "not even the host's document was asked for"
+    );
 }

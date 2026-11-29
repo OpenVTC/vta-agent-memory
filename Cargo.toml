@@ -85,6 +85,9 @@ base64 = "0.23"
 # The room writer (D52) checks a host's endpoint is `https` with a domain name, never an IP literal. Already in the
 # graph (reqwest's).
 url = "2"
+# The room writer keeps the DID client its host port starts with, so it names the type. Already in the graph
+# (vta-sdk's, at this version); its features come from there.
+affinidi-did-resolver-cache-sdk = { version = "0.9", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"
