@@ -1,0 +1,533 @@
+//! The agent's own room records (RM2), held to D52's six bounds, each with a control, against a fake VTA and a fake
+//! host whose answers are signed by the host's own `did:key`.
+
+mod common;
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+use serde_json::{Map, Value, json};
+use vta_agent_memory::connect::room_offer::apply;
+use vta_agent_memory::connect::room_write::{
+    HostPort, PUT, RoomVta, WriteRefusal, build_request, check_answer, endpoint_allowed, intents,
+    intents_path, trust_task_endpoint, write,
+};
+use vta_agent_memory::connect::vdc::signed_by;
+use vta_sdk::error::VtaError;
+use vta_sdk::trust_task_proof::{TrustTaskVmResolver, verify_trust_task_proof_value};
+use vta_sdk::trust_task_sign::{HolderKey, build_signed_with};
+
+const ROOM: &str = "did:webvh:QmRoom:rooms.example";
+const ENDPOINT: &str = "https://host.example/trust-tasks";
+
+struct Party {
+    did: String,
+    key: HolderKey,
+}
+
+fn party() -> Party {
+    let (did, private) = common::did_key();
+    Party {
+        key: HolderKey::from_did_key(&did, &private).unwrap(),
+        did,
+    }
+}
+
+fn now() -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339("2026-11-29T12:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc)
+}
+
+/// A configuration folder whose registry holds `ROOM`, hosted by `host_did`.
+fn offered_room(host_did: &str) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let offer = json!({ "version": "1.0", "roomId": ROOM, "hostDid": host_did, "tier": "open" });
+    apply(
+        &config,
+        offer.as_object().unwrap(),
+        now(),
+        "urn:uuid:00000000-0000-4000-8000-000000000001",
+        &[],
+    )
+    .unwrap()
+    .unwrap();
+    (dir, config)
+}
+
+#[derive(Default)]
+struct FakeVta {
+    no_leaf: bool,
+    refused_members: Vec<String>,
+    calls: RefCell<usize>,
+}
+
+impl RoomVta for FakeVta {
+    async fn present_write(&self, room_id: &str) -> Result<Value, VtaError> {
+        *self.calls.borrow_mut() += 1;
+        if self.no_leaf {
+            return Err(VtaError::Validation(
+                "no room-present grant for this room".into(),
+            ));
+        }
+        Ok(
+            json!({ "presentation": { "room": room_id, "leaf": "w" }, "expiresAt": "2026-11-29T12:05:00Z" }),
+        )
+    }
+    async fn check_members(&self, room_id: &str, _: &str, _: &Value) -> Result<(), VtaError> {
+        *self.calls.borrow_mut() += 1;
+        if self.refused_members.is_empty() {
+            Ok(())
+        } else {
+            Err(VtaError::RecordMembersNotPermitted {
+                room_id: room_id.into(),
+                refused: self.refused_members.clone(),
+                listed: Vec::new(),
+                unresolved: None,
+            })
+        }
+    }
+}
+
+/// A host: its DID document, the POSTs it saw, and an answer signed by `signer` addressed to `answer_to`.
+struct FakeHost {
+    document: Value,
+    signer: Party,
+    answer_to: String,
+    answer_payload: Value,
+    posts: RefCell<Vec<(String, String)>>,
+    /// Whether the intent log held a line when the POST arrived.
+    intent_seen_at_post: RefCell<Option<bool>>,
+    config: PathBuf,
+    resolver: TrustTaskVmResolver,
+    unreachable: bool,
+}
+
+impl FakeHost {
+    fn new(host: Party, agent_did: &str, config: &Path) -> Self {
+        Self {
+            document: json!({ "id": host.did, "service": [
+                { "id": "#tt", "type": "TrustTaskHTTPS", "serviceEndpoint": ENDPOINT } ] }),
+            signer: host,
+            answer_to: agent_did.to_string(),
+            answer_payload: json!({ "key": "k1", "version": 1 }),
+            posts: RefCell::new(Vec::new()),
+            intent_seen_at_post: RefCell::new(None),
+            config: config.to_path_buf(),
+            resolver: TrustTaskVmResolver::did_key_only(),
+            unreachable: false,
+        }
+    }
+}
+
+impl HostPort for FakeHost {
+    async fn host_document(&self, _: &str) -> Result<Value, String> {
+        Ok(self.document.clone())
+    }
+    async fn post(&self, url: &str, body: String) -> Result<String, String> {
+        *self.intent_seen_at_post.borrow_mut() = Some(!intents(&self.config).is_empty());
+        self.posts.borrow_mut().push((url.to_string(), body));
+        if self.unreachable {
+            return Err("connection refused".into());
+        }
+        build_signed_with(
+            PUT,
+            self.answer_payload.clone(),
+            &self.signer.key,
+            &self.answer_to,
+        )
+        .await
+        .map_err(|e| e.to_string())
+    }
+    fn resolver(&self) -> &TrustTaskVmResolver {
+        &self.resolver
+    }
+}
+
+fn body(text: &str) -> Map<String, Value> {
+    json!({ "kind": "message", "text": text })
+        .as_object()
+        .unwrap()
+        .clone()
+}
+
+// --- bound 1: only the hosts of rooms in the registry ------------------------------------------------------------
+
+#[tokio::test]
+async fn a_room_keyring_did_not_offer_is_refused_before_anything_is_asked() {
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    let vta = FakeVta::default();
+    let h = FakeHost::new(host, &agent.did, &config);
+    let other = "did:webvh:QmOther:rooms.example";
+    assert_eq!(
+        write(
+            &config,
+            &vta,
+            &h,
+            &agent.key,
+            other,
+            "k1",
+            body("hi"),
+            now()
+        )
+        .await
+        .unwrap(),
+        Err(WriteRefusal::RoomNotOffered(other.into()))
+    );
+    assert_eq!(*vta.calls.borrow(), 0, "the VTA was not asked");
+    assert!(h.posts.borrow().is_empty(), "no host was contacted");
+    // Control: the offered room is written.
+    assert!(
+        write(&config, &vta, &h, &agent.key, ROOM, "k1", body("hi"), now())
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    assert_eq!(h.posts.borrow().len(), 1);
+}
+
+// --- bound 2: the endpoint is the one the host DID's document names ----------------------------------------------
+
+#[tokio::test]
+async fn the_request_goes_to_the_endpoint_the_host_document_names_and_nowhere_else() {
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    let vta = FakeVta::default();
+    let h = FakeHost::new(host, &agent.did, &config);
+    write(&config, &vta, &h, &agent.key, ROOM, "k1", body("hi"), now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(h.posts.borrow()[0].0, ENDPOINT);
+    // A document naming no such service, or two, gives no endpoint, and nothing is sent.
+    for services in [
+        json!([]),
+        json!([{ "type": "DIDCommMessaging", "serviceEndpoint": "https://x.example" }]),
+        json!([{ "type": "TrustTaskHTTPS", "serviceEndpoint": "https://a.example/tt" },
+                            { "type": "TrustTaskHTTPS", "serviceEndpoint": "https://b.example/tt" }]),
+    ] {
+        let doc = json!({ "service": services });
+        assert_eq!(trust_task_endpoint(&doc), None, "{doc}");
+        let (agent, host) = (party(), party());
+        let (_dir, config) = offered_room(&host.did);
+        let mut h = FakeHost::new(host, &agent.did, &config);
+        h.document = doc;
+        assert!(matches!(
+            write(&config, &vta, &h, &agent.key, ROOM, "k1", body("hi"), now())
+                .await
+                .unwrap(),
+            Err(WriteRefusal::NoReachableEndpoint(_))
+        ));
+        assert!(h.posts.borrow().is_empty());
+    }
+    // Control: one service, as a string or as an object with a `uri`, is the endpoint.
+    assert_eq!(
+        trust_task_endpoint(
+            &json!({ "service": [{ "type": ["TrustTaskHTTPS"], "serviceEndpoint": { "uri": ENDPOINT } }] })
+        ),
+        Some(ENDPOINT.into())
+    );
+}
+
+// --- bound 3: signed as K_a, with recipient the host DID ---------------------------------------------------------
+
+#[tokio::test]
+async fn the_request_is_signed_as_the_agent_and_addressed_to_the_host() {
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    let vta = FakeVta::default();
+    let host_did = host.did.clone();
+    let h = FakeHost::new(host, &agent.did, &config);
+    write(&config, &vta, &h, &agent.key, ROOM, "k1", body("hi"), now())
+        .await
+        .unwrap()
+        .unwrap();
+    let sent: Value = serde_json::from_str(&h.posts.borrow()[0].1).unwrap();
+    assert_eq!(sent["type"], PUT);
+    assert_eq!(sent["recipient"], host_did);
+    assert_eq!(sent["issuer"], agent.did);
+    assert_eq!(sent["payload"]["roomId"], ROOM);
+    assert_eq!(sent["payload"]["key"], "k1");
+    assert_eq!(sent["payload"]["cleartext"]["text"], "hi");
+    assert!(sent["payload"]["presentation"].is_object());
+    assert!(signed_by(&sent, &agent.did));
+    assert_eq!(
+        verify_trust_task_proof_value(&sent, &TrustTaskVmResolver::did_key_only())
+            .await
+            .unwrap(),
+        agent.did
+    );
+    // Control: the same request built by another key does not verify as the agent.
+    let other = party();
+    let forged: Value = serde_json::from_str(
+        &build_request(&other.key, ROOM, &host_did, "k1", &json!({}), &body("hi"))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_ne!(
+        verify_trust_task_proof_value(&forged, &TrustTaskVmResolver::did_key_only())
+            .await
+            .unwrap(),
+        agent.did
+    );
+}
+
+// --- bound 4: the answer is verified as the host DID -------------------------------------------------------------
+
+#[tokio::test]
+async fn an_answer_not_signed_by_the_host_or_not_to_this_agent_is_refused() {
+    let (agent, host, stranger) = (party(), party(), party());
+    let r = TrustTaskVmResolver::did_key_only();
+    let payload = json!({ "key": "k1" });
+    let by_host = build_signed_with(PUT, payload.clone(), &host.key, &agent.did)
+        .await
+        .unwrap();
+    // Control: the host's own answer to this agent is taken.
+    assert_eq!(
+        check_answer(&by_host, &host.did, &agent.did, &r).await,
+        Ok(payload.clone())
+    );
+    // Signed by someone else.
+    let by_stranger = build_signed_with(PUT, payload.clone(), &stranger.key, &agent.did)
+        .await
+        .unwrap();
+    assert!(matches!(
+        check_answer(&by_stranger, &host.did, &agent.did, &r).await,
+        Err(WriteRefusal::AnswerNotFromHost(_))
+    ));
+    // Its proof naming another DID's method is refused before anything is verified.
+    let mut renamed: Value = serde_json::from_str(&by_host).unwrap();
+    renamed["proof"]["verificationMethod"] = json!("did:webvh:QmOther:other.example#key-0");
+    match check_answer(&renamed.to_string(), &host.did, &agent.did, &r).await {
+        Err(WriteRefusal::AnswerNotFromHost(why)) => assert!(why.contains("own DID"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    // Addressed to another agent.
+    let to_other = build_signed_with(PUT, payload.clone(), &host.key, &stranger.did)
+        .await
+        .unwrap();
+    assert!(matches!(
+        check_answer(&to_other, &host.did, &agent.did, &r).await,
+        Err(WriteRefusal::AnswerNotFromHost(_))
+    ));
+    // A refusal answer from the host gives its code.
+    let refused = build_signed_with(
+        PUT,
+        json!({ "error": { "code": "rooms/records/put:recordTooLarge" } }),
+        &host.key,
+        &agent.did,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        check_answer(&refused, &host.did, &agent.did, &r).await,
+        Err(WriteRefusal::HostRefused(
+            "rooms/records/put:recordTooLarge".into()
+        ))
+    );
+    // Through the writer: a host whose answer is signed by another key does not count as written.
+    let (_dir, config) = offered_room(&host.did);
+    let h = FakeHost {
+        signer: stranger,
+        ..FakeHost::new(party(), &agent.did, &config)
+    };
+    assert!(matches!(
+        write(
+            &config,
+            &FakeVta::default(),
+            &h,
+            &agent.key,
+            ROOM,
+            "k1",
+            body("hi"),
+            now()
+        )
+        .await
+        .unwrap(),
+        Err(WriteRefusal::AnswerNotFromHost(_))
+    ));
+}
+
+// --- bound 5: nothing is fetched by reference from a record ------------------------------------------------------
+
+#[tokio::test]
+async fn links_in_a_record_are_sent_as_text_and_never_followed() {
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    let h = FakeHost::new(host, &agent.did, &config);
+    let mut with_links = body("see https://evil.example/payload");
+    with_links.insert(
+        "file".into(),
+        json!({ "url": "https://evil.example/f", "name": "f" }),
+    );
+    write(
+        &config,
+        &FakeVta::default(),
+        &h,
+        &agent.key,
+        ROOM,
+        "k1",
+        with_links,
+        now(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let posts = h.posts.borrow().clone();
+    assert_eq!(posts.len(), 1, "one request, and only to the host");
+    assert_eq!(posts[0].0, ENDPOINT);
+    let sent: Value = serde_json::from_str(&posts[0].1).unwrap();
+    assert_eq!(
+        sent["payload"]["cleartext"]["file"]["url"], "https://evil.example/f",
+        "sent as text"
+    );
+    // Control: a record with no link makes the same one request.
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    let h = FakeHost::new(host, &agent.did, &config);
+    write(
+        &config,
+        &FakeVta::default(),
+        &h,
+        &agent.key,
+        ROOM,
+        "k1",
+        body("hi"),
+        now(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(h.posts.borrow().len(), 1);
+}
+
+// --- bound 6: IP literals and private hosts are refused ----------------------------------------------------------
+
+#[tokio::test]
+async fn an_endpoint_on_an_ip_literal_or_a_private_host_is_refused_and_nothing_is_sent() {
+    for url in [
+        "https://127.0.0.1/trust-tasks",
+        "https://10.0.0.7/trust-tasks",
+        "https://93.184.216.34/trust-tasks",
+        "https://[::1]/trust-tasks",
+        "https://localhost/trust-tasks",
+        "https://host.local/trust-tasks",
+        "https://host/trust-tasks",
+        "http://host.example/trust-tasks",
+        "https://user@host.example/trust-tasks",
+    ] {
+        assert!(endpoint_allowed(url).is_err(), "{url}");
+        let (agent, host) = (party(), party());
+        let (_dir, config) = offered_room(&host.did);
+        let mut h = FakeHost::new(host, &agent.did, &config);
+        h.document = json!({ "service": [{ "type": "TrustTaskHTTPS", "serviceEndpoint": url }] });
+        assert!(
+            matches!(
+                write(
+                    &config,
+                    &FakeVta::default(),
+                    &h,
+                    &agent.key,
+                    ROOM,
+                    "k1",
+                    body("hi"),
+                    now()
+                )
+                .await
+                .unwrap(),
+                Err(WriteRefusal::NoReachableEndpoint(_))
+            ),
+            "{url}"
+        );
+        assert!(h.posts.borrow().is_empty(), "{url}: nothing sent");
+    }
+    // Control: a public host name over https.
+    assert!(endpoint_allowed(ENDPOINT).is_ok());
+}
+
+// --- around the bounds ------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn no_write_leaf_means_no_write_and_its_own_refusal() {
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    let h = FakeHost::new(host, &agent.did, &config);
+    let vta = FakeVta {
+        no_leaf: true,
+        ..FakeVta::default()
+    };
+    assert!(matches!(
+        write(&config, &vta, &h, &agent.key, ROOM, "k1", body("hi"), now())
+            .await
+            .unwrap(),
+        Err(WriteRefusal::NoWriteLeaf(_))
+    ));
+    assert!(h.posts.borrow().is_empty());
+}
+
+#[tokio::test]
+async fn members_the_profile_does_not_list_are_dropped_and_reported() {
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    let h = FakeHost::new(host, &agent.did, &config);
+    let vta = FakeVta {
+        refused_members: vec!["kind".into()],
+        ..FakeVta::default()
+    };
+    let written = write(&config, &vta, &h, &agent.key, ROOM, "k1", body("hi"), now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(written.dropped_members, vec!["kind".to_string()]);
+    let sent: Value = serde_json::from_str(&h.posts.borrow()[0].1).unwrap();
+    assert!(sent["payload"]["cleartext"].get("kind").is_none());
+    assert_eq!(sent["payload"]["cleartext"]["text"], "hi");
+}
+
+#[tokio::test]
+async fn the_intent_is_recorded_before_the_send_and_kept_when_the_host_is_unreachable() {
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    let mut h = FakeHost::new(host, &agent.did, &config);
+    h.unreachable = true;
+    assert!(matches!(
+        write(
+            &config,
+            &FakeVta::default(),
+            &h,
+            &agent.key,
+            ROOM,
+            "k1",
+            body("hi"),
+            now()
+        )
+        .await
+        .unwrap(),
+        Err(WriteRefusal::HostUnreachable(_))
+    ));
+    assert_eq!(
+        *h.intent_seen_at_post.borrow(),
+        Some(true),
+        "recorded before the send"
+    );
+    let recorded = intents(&config);
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(
+        (recorded[0].key.as_str(), recorded[0].room_id.as_str()),
+        ("k1", ROOM)
+    );
+    assert_eq!(recorded[0].kind.as_deref(), Some("message"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(intents_path(&config))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0, "{mode:o}");
+    }
+}
