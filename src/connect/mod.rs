@@ -21,6 +21,7 @@ pub mod pair;
 pub mod pairing;
 pub mod persona;
 pub mod room_offer;
+pub mod room_write;
 pub mod seen;
 pub mod settings;
 pub mod vdc;

@@ -1,0 +1,386 @@
+//! The agent's own records in a room (track 4's RM2; plan §3.6 and D52).
+//!
+//! A delegate is refused `rooms/keys/act`, so the VTA does not write for the agent. The agent mints a `write` leaf
+//! with `rooms/keys/present` and sends `rooms/records/put/0.5` to the room's host itself. **D52's bounds, each held
+//! here and each tested:**
+//!
+//! 1. **Only the hosts of rooms in the agent's room registry** (`connect-rooms.json`, the rooms Keyring offered it):
+//!    a room not there is refused before anything is asked of anyone ([`WriteRefusal::RoomNotOffered`]).
+//! 2. **The endpoint is the one the host DID's document names**: its `TrustTaskHTTPS` service
+//!    ([`trust_task_endpoint`]), never a URL from anywhere else.
+//! 3. **The request is signed as `K_a`, with `recipient` the host DID** ([`build_request`]).
+//! 4. **The answer is verified as the host DID**: its proof must name the host's own DID before it is verified
+//!    ([`super::vdc::signed_by`]), so verifying resolves no other DID, and then it must verify as the host
+//!    ([`check_answer`]).
+//! 5. **Nothing is fetched by reference from a record**: the writer sends the body as given and dereferences nothing
+//!    in it, and the only request it makes beyond the VTA is the one POST to the host's endpoint.
+//! 6. **IP literals and private hosts are refused**: the endpoint must be `https` with a host that is a domain name,
+//!    and pass the SDK's public-only guard ([`endpoint_allowed`]); the POST goes through the SDK's hardened
+//!    foreign-fetch client, whose resolver refuses a name that answers with a private address.
+//!
+//! Before the send, the writer records its intent in `connect-room-writes.jsonl` (owner-only, one JSON line per
+//! write), so a restart can tell a write never sent from one sent whose answer was lost, by reading the room for the
+//! record's `key`.
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use vta_sdk::error::VtaError;
+use vta_sdk::trust_task_proof::{TrustTaskVmResolver, verify_trust_task_proof_value};
+use vta_sdk::trust_task_sign::{HolderKey, build_signed_with};
+
+use super::room_offer::{OfferedRoom, offered};
+
+/// The host request that writes a record, at the version an open room's message, reply or reaction needs.
+pub const PUT: &str = "https://trusttasks.org/spec/rooms/records/put/0.5";
+/// The service a room host's DID document publishes for Trust Tasks over HTTPS.
+pub const HOST_SERVICE: &str = "TrustTaskHTTPS";
+
+pub fn intents_path(config_path: &Path) -> PathBuf {
+    config_path.with_file_name("connect-room-writes.jsonl")
+}
+
+/// What the writer needs of the agent's VTA: a `write` leaf, and the room profile's rule for the body's members.
+pub trait RoomVta {
+    fn present_write(&self, room_id: &str) -> impl Future<Output = Result<Value, VtaError>>;
+    fn check_members(
+        &self,
+        room_id: &str,
+        host_did: &str,
+        body: &Value,
+    ) -> impl Future<Output = Result<(), VtaError>>;
+}
+
+impl RoomVta for vta_sdk::client::VtaClient {
+    fn present_write(&self, room_id: &str) -> impl Future<Output = Result<Value, VtaError>> {
+        self.room_present(room_id, "write")
+    }
+    fn check_members(
+        &self,
+        room_id: &str,
+        host_did: &str,
+        body: &Value,
+    ) -> impl Future<Output = Result<(), VtaError>> {
+        self.room_check_record_members(room_id, host_did, None, body)
+    }
+}
+
+/// What the writer needs of the network beyond the VTA: the host DID's document, a POST to the endpoint it names, and
+/// a resolver to verify the host's answer with. [`NetworkHost`] is the real one.
+pub trait HostPort {
+    /// The host DID's resolved document, as JSON.
+    fn host_document(&self, host_did: &str) -> impl Future<Output = Result<Value, String>>;
+    /// POST `body` to `url`; the answer's body.
+    fn post(&self, url: &str, body: String) -> impl Future<Output = Result<String, String>>;
+    fn resolver(&self) -> &TrustTaskVmResolver;
+}
+
+/// The real host port: the SDK's shared DID resolver in local mode (never a resolver service named by the
+/// environment), and its hardened foreign-fetch client.
+pub struct NetworkHost {
+    resolver: TrustTaskVmResolver,
+}
+
+impl NetworkHost {
+    pub async fn new() -> anyhow::Result<Self> {
+        let did = vta_sdk::resolver::shared_did_resolver(None)
+            .await
+            .map_err(|e| anyhow::anyhow!("the DID resolver did not start: {e}"))?;
+        Ok(Self {
+            resolver: TrustTaskVmResolver::new(did),
+        })
+    }
+}
+
+impl HostPort for NetworkHost {
+    async fn host_document(&self, host_did: &str) -> Result<Value, String> {
+        let did = vta_sdk::resolver::shared_did_resolver(None)
+            .await
+            .map_err(|e| format!("the DID resolver did not start: {e}"))?;
+        let resolved = did
+            .resolve(host_did)
+            .await
+            .map_err(|e| format!("the room host's DID did not resolve: {e}"))?;
+        serde_json::to_value(&resolved.doc).map_err(|e| e.to_string())
+    }
+    async fn post(&self, url: &str, body: String) -> Result<String, String> {
+        let answer = vta_sdk::http::foreign_fetch_client()
+            .post(url)
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| format!("the room host did not answer: {e}"))?;
+        answer
+            .text()
+            .await
+            .map_err(|e| format!("the room host's answer could not be read: {e}"))
+    }
+    fn resolver(&self) -> &TrustTaskVmResolver {
+        &self.resolver
+    }
+}
+
+/// What a write did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Written {
+    /// The record's key in the room.
+    pub key: String,
+    /// The host's answer payload.
+    pub answer: Value,
+    /// Members the room's profile does not list, dropped from the body before it was sent.
+    pub dropped_members: Vec<String>,
+}
+
+/// Why a record was not written, each in its own words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteRefusal {
+    /// The room is not one Keyring offered this agent (D52's first bound). Nothing was asked of anyone.
+    RoomNotOffered(String),
+    /// The VTA gave no `write` leaf: without one the agent does not write (plan §3.13).
+    NoWriteLeaf(String),
+    /// The host's DID document names no `TrustTaskHTTPS` endpoint, or one this writer may not reach.
+    NoReachableEndpoint(String),
+    /// The host could not be reached, or its answer read.
+    HostUnreachable(String),
+    /// The answer is not signed by the host's own DID, or does not verify as it.
+    AnswerNotFromHost(String),
+    /// The host refused the write, with its code.
+    HostRefused(String),
+}
+
+impl WriteRefusal {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::RoomNotOffered(_) => "room-not-offered",
+            Self::NoWriteLeaf(_) => "no-write-leaf",
+            Self::NoReachableEndpoint(_) => "no-reachable-endpoint",
+            Self::HostUnreachable(_) => "host-unreachable",
+            Self::AnswerNotFromHost(_) => "answer-not-from-host",
+            Self::HostRefused(_) => "host-refused",
+        }
+    }
+}
+
+/// D52's second bound: the `TrustTaskHTTPS` service endpoint the host DID's document names, as a string; `None` when
+/// it names none, or more than one.
+pub fn trust_task_endpoint(document: &Value) -> Option<String> {
+    let services = document.get("service")?.as_array()?;
+    let named: Vec<String> = services
+        .iter()
+        .filter(|s| {
+            let t = s.get("type");
+            t.and_then(Value::as_str) == Some(HOST_SERVICE)
+                || t.and_then(Value::as_array)
+                    .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(HOST_SERVICE)))
+        })
+        .filter_map(|s| match s.get("serviceEndpoint") {
+            Some(Value::String(u)) => Some(u.clone()),
+            Some(Value::Object(o)) => o.get("uri").and_then(Value::as_str).map(str::to_string),
+            _ => None,
+        })
+        .collect();
+    match named.as_slice() {
+        [one] => Some(one.clone()),
+        _ => None,
+    }
+}
+
+/// D52's sixth bound: `https`, a host that is a domain name (never an IP literal), and the SDK's public-only guard.
+pub fn endpoint_allowed(url: &str) -> Result<(), String> {
+    let parsed = url::Url::parse(url).map_err(|e| format!("not a URL: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err(format!("{url} is not https"));
+    }
+    match parsed.host() {
+        Some(url::Host::Domain(name)) if name.contains('.') => {}
+        Some(url::Host::Domain(name)) => return Err(format!("{name} is not a public host name")),
+        Some(_) => return Err(format!("{url} names an IP address, not a host name")),
+        None => return Err(format!("{url} names no host")),
+    }
+    vta_sdk::http::guard_public_url(url).map_err(|e| e.to_string())
+}
+
+/// D52's third bound: the `rooms/records/put/0.5` request for `body` under `key`, signed as `key_a` (the agent's
+/// `K_a`) with `recipient` the host DID.
+pub async fn build_request(
+    key_a: &HolderKey,
+    room_id: &str,
+    host_did: &str,
+    record_key: &str,
+    presentation: &Value,
+    body: &Map<String, Value>,
+) -> anyhow::Result<String> {
+    let payload = json!({
+        "roomId": room_id,
+        "key": record_key,
+        "presentation": presentation,
+        "cleartext": body,
+    });
+    build_signed_with(PUT, payload, key_a, host_did)
+        .await
+        .map_err(|e| anyhow::anyhow!("the write request could not be signed: {e}"))
+}
+
+/// D52's fourth bound: the host's answer is signed by the host DID's own method (checked before anything is
+/// resolved), verifies as the host DID, and is addressed to this agent. A refusal answer gives the host's code.
+pub async fn check_answer(
+    raw: &str,
+    host_did: &str,
+    agent_did: &str,
+    resolver: &TrustTaskVmResolver,
+) -> Result<Value, WriteRefusal> {
+    let answer: Value = serde_json::from_str(raw)
+        .map_err(|e| WriteRefusal::AnswerNotFromHost(format!("the answer is not JSON: {e}")))?;
+    if !super::vdc::signed_by(&answer, host_did) {
+        return Err(WriteRefusal::AnswerNotFromHost(
+            "the answer's proof does not name the host's own DID".into(),
+        ));
+    }
+    match verify_trust_task_proof_value(&answer, resolver).await {
+        Ok(signer) if signer == host_did => {}
+        Ok(signer) => {
+            return Err(WriteRefusal::AnswerNotFromHost(format!(
+                "the answer verifies as {signer}, not the host"
+            )));
+        }
+        Err(e) => return Err(WriteRefusal::AnswerNotFromHost(e.to_string())),
+    }
+    if answer.get("recipient").and_then(Value::as_str) != Some(agent_did) {
+        return Err(WriteRefusal::AnswerNotFromHost(
+            "the answer is not addressed to this agent".into(),
+        ));
+    }
+    if let Some(code) = answer
+        .pointer("/payload/error/code")
+        .or_else(|| answer.pointer("/error/code"))
+        .and_then(Value::as_str)
+    {
+        return Err(WriteRefusal::HostRefused(code.to_string()));
+    }
+    Ok(answer.get("payload").cloned().unwrap_or(Value::Null))
+}
+
+/// One line of the intent log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Intent {
+    pub key: String,
+    pub room_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    pub at: DateTime<Utc>,
+}
+
+fn record_intent(config_path: &Path, intent: &Intent) -> anyhow::Result<()> {
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = intents_path(config_path);
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(&path)?;
+    writeln!(file, "{}", serde_json::to_string(intent)?)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// The intents recorded beside `config_path`, oldest first.
+pub fn intents(config_path: &Path) -> Vec<Intent> {
+    std::fs::read_to_string(intents_path(config_path))
+        .map(|raw| {
+            raw.lines()
+                .filter_map(|l| serde_json::from_str(l).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Write `body` to `room_id` as the agent, within D52's bounds, under `record_key`.
+#[allow(clippy::too_many_arguments)]
+pub async fn write(
+    config_path: &Path,
+    vta: &impl RoomVta,
+    host: &impl HostPort,
+    key_a: &HolderKey,
+    room_id: &str,
+    record_key: &str,
+    body: Map<String, Value>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Result<Written, WriteRefusal>> {
+    // 1. Only a room Keyring offered this agent, before anything is asked of anyone.
+    let Some(room): Option<OfferedRoom> = offered(config_path)
+        .into_iter()
+        .find(|r| r.room_id == room_id)
+    else {
+        return Ok(Err(WriteRefusal::RoomNotOffered(room_id.to_string())));
+    };
+    // The room profile's members: one it does not list is dropped from the body, never sent.
+    let mut body = body;
+    let mut dropped_members = Vec::new();
+    if let Err(VtaError::RecordMembersNotPermitted { refused, .. }) = vta
+        .check_members(room_id, &room.host_did, &Value::Object(body.clone()))
+        .await
+    {
+        for member in &refused {
+            body.remove(member);
+        }
+        dropped_members = refused;
+    }
+    let presentation = match vta.present_write(room_id).await {
+        Ok(reply) => reply.get("presentation").cloned().unwrap_or(reply),
+        Err(e) => return Ok(Err(WriteRefusal::NoWriteLeaf(e.to_string()))),
+    };
+    // 2 and 6. The endpoint the host DID's document names, and only a public host name over https.
+    let document = match host.host_document(&room.host_did).await {
+        Ok(d) => d,
+        Err(e) => return Ok(Err(WriteRefusal::NoReachableEndpoint(e))),
+    };
+    let Some(endpoint) = trust_task_endpoint(&document) else {
+        return Ok(Err(WriteRefusal::NoReachableEndpoint(format!(
+            "the host's DID document names no single {HOST_SERVICE} service"
+        ))));
+    };
+    if let Err(why) = endpoint_allowed(&endpoint) {
+        return Ok(Err(WriteRefusal::NoReachableEndpoint(why)));
+    }
+    // 3. Signed as K_a, to the host.
+    let request = build_request(
+        key_a,
+        room_id,
+        &room.host_did,
+        record_key,
+        &presentation,
+        &body,
+    )
+    .await?;
+    record_intent(
+        config_path,
+        &Intent {
+            key: record_key.to_string(),
+            room_id: room_id.to_string(),
+            kind: body.get("kind").and_then(Value::as_str).map(str::to_string),
+            at: now,
+        },
+    )?;
+    let raw = match host.post(&endpoint, request).await {
+        Ok(r) => r,
+        Err(e) => return Ok(Err(WriteRefusal::HostUnreachable(e))),
+    };
+    // 4. The answer is the host's.
+    Ok(
+        match check_answer(&raw, &room.host_did, key_a.holder_did(), host.resolver()).await {
+            Ok(answer) => Ok(Written {
+                key: record_key.to_string(),
+                answer,
+                dropped_members,
+            }),
+            Err(refusal) => Err(refusal),
+        },
+    )
+}
