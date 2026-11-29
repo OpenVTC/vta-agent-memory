@@ -18,6 +18,10 @@
 //!    and pass the SDK's public-only guard ([`endpoint_allowed`]); the POST goes through the SDK's hardened
 //!    foreign-fetch client, whose resolver refuses a name that answers with a private address.
 //!
+//! **The host lookup is held to D52's bounds by its own checks**, not by anything the environment sets: the real
+//! port ([`NetworkHost`]) takes only a `did:webvh` on a public host name ([`host_did_allowed`]) before anything
+//! resolves it, and will not start in a process that allows private DID hosts.
+//!
 //! Before the send, the writer records its intent in `connect-room-writes.jsonl` (owner-only, one JSON line per
 //! write), so a restart can tell a write never sent from one sent whose answer was lost, by reading the room for the
 //! record's `key`.
@@ -82,29 +86,54 @@ pub trait HostPort {
 /// environment), and its hardened foreign-fetch client.
 pub struct NetworkHost {
     resolver: TrustTaskVmResolver,
+    /// The DID client built when the port started, under the host policy of that moment, and the only one its
+    /// document lookups use.
+    did: affinidi_did_resolver_cache_sdk::DIDCacheClient,
 }
 
 impl NetworkHost {
+    /// The real port. Refused in a process that allows private DID hosts (`VTA_ALLOW_PRIVATE_ENDPOINTS`, or the
+    /// SDK's process-wide opt-in): the host lookup's bounds are D52's and do not widen with the environment.
     pub async fn new() -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !vta_sdk::resolver::allow_private_did_hosts(),
+            "this process allows private DID hosts, so the agent does not write to room hosts from it"
+        );
         let did = vta_sdk::resolver::shared_did_resolver(None)
             .await
             .map_err(|e| anyhow::anyhow!("the DID resolver did not start: {e}"))?;
         Ok(Self {
-            resolver: TrustTaskVmResolver::new(did),
+            resolver: TrustTaskVmResolver::new(did.clone()),
+            did,
         })
+    }
+}
+
+impl NetworkHost {
+    /// The lookup itself: the allowlist, then the document from the client kept from start-up. [`HostPort::host_document`]
+    /// checks the setting first; this does not, so a test can show the kept client holds on its own.
+    async fn lookup(&self, host_did: &str) -> Result<Value, String> {
+        host_did_allowed(host_did)?;
+        let resolved = self
+            .did
+            .resolve(host_did)
+            .await
+            .map_err(|e| format!("the room host's DID did not resolve: {e}"))?;
+        serde_json::to_value(&resolved.doc).map_err(|e| e.to_string())
     }
 }
 
 impl HostPort for NetworkHost {
     async fn host_document(&self, host_did: &str) -> Result<Value, String> {
-        let did = vta_sdk::resolver::shared_did_resolver(None)
-            .await
-            .map_err(|e| format!("the DID resolver did not start: {e}"))?;
-        let resolved = did
-            .resolve(host_did)
-            .await
-            .map_err(|e| format!("the room host's DID did not resolve: {e}"))?;
-        serde_json::to_value(&resolved.doc).map_err(|e| e.to_string())
+        // Each lookup checks the setting again, and resolves with the client kept from start-up: a setting changed
+        // since then does not widen it.
+        if vta_sdk::resolver::allow_private_did_hosts() {
+            return Err(
+                "this process now allows private DID hosts, so the room host is not looked up"
+                    .into(),
+            );
+        }
+        self.lookup(host_did).await
     }
     async fn post(&self, url: &str, body: String) -> Result<String, String> {
         let answer = vta_sdk::http::foreign_fetch_client()
@@ -142,6 +171,8 @@ pub enum WriteRefusal {
     RoomNotOffered(String),
     /// The VTA gave no `write` leaf: without one the agent does not write (plan §3.13).
     NoWriteLeaf(String),
+    /// The room profile's rule for the body's members could not be read, so nothing was sent.
+    ProfileUnreadable(String),
     /// The host's DID document names no `TrustTaskHTTPS` endpoint, or one this writer may not reach.
     NoReachableEndpoint(String),
     /// The host could not be reached, or its answer read.
@@ -157,6 +188,7 @@ impl WriteRefusal {
         match self {
             Self::RoomNotOffered(_) => "room-not-offered",
             Self::NoWriteLeaf(_) => "no-write-leaf",
+            Self::ProfileUnreadable(_) => "profile-unreadable",
             Self::NoReachableEndpoint(_) => "no-reachable-endpoint",
             Self::HostUnreachable(_) => "host-unreachable",
             Self::AnswerNotFromHost(_) => "answer-not-from-host",
@@ -187,6 +219,17 @@ pub fn trust_task_endpoint(document: &Value) -> Option<String> {
         [one] => Some(one.clone()),
         _ => None,
     }
+}
+
+/// The room host DIDs the real lookup takes: a `did:webvh` whose host is a public host name, by the same rule as an
+/// endpoint ([`endpoint_allowed`]). Any other method is refused before anything resolves it: a `did:scid` may name
+/// another host to fetch from, and a `did:web` or `did:webs` may sit on an IP literal.
+pub fn host_did_allowed(did: &str) -> Result<(), String> {
+    let Some(host) = super::persona::webvh_host(did) else {
+        return Err(format!("{did} is not a did:webvh, so it is not looked up"));
+    };
+    endpoint_allowed(&format!("https://{host}/"))
+        .map_err(|why| format!("{did} is not on a public host name: {why}"))
 }
 
 /// D52's sixth bound: `https`, a host that is a domain name (never an IP literal), and the SDK's public-only guard.
@@ -323,14 +366,18 @@ pub async fn write(
     // The room profile's members: one it does not list is dropped from the body, never sent.
     let mut body = body;
     let mut dropped_members = Vec::new();
-    if let Err(VtaError::RecordMembersNotPermitted { refused, .. }) = vta
+    match vta
         .check_members(room_id, &room.host_did, &Value::Object(body.clone()))
         .await
     {
-        for member in &refused {
-            body.remove(member);
+        Ok(()) => {}
+        Err(VtaError::RecordMembersNotPermitted { refused, .. }) => {
+            for member in &refused {
+                body.remove(member);
+            }
+            dropped_members = refused;
         }
-        dropped_members = refused;
+        Err(e) => return Ok(Err(WriteRefusal::ProfileUnreadable(e.to_string()))),
     }
     let presentation = match vta.present_write(room_id).await {
         Ok(reply) => reply.get("presentation").cloned().unwrap_or(reply),
@@ -383,4 +430,71 @@ pub async fn write(
             Err(refusal) => Err(refusal),
         },
     )
+}
+
+/// The kept client on its own, with the setting's re-check bypassed: a private-hosts setting turned on after start-up
+/// does not widen it. A unit test, because [`NetworkHost::lookup`] is not public; the SDK's opt-in is process-wide, and
+/// no other unit test here builds a network resolver.
+#[cfg(test)]
+mod kept_client {
+    use std::net::{TcpListener, ToSocketAddrs};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use super::NetworkHost;
+
+    fn counting_listener() -> (u16, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                seen.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        (port, count)
+    }
+
+    #[tokio::test]
+    async fn the_kept_client_refuses_a_private_answer_after_the_setting_is_turned_on() {
+        let loopback = ("localtest.me", 80)
+            .to_socket_addrs()
+            .map(|mut a| a.any(|a| a.ip().is_loopback()))
+            .unwrap_or(false);
+        assert!(
+            loopback,
+            "this test needs DNS for localtest.me (which answers 127.0.0.1)"
+        );
+        vta_sdk::http::set_allow_private_endpoints(false);
+        let port = NetworkHost::new()
+            .await
+            .expect("starts in a public-only process");
+        let (listen, hits) = counting_listener();
+        let did = format!("did:webvh:QmHost:localtest.me%3A{listen}");
+        vta_sdk::http::set_allow_private_endpoints(true);
+        // Control: a resolver built now does reach the local host.
+        let widened = vta_sdk::resolver::shared_did_resolver(None).await.unwrap();
+        let _ = widened.resolve(&did).await;
+        for _ in 0..50 {
+            if hits.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let before = hits.load(Ordering::SeqCst);
+        // The kept client, asked directly, does not.
+        let kept = port.lookup(&did).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let after = hits.load(Ordering::SeqCst);
+        vta_sdk::http::set_allow_private_endpoints(false);
+        assert!(before > 0, "the widened resolver reached the local host");
+        assert!(
+            kept.is_err(),
+            "the kept client looked up a private answer: {kept:?}"
+        );
+        assert_eq!(after, before, "no connection from the kept client");
+    }
 }
