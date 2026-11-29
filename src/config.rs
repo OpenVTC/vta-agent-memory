@@ -158,6 +158,11 @@ pub struct Config {
     /// written to: saving to a room stays an explicit act of the user's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rooms: Vec<crate::rooms::RoomSource>,
+    /// Every memory a paired agent's grant reaches, sorted (`pair`, `connect::agent_enrol`). The store works in
+    /// `context_id`, the first of them; the rest are recorded so a later change can widen what the agent reads without
+    /// asking the VTA again. Empty for an agent set up by `init` or `setup`, which grant one memory.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bound_contexts: Vec<String>,
 }
 
 /// Overrides the configured purpose for this process.
@@ -281,6 +286,7 @@ mod tests {
             recall_limit: 8,
             purpose: None,
             rooms: Vec::new(),
+            bound_contexts: Vec::new(),
         }
     }
 

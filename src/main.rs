@@ -117,6 +117,9 @@ enum Command {
         /// other way round).
         #[arg(long)]
         light_terminal: bool,
+        /// The name this agent registers under, which your phone shows.
+        #[arg(long, default_value = "vta-agent-memory")]
+        name: String,
         /// Replace a pairing still under way.
         #[arg(long)]
         force: bool,
@@ -336,6 +339,7 @@ async fn main() -> anyhow::Result<()> {
             mediator_did,
             url,
             light_terminal,
+            name,
             force,
         } => {
             pair(PairCommand {
@@ -347,6 +351,7 @@ async fn main() -> anyhow::Result<()> {
                 mediator_did,
                 url,
                 light_terminal,
+                name,
                 force,
             })
             .await
@@ -990,6 +995,7 @@ struct PairCommand {
     mediator_did: Option<String>,
     url: Option<String>,
     light_terminal: bool,
+    name: String,
     force: bool,
 }
 
@@ -1076,16 +1082,62 @@ async fn pair(c: PairCommand) -> anyhow::Result<()> {
     pair::check_signed_in(&pending, session.vta_did.as_deref(), &session.client_did)?;
 
     let pending_path = PendingPairing::path_beside(&c.config_path);
-    let granted = PendingPairing {
+    let pending = PendingPairing {
         authenticated_at: Some(unix_now()),
         ..pending
     };
-    granted.save(&pending_path)?;
+    pending.save(&pending_path)?;
     println!(
         "\nApproved. This agent now signs in as {}",
         session.client_did
     );
     println!("(the temporary DID above no longer authenticates).");
+
+    // As K_a now: register, read what the grant reaches, prove each memory, and only then write the configuration.
+    let client = onboarding
+        .connect(c.url.as_deref(), c.mediator_did.as_deref())
+        .await
+        .map_err(|e| anyhow::anyhow!("signing in as the paired agent failed: {e}"))?;
+    let previous = Config::load(&c.config_path).ok();
+    let purpose = previous
+        .as_ref()
+        .map(Config::purpose)
+        .unwrap_or_else(|| vta_agent_memory::store::DEFAULT_PURPOSE.to_string());
+    let enrolled = async {
+        use vta_agent_memory::connect::agent_enrol;
+        let registered = agent_enrol::register_as_ai_agent(&client, &c.name).await?;
+        let granted = agent_enrol::granted(&client).await?;
+        let found = agent_enrol::probe(&client, &granted.contexts, &purpose).await?;
+        anyhow::Ok((registered, granted, found))
+    }
+    .await;
+    // Close the socket before anything can fail on the way out: the mediator allows one per DID.
+    client.shutdown().await;
+    let (registered, granted, found) = enrolled?;
+
+    let cfg =
+        vta_agent_memory::connect::agent_enrol::agent_config(&pending, &granted, previous.as_ref());
+    cfg.save(&c.config_path)?;
+    std::fs::remove_file(&pending_path).ok();
+    println!(
+        "\nThis agent is {} with your VTA as an AI agent.",
+        match registered {
+            vta_agent_memory::connect::agent_enrol::Registered::New => "registered",
+            vta_agent_memory::connect::agent_enrol::Registered::AlreadyRegistered =>
+                "already registered",
+        }
+    );
+    for (context, live) in &found {
+        println!("  memory      {context} ({live} on its first page)");
+    }
+    if let Some(old) = previous.filter(|p| p.identity.session_key != cfg.identity.session_key) {
+        println!(
+            "\nThis machine used to sign in to its memories under the session `{}`. That identity keeps its access \
+             until you remove it on your phone.",
+            old.identity.session_key
+        );
+    }
+    println!("  config      {}", c.config_path.display());
     Ok(())
 }
 

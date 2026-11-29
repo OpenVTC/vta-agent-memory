@@ -162,6 +162,7 @@ async fn setup_body(
         recall_limit: 8,
         purpose: None,
         rooms: Vec::new(),
+        bound_contexts: Vec::new(),
     };
     let memories_found = verify(&cfg).await?;
 
