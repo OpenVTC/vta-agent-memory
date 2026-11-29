@@ -628,3 +628,48 @@ async fn a_grant_whose_proof_names_another_did_is_refused_before_anything_is_res
         Handled::Vdc(_, VdcOutcome::Accepted)
     ));
 }
+
+#[tokio::test]
+async fn a_room_offer_from_chat_did_is_recorded_and_one_of_another_tier_is_not() {
+    use vta_agent_memory::connect::room_offer::{OfferOutcome, OfferRefusal, offered};
+    let v = vdc_vectors();
+    let f = vdc_owner(v["ownerPersonaDid"].as_str().unwrap()).await;
+    let mut owner = f.owner;
+    let send = |tier: &str, n: u32, issued: DateTime<Utc>| {
+        let payload = json!({ "roomId": "did:webvh:QmRoom:rooms.example", "hostDid": "did:webvh:QmHost:community.example",
+                              "tier": tier, "handleToMention": "notes-helper-qvi7", "contexts": [] })
+        .as_object()
+        .unwrap()
+        .clone();
+        let chat = f.chat.clone();
+        let agent = f.agent_did.clone();
+        async move {
+            let doc = sign(
+                &chat,
+                types::ROOM_OFFER,
+                &format!("urn:uuid:00000000-0000-4000-8000-{n:012}"),
+                &agent,
+                issued,
+                payload,
+            )
+            .await
+            .unwrap();
+            json!({ "id": doc["id"], "type": doc["type"], "body": doc }).to_string()
+        }
+    };
+    let config = f._dir.path().join("config.json");
+    // Another tier first: refused, and nothing recorded.
+    let msg = send("attributed", 910, f.now - Duration::seconds(20)).await;
+    assert!(matches!(
+        owner.handle(&msg, f.now).await.unwrap(),
+        Handled::RoomOffer(_, Err(OfferRefusal::TierNotOffered(t))) if t == "attributed"
+    ));
+    assert!(offered(&config).is_empty());
+    // Control: an open offer, issued later, is recorded.
+    let msg = send("open", 911, f.now - Duration::seconds(10)).await;
+    assert!(matches!(
+        owner.handle(&msg, f.now).await.unwrap(),
+        Handled::RoomOffer(_, Ok(OfferOutcome::Added { .. }))
+    ));
+    assert_eq!(offered(&config).len(), 1);
+}

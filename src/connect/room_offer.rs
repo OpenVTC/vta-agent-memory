@@ -1,0 +1,211 @@
+//! Keyring's room offers, and the agent's registry of the rooms it was offered (track 4's RM1; plan §3.6).
+//!
+//! A `keyring/agent/room-offer/1.0` arrives over the chat, from `chatDid`, through the envelope and the inbox:
+//! `{ version, roomId, hostDid, tier, handleToMention, contexts }`. [`apply`] records it in `connect-rooms.json`,
+//! an owner-only file beside the configuration, and [`with_offered`] adds those rooms to the ones the configuration
+//! names, so recall reads them. The registry is read on each call rather than through the cached configuration, so a
+//! room offered while `serve` runs is read at once.
+//!
+//! - **Tier:** only `open` is taken. Keyring offers an agent `open` rooms only (keyring-wallet
+//!   `connected-agents/rooms/addToRoom.ts:9-10,190` at `04c917da8`: any other tier is `tierNotSupported`), so any
+//!   other tier is refused as [`OfferRefusal::TierNotOffered`] and nothing is recorded.
+//! - **Order:** an offer replaces the one recorded for its room only when it was issued later; an older one is
+//!   [`OfferOutcome::Ignored`]. The envelope's state rule already refuses a room offer not newer than the last one
+//!   applied, across rooms, and Keyring stamps each offer after the last it sent; this is the per-room record of it.
+//! - **`contexts`:** informational. The agent's memories are its ACL entry's; an offer naming others grants nothing,
+//!   and the difference is recorded on the room (`contextsDiffer`) and logged.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::rooms::RoomSource;
+
+/// The only tier an agent is offered.
+pub const OFFERED_TIER: &str = "open";
+
+const REGISTRY_VERSION: u8 = 1;
+
+pub fn registry_path(config_path: &Path) -> PathBuf {
+    config_path.with_file_name("connect-rooms.json")
+}
+
+/// One room the agent was offered, as recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfferedRoom {
+    pub room_id: String,
+    pub host_did: String,
+    pub tier: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle_to_mention: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contexts: Vec<String>,
+    /// The offer's own `issuedAt`: the per-room order is measured from it.
+    pub issued_at: DateTime<Utc>,
+    /// The offer's envelope id.
+    pub offer_id: String,
+    /// The offer named memories other than the agent's own set; nothing was granted on them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub contexts_differ: bool,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Registry {
+    version: u8,
+    rooms: BTreeMap<String, OfferedRoom>,
+}
+
+/// What an offer did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OfferOutcome {
+    /// A room not offered before.
+    Added { room_id: String },
+    /// A newer offer for a room already recorded.
+    Updated { room_id: String },
+    /// An offer not newer than the one recorded for its room: nothing changed.
+    Ignored { room_id: String },
+}
+
+/// Why an offer was not taken. Nothing is recorded for any of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OfferRefusal {
+    /// A tier other than `open`, which is the only one offered to an agent.
+    TierNotOffered(String),
+    /// A member an offer needs is missing or not a string.
+    Missing(&'static str),
+}
+
+impl OfferRefusal {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::TierNotOffered(_) => "tier-not-offered",
+            Self::Missing(_) => "missing",
+        }
+    }
+}
+
+fn load(path: &Path) -> Registry {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Registry>(&raw).ok())
+        .filter(|r| r.version == REGISTRY_VERSION)
+        .unwrap_or(Registry {
+            version: REGISTRY_VERSION,
+            rooms: BTreeMap::new(),
+        })
+}
+
+fn text<'a>(
+    payload: &'a Map<String, Value>,
+    member: &'static str,
+) -> Result<&'a str, OfferRefusal> {
+    payload
+        .get(member)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or(OfferRefusal::Missing(member))
+}
+
+/// Record the offer `payload` (an accepted envelope's), issued at `issued_at` with envelope id `offer_id`, for an
+/// agent bound to `bound_contexts`. A refusal records nothing.
+pub fn apply(
+    config_path: &Path,
+    payload: &Map<String, Value>,
+    issued_at: DateTime<Utc>,
+    offer_id: &str,
+    bound_contexts: &[String],
+) -> anyhow::Result<Result<OfferOutcome, OfferRefusal>> {
+    let room_id = match text(payload, "roomId") {
+        Ok(r) => r.to_string(),
+        Err(e) => return Ok(Err(e)),
+    };
+    let host_did = match text(payload, "hostDid") {
+        Ok(h) => h.to_string(),
+        Err(e) => return Ok(Err(e)),
+    };
+    let tier = match text(payload, "tier") {
+        Ok(t) => t.to_string(),
+        Err(e) => return Ok(Err(e)),
+    };
+    if tier != OFFERED_TIER {
+        return Ok(Err(OfferRefusal::TierNotOffered(tier)));
+    }
+    let mut contexts: Vec<String> = payload
+        .get("contexts")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    contexts.sort();
+    contexts.dedup();
+    let mut bound: Vec<String> = bound_contexts.to_vec();
+    bound.sort();
+    bound.dedup();
+    let path = registry_path(config_path);
+    let mut registry = load(&path);
+    let outcome = match registry.rooms.get(&room_id) {
+        Some(recorded) if issued_at <= recorded.issued_at => {
+            return Ok(Ok(OfferOutcome::Ignored { room_id }));
+        }
+        Some(_) => OfferOutcome::Updated {
+            room_id: room_id.clone(),
+        },
+        None => OfferOutcome::Added {
+            room_id: room_id.clone(),
+        },
+    };
+    let contexts_differ = !contexts.is_empty() && contexts != bound;
+    if contexts_differ {
+        tracing::warn!(room = %room_id, ?contexts, ?bound, "a room offer names memories other than this agent's; nothing was granted on them");
+    }
+    registry.rooms.insert(
+        room_id.clone(),
+        OfferedRoom {
+            room_id,
+            host_did,
+            tier,
+            handle_to_mention: payload
+                .get("handleToMention")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            contexts,
+            issued_at,
+            offer_id: offer_id.to_string(),
+            contexts_differ,
+        },
+    );
+    crate::config::write_owner_only(&path, &serde_json::to_string_pretty(&registry)?)?;
+    Ok(Ok(outcome))
+}
+
+/// The rooms recorded beside `config_path`.
+pub fn offered(config_path: &Path) -> Vec<OfferedRoom> {
+    load(&registry_path(config_path))
+        .rooms
+        .into_values()
+        .collect()
+}
+
+/// `configured` with every offered room the configuration does not already name, so recall reads both.
+pub fn with_offered(mut configured: Vec<RoomSource>, config_path: &Path) -> Vec<RoomSource> {
+    for room in offered(config_path) {
+        if configured.iter().any(|r| r.room_id == room.room_id) {
+            continue;
+        }
+        configured.push(RoomSource {
+            room_id: room.room_id,
+            host: room.host_did,
+            member: None,
+            label: None,
+        });
+    }
+    configured
+}

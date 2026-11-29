@@ -184,6 +184,7 @@ fn a_control_events_notification_is_fixed_words_never_its_type_string() {
         id: "urn:uuid:00000000-0000-4000-8000-000000000001".into(),
         kind: kind.into(),
         issuer: "did:key:z6MkChat".into(),
+        issued_at: None,
         text: None,
         payload: Some(json!({})),
     };
@@ -213,6 +214,7 @@ fn the_inbox_tool_shows_what_the_channel_shows_and_never_a_control_events_payloa
         id: "urn:uuid:00000000-0000-4000-8000-000000000001".into(),
         kind: "keyring/agent/room-offer/1.1".into(),
         issuer: "did:key:z6MkChat".into(),
+        issued_at: None,
         text: None,
         payload: Some(
             json!({ "roomId": "r1", "hostDid": "did:key:zHost", "tier": "basic", "roomName": PROSE }),

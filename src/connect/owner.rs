@@ -170,6 +170,11 @@ pub enum Handled {
     Dropped(Dropped),
     /// A `vdc-grant` the inbox kept, and what became of the grant.
     Vdc(super::inbox::Event, VdcOutcome),
+    /// A `room-offer` the inbox kept, and what became of the offer.
+    RoomOffer(
+        super::inbox::Event,
+        Result<super::room_offer::OfferOutcome, super::room_offer::OfferRefusal>,
+    ),
 }
 
 /// What became of a VDC grant the inbox kept (plan §11 Q7(b): the grant and its acceptance travel over the chat).
@@ -266,10 +271,38 @@ impl Owner {
                     let outcome = self.answer_vdc_grant(&event, now).await?;
                     Handled::Vdc(event, outcome)
                 }
+                Ok(Taken::Kept(event))
+                    if super::envelope::base_type(&event.kind) == "keyring/agent/room-offer" =>
+                {
+                    let outcome = self.apply_room_offer(&event)?;
+                    Handled::RoomOffer(event, outcome)
+                }
                 Ok(taken) => Handled::Taken(taken),
                 Err(dropped) => Handled::Dropped(dropped),
             },
         )
+    }
+
+    /// Record a kept `room-offer` in the room registry ([`super::room_offer`]), against the memories this agent's
+    /// configuration binds.
+    fn apply_room_offer(
+        &self,
+        event: &super::inbox::Event,
+    ) -> anyhow::Result<Result<super::room_offer::OfferOutcome, super::room_offer::OfferRefusal>>
+    {
+        let payload = event
+            .payload
+            .as_ref()
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let bound = crate::config::Config::load(&self.config_path)
+            .map(|c| c.bound_contexts)
+            .unwrap_or_default();
+        let issued_at = event
+            .issued_at
+            .ok_or_else(|| anyhow::anyhow!("a room offer kept without its issuedAt"))?;
+        super::room_offer::apply(&self.config_path, &payload, issued_at, &event.id, &bound)
     }
 
     /// Check a kept `vdc-grant` (its payload's `vdc`) against the introduced persona and, when it passes, queue the
@@ -407,6 +440,17 @@ impl InboundSink for Owner {
                     tracing::info!(
                         seq = e.seq,
                         "inbox: kept a VDC grant, and its acceptance is queued for Keyring"
+                    )
+                }
+                Ok(Handled::RoomOffer(e, Ok(outcome))) => {
+                    tracing::info!(seq = e.seq, ?outcome, "inbox: kept a room offer")
+                }
+                Ok(Handled::RoomOffer(e, Err(refusal))) => {
+                    tracing::warn!(
+                        seq = e.seq,
+                        refused = refusal.code(),
+                        ?refusal,
+                        "inbox: kept a room offer, and did not take it"
                     )
                 }
                 Ok(Handled::Vdc(e, outcome)) => {
