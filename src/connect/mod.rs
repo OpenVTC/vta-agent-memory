@@ -10,6 +10,7 @@
 
 pub mod agent_enrol;
 pub mod host;
+pub mod introduction;
 pub mod keys;
 pub mod pair;
 pub mod pairing;
