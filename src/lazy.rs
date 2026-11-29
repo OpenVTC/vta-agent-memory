@@ -35,7 +35,9 @@ use crate::store::Store;
 pub struct LazyStore {
     config_path: std::path::PathBuf,
     config: OnceCell<Config>,
-    store: OnceCell<Store>,
+    /// The connected store, replaceable: a dead mediator session is rebuilt by [`reset`](Self::reset), and the next
+    /// use connects afresh. Handed out as `Arc`s, so a call in flight keeps the store it started with.
+    store: tokio::sync::RwLock<Option<std::sync::Arc<Store>>>,
     /// Whether an operator-login config may be used. Read from the environment
     /// once, at construction. See [`Identity::ensure_permitted`].
     ///
@@ -50,7 +52,7 @@ impl LazyStore {
         Self {
             config_path: config_path.into(),
             config: OnceCell::new(),
-            store: OnceCell::new(),
+            store: tokio::sync::RwLock::new(None),
             allow_operator_login: crate::config::operator_login_allowed_by_env(),
         }
     }
@@ -62,7 +64,7 @@ impl LazyStore {
         Self {
             config_path: std::path::PathBuf::new(),
             config: OnceCell::new(),
-            store: OnceCell::new_with(Some(store)),
+            store: tokio::sync::RwLock::new(Some(std::sync::Arc::new(store))),
             allow_operator_login: false,
         }
     }
@@ -98,56 +100,80 @@ impl LazyStore {
     ///
     /// Errors are **not** cached: `get_or_try_init` only stores a success, so a
     /// transient failure is retried on the next call.
-    pub async fn store(&self) -> anyhow::Result<&Store> {
-        self.store
-            .get_or_try_init(|| async {
-                let cfg = self.usable_config().await?.clone();
-                let context_id = cfg.context_id.clone();
-                let purpose = cfg.purpose();
+    pub async fn store(&self) -> anyhow::Result<std::sync::Arc<Store>> {
+        if let Some(store) = self.store.read().await.as_ref() {
+            return Ok(store.clone());
+        }
+        let mut slot = self.store.write().await;
+        // Another caller may have connected while this one waited for the lock.
+        if let Some(store) = slot.as_ref() {
+            return Ok(store.clone());
+        }
+        let connected = {
+            let cfg = self.usable_config().await?.clone();
+            let context_id = cfg.context_id.clone();
+            let purpose = cfg.purpose();
 
-                // The connect future is **not `Send`**: the session rung goes
-                // through `SessionStore::connect_with_transport`, which returns
-                // `Box<dyn Error>` and holds one across an await. An MCP tool
-                // handler requires a `Send` future, so awaiting it directly
-                // here does not compile.
-                //
-                // Driving it on a blocking-pool thread with `block_on` is the
-                // fix that does not require changing the SDK: the future never
-                // migrates between threads, so `Send` is not needed, and the
-                // `VtaClient` it produces *is* `Send + Sync` (vta-mcp already
-                // shares one across an rmcp handler). `block_on` from the
-                // blocking pool is supported — what is forbidden is blocking
-                // inside an async task, which this deliberately is not.
-                let (client, signer) = tokio::task::spawn_blocking(move || {
-                    let client = tokio::runtime::Handle::current()
-                        .block_on(cfg.to_agent_connect().connect())?;
-                    // After connecting: the first connect of a freshly enrolled
-                    // identity rotates its key, and records are signed with the
-                    // one that survives. A session store read, so it belongs on
-                    // this blocking thread too.
-                    match cfg.signer() {
-                        Ok(signer) => Ok((client, signer)),
-                        Err(e) => {
-                            tokio::runtime::Handle::current().block_on(client.shutdown());
-                            Err(e)
-                        }
+            // The connect future is **not `Send`**: the session rung goes
+            // through `SessionStore::connect_with_transport`, which returns
+            // `Box<dyn Error>` and holds one across an await. An MCP tool
+            // handler requires a `Send` future, so awaiting it directly
+            // here does not compile.
+            //
+            // Driving it on a blocking-pool thread with `block_on` is the
+            // fix that does not require changing the SDK: the future never
+            // migrates between threads, so `Send` is not needed, and the
+            // `VtaClient` it produces *is* `Send + Sync` (vta-mcp already
+            // shares one across an rmcp handler). `block_on` from the
+            // blocking pool is supported — what is forbidden is blocking
+            // inside an async task, which this deliberately is not.
+            let (client, signer) = tokio::task::spawn_blocking(move || {
+                let client =
+                    tokio::runtime::Handle::current().block_on(cfg.to_agent_connect().connect())?;
+                // After connecting: the first connect of a freshly enrolled
+                // identity rotates its key, and records are signed with the
+                // one that survives. A session store read, so it belongs on
+                // this blocking thread too.
+                match cfg.signer() {
+                    Ok(signer) => Ok((client, signer)),
+                    Err(e) => {
+                        tokio::runtime::Handle::current().block_on(client.shutdown());
+                        Err(e)
                     }
-                })
-                .await
-                .map_err(|e| anyhow::anyhow!("the VTA connection task failed: {e}"))??;
-
-                Ok::<_, anyhow::Error>(
-                    Store::new(client, context_id)
-                        .with_purpose(purpose)
-                        .with_signer(signer),
-                )
+                }
             })
             .await
+            .map_err(|e| anyhow::anyhow!("the VTA connection task failed: {e}"))??;
+
+            std::sync::Arc::new(
+                Store::new(client, context_id)
+                    .with_purpose(purpose)
+                    .with_signer(signer),
+            )
+        };
+        *slot = Some(connected.clone());
+        Ok(connected)
     }
 
-    /// Whether a connection has actually been established.
+    /// Whether a connection has actually been established and is held now. A connect under way holds the slot's write
+    /// lock, and has no store yet, so it answers no: this never says yes without a store.
     pub fn is_connected(&self) -> bool {
-        self.store.initialized()
+        self.connected_store().is_some()
+    }
+
+    /// The store, only if one is connected right now: never waits for a connect under way and never starts one.
+    pub fn connected_store(&self) -> Option<std::sync::Arc<Store>> {
+        self.store.try_read().ok().and_then(|s| s.clone())
+    }
+
+    /// Close the current connection and forget it, so the next [`store`](Self::store) connects afresh: for a
+    /// mediator session the SDK reports dead ("the session is no longer live", `didcomm_session.rs:905-922`). A call
+    /// still holding the old store finishes or fails on its own; nothing is retried here.
+    pub async fn reset(&self) {
+        let old = self.store.write().await.take();
+        if let Some(store) = old {
+            store.client().shutdown().await;
+        }
     }
 
     /// Close the transport if one was ever opened.
@@ -158,7 +184,7 @@ impl LazyStore {
     /// never touched memory has nothing to close, which is the other half of
     /// why connecting lazily is worth it.
     pub async fn shutdown(&self) {
-        if let Some(store) = self.store.get() {
+        if let Some(store) = self.store.read().await.as_ref() {
             store.client().shutdown().await;
         }
     }
@@ -167,6 +193,58 @@ impl LazyStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reset_forgets_the_store_so_the_next_use_connects_afresh() {
+        struct Nothing;
+        impl vta_sdk::client::loopback::LoopbackSink for Nothing {
+            fn dispatch(
+                &self,
+                _: &str,
+                _: &serde_json::Value,
+            ) -> Result<serde_json::Value, vta_sdk::error::VtaError> {
+                Err(vta_sdk::error::VtaError::Validation("nothing here".into()))
+            }
+        }
+        let client = vta_sdk::client::VtaClient::loopback(std::sync::Arc::new(Nothing));
+        let lazy = LazyStore::connected(Store::new(client, "ctx"));
+        assert!(lazy.is_connected());
+        let held = lazy.store().await.unwrap();
+        lazy.reset().await;
+        assert!(!lazy.is_connected());
+        // The next use does not get the old store back: it connects, and with no configuration here that fails.
+        assert!(lazy.store().await.is_err());
+        // A caller that held the old store still has it.
+        assert_eq!(held.context_id(), "ctx");
+    }
+
+    #[tokio::test]
+    async fn a_connect_under_way_is_not_connected_and_is_never_waited_for() {
+        struct Nothing;
+        impl vta_sdk::client::loopback::LoopbackSink for Nothing {
+            fn dispatch(
+                &self,
+                _: &str,
+                _: &serde_json::Value,
+            ) -> Result<serde_json::Value, vta_sdk::error::VtaError> {
+                Err(vta_sdk::error::VtaError::Validation("nothing here".into()))
+            }
+        }
+        let client = vta_sdk::client::VtaClient::loopback(std::sync::Arc::new(Nothing));
+        let lazy = LazyStore::connected(Store::new(client, "ctx"));
+        // Control: a connected store reads as connected.
+        assert!(lazy.is_connected());
+        assert!(lazy.connected_store().is_some());
+        // A connect under way holds the write lock, as `store()` does for the whole connect.
+        let held = lazy.store.write().await;
+        assert!(
+            !lazy.is_connected(),
+            "no store is held while a connect is under way"
+        );
+        assert!(lazy.connected_store().is_none(), "and nothing waits for it");
+        drop(held);
+        assert!(lazy.is_connected());
+    }
 
     fn missing() -> LazyStore {
         LazyStore::new("/nonexistent/vta-agent-memory/config.json")

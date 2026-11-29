@@ -398,7 +398,7 @@ impl MemoryMcp {
     }
 
     /// The connected store, or a tool error naming the fix.
-    async fn store(&self) -> Result<&Store, McpError> {
+    async fn store(&self) -> Result<Arc<Store>, McpError> {
         self.lazy.store().await.map_err(to_mcp)
     }
 
@@ -416,7 +416,7 @@ impl MemoryMcp {
             .set_status(&key, status, &p.reason, p.expected_version)
             .await
             .map_err(to_mcp)?;
-        outcome_json(store, outcome)
+        outcome_json(&store, outcome)
     }
 
     /// Default `limit` for recall. Falls back rather than failing: a caller who
@@ -492,7 +492,7 @@ impl MemoryMcp {
             .save_versioned(&record, p.expected_version)
             .await
             .map_err(to_mcp)?;
-        outcome_json(store, outcome)
+        outcome_json(&store, outcome)
     }
 
     #[tool(
@@ -588,7 +588,7 @@ impl MemoryMcp {
             .map_err(|e| McpError::invalid_params(e, None))?;
         let store = self.store().await?;
         let resolver = room_resolver(&sources).await;
-        let recall = crate::rooms::recall(store, &sources, &query, kind, limit, &resolver)
+        let recall = crate::rooms::recall(&store, &sources, &query, kind, limit, &resolver)
             .await
             .map_err(to_mcp)?;
         let items: Vec<_> = recall
@@ -762,19 +762,17 @@ impl MemoryMcp {
         // it is wanted. Transport is reported only if a connection already
         // happened to be open.
         let cfg = self.lazy.config().await.map_err(to_mcp)?;
-        let transport = if self.lazy.is_connected() {
-            match self.lazy.store().await {
-                Ok(s) => Some(format!("{:?}", s.client().trust_task_transport())),
-                Err(_) => None,
-            }
-        } else {
-            None
-        };
+        // Only a store held right now: a connect under way (the owner's reconnect, say) is neither waited for nor
+        // joined, and reads as not connected.
+        let held = self.lazy.connected_store();
+        let transport = held
+            .as_ref()
+            .map(|s| format!("{:?}", s.client().trust_task_transport()));
         ok_json(serde_json::json!({
             "vtaDid": cfg.identity.vta_did(),
             "contextId": cfg.context_id,
             "identity": cfg.identity.label(),
-            "connected": self.lazy.is_connected(),
+            "connected": held.is_some(),
             "trustTaskTransport": transport,
             "note": "Memories are gated on access to this trust context: an agent scoped to \
                      another context cannot read, write, or delete them.",

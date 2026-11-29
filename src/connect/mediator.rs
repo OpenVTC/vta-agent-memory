@@ -60,6 +60,25 @@ pub const REFUSAL_RECHECK: Duration = Duration::from_secs(300);
 /// never does over a socket). The plan's measurement of the starter mediator: `Retry-After: 30` (§2.4).
 pub const QUEUE_FULL_WAIT: Duration = Duration::from_secs(30);
 
+/// The base of the reconnect waits. It is doubled before the first sleep after a session that failed quickly, so
+/// that first wait is 10 s (then 20, 40, 80, 160 and 300); a session that held for [`RECONNECT_STEADY`] waits 5 s.
+pub const RECONNECT_FIRST: Duration = Duration::from_secs(5);
+/// The longest wait between reconnects.
+pub const RECONNECT_MAX: Duration = Duration::from_secs(300);
+/// A session that stayed up this long was a good one: the next failure starts the waits over.
+pub const RECONNECT_STEADY: Duration = Duration::from_secs(300);
+
+/// The wait before the next reconnect, after a session that lasted `lasted` and a previous wait of `previous`:
+/// doubled each time, up to [`RECONNECT_MAX`], and back to [`RECONNECT_FIRST`] after a session that held for
+/// [`RECONNECT_STEADY`]. This re-opens the socket; it retries no operation (each operation's own retry is the SDK's).
+pub fn next_backoff(previous: Duration, lasted: Duration) -> Duration {
+    if lasted >= RECONNECT_STEADY {
+        RECONNECT_FIRST
+    } else {
+        (previous * 2).clamp(RECONNECT_FIRST, RECONNECT_MAX)
+    }
+}
+
 /// The DIDComm problem report's type.
 pub const PROBLEM_REPORT: &str = "https://didcomm.org/report-problem/2.0/problem-report";
 

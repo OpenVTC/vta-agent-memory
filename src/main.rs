@@ -526,7 +526,6 @@ async fn run_connect_owner(
     outbox: Arc<std::sync::Mutex<vta_agent_memory::connect::mediator::Outbox>>,
 ) -> anyhow::Result<()> {
     use vta_agent_memory::connect::{mediator, owner};
-    let store = lazy.store().await?;
     let cfg = lazy.config().await?;
     let session = vta_sdk::session::SessionStore::new(
         &cfg.identity.service_name,
@@ -534,10 +533,6 @@ async fn run_connect_owner(
     )
     .loaded_session(session_key)
     .ok_or_else(|| anyhow::anyhow!("no session `{session_key}` in the session store"))?;
-    // The mediator the session signs in through, found as the SDK's connect finds it: from the pinned VTA's DID
-    // document. Only its problem reports are believed as refusals of this agent's sends.
-    let (mediator_did, _) =
-        setup::discover_didcomm_endpoint(&cfg.identity.vta_did, None, None).await?;
     let mut inbound = owner::Owner::open(
         config_path,
         session.client_did,
@@ -545,18 +540,50 @@ async fn run_connect_owner(
         chrono::Utc::now(),
     )?;
     let mut refusals = owner::Refusals(outbox);
-    match mediator::run_owner(
-        store.client(),
-        &mediator_did,
-        &mut inbound,
-        &mut refusals,
-        || false,
-    )
-    .await
-    {
-        mediator::Stopped::Asked => Ok(()),
-        mediator::Stopped::Session(e) => Err(anyhow::anyhow!("{e}")),
+    // A dead session is rebuilt: the SDK reports one with an error (`didcomm_session.rs:905-922`), the client is
+    // closed and forgotten, and the next use connects afresh, after a wait that grows while failures come quickly.
+    let mut wait = mediator::RECONNECT_FIRST;
+    loop {
+        let started = std::time::Instant::now();
+        let why = match connect_for_owner(lazy, &cfg.identity.vta_did).await {
+            Ok((store, mediator_did)) => {
+                // A new session makes the self-grant again (the SDK's `acl-setup`), so what the mediator said about
+                // the last one's sends no longer stands. The outbox is the one `reply` shares.
+                if let Ok(mut o) = refusals.0.lock() {
+                    o.clear();
+                }
+                match mediator::run_owner(
+                    store.client(),
+                    &mediator_did,
+                    &mut inbound,
+                    &mut refusals,
+                    || false,
+                )
+                .await
+                {
+                    mediator::Stopped::Asked => return Ok(()),
+                    mediator::Stopped::Session(e) => format!("the session ended: {e}"),
+                }
+            }
+            Err(e) => format!("could not connect: {e}"),
+        };
+        lazy.reset().await;
+        wait = mediator::next_backoff(wait, started.elapsed());
+        tracing::warn!(%why, wait_secs = wait.as_secs(), "the agent's mediator session is down; reconnecting");
+        tokio::time::sleep(wait).await;
     }
+}
+
+/// One connect of the owner's session: the store, and the mediator it signs in through, found as the SDK's connect
+/// finds it, from the pinned VTA's DID document. Only that mediator's problem reports are believed as refusals of this
+/// agent's sends.
+async fn connect_for_owner(
+    lazy: &vta_agent_memory::lazy::LazyStore,
+    vta_did: &str,
+) -> anyhow::Result<(std::sync::Arc<vta_agent_memory::store::Store>, String)> {
+    let (mediator_did, _) = setup::discover_didcomm_endpoint(vta_did, None, None).await?;
+    let store = lazy.store().await?;
+    Ok((store, mediator_did))
 }
 
 async fn recall(

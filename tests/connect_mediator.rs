@@ -353,3 +353,26 @@ fn a_frame_that_did_not_go_out_is_a_transport_error_and_not_a_refusal() {
     let got = block_on(outbox.send(&port, "did:key:zChat", "t", json!({}), Instant::now()));
     assert!(matches!(got, Err(SendError::Transport(_))));
 }
+
+#[test]
+fn reconnect_waits_double_up_to_five_minutes_and_start_over_after_a_steady_session() {
+    use vta_agent_memory::connect::mediator::{RECONNECT_FIRST, RECONNECT_MAX, next_backoff};
+    let quick = Duration::from_secs(1);
+    let mut wait = RECONNECT_FIRST;
+    let mut seen = vec![];
+    for _ in 0..8 {
+        wait = next_backoff(wait, quick);
+        seen.push(wait.as_secs());
+    }
+    assert_eq!(seen, vec![10, 20, 40, 80, 160, 300, 300, 300]);
+    assert_eq!(
+        next_backoff(RECONNECT_MAX, Duration::from_secs(300)),
+        RECONNECT_FIRST,
+        "a steady session starts over"
+    );
+    // Control: just short of steady keeps growing.
+    assert_eq!(
+        next_backoff(Duration::from_secs(40), Duration::from_secs(299)),
+        Duration::from_secs(80)
+    );
+}
