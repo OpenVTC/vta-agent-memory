@@ -128,3 +128,38 @@ fn signed_by_reads_every_proof_and_compares_the_whole_did() {
     assert!(!signed_by(&with(json!([])), persona));
     assert!(!signed_by(&with(json!({})), persona));
 }
+
+#[tokio::test]
+async fn an_acceptance_whose_proof_names_another_host_is_refused_without_contacting_it() {
+    use vta_agent_memory::connect::vdc::check_acceptance;
+    vta_sdk::http::set_allow_private_endpoints(true);
+    let resolver =
+        TrustTaskVmResolver::new(vta_sdk::resolver::shared_did_resolver(None).await.unwrap());
+    let v = vectors();
+    let persona = v["ownerPersonaDid"].as_str().unwrap();
+    let agent = v["agentDid"].as_str().unwrap();
+    let (other_port, other_hits) = counting_listener();
+    let mut foreign = v["acceptance"].clone();
+    foreign["proof"]["verificationMethod"] =
+        json!(format!("did:webvh:QmOther:localhost%3A{other_port}#key-0"));
+    assert!(!signed_by(&foreign, agent));
+    assert_eq!(
+        check_acceptance(&foreign, &v["grant"], persona, agent, &resolver)
+            .await
+            .unwrap(),
+        Err(VdcProblem::AcceptanceProof)
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        other_hits.load(Ordering::SeqCst),
+        0,
+        "the other host was contacted"
+    );
+    // Control: the vectors' acceptance, signed by the agent, checks with the same network resolver.
+    assert_eq!(
+        check_acceptance(&v["acceptance"], &v["grant"], persona, agent, &resolver)
+            .await
+            .unwrap(),
+        Ok(())
+    );
+}

@@ -618,7 +618,13 @@ async fn a_grant_whose_proof_names_another_did_is_refused_before_anything_is_res
     let msg = grant_message(&f, &grant, 905).await;
     assert!(matches!(
         f.owner.handle(&msg, f.now).await.unwrap(),
-        Handled::Vdc(_, VdcOutcome::Refused(code)) if code == "grant-proof"
+        Handled::Vdc(_, VdcOutcome::SignerNotPersona)
     ));
     assert!(f.owner.take_outgoing().is_empty());
+    // Control: the vectors' own grant, whose proof names the persona, passes the owner's check and is accepted.
+    let msg = grant_message(&f, &v["grant"], 906).await;
+    assert!(matches!(
+        f.owner.handle(&msg, f.now).await.unwrap(),
+        Handled::Vdc(_, VdcOutcome::Accepted)
+    ));
 }

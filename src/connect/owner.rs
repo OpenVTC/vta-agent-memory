@@ -179,6 +179,8 @@ pub enum VdcOutcome {
     Accepted,
     /// It failed a VDC rule, by its name.
     Refused(String),
+    /// Its proof does not name the persona's own DID, so nothing was resolved or verified.
+    SignerNotPersona,
     /// The persona cannot be resolved here (option 1a), in the words logged.
     PersonaNotResolved(String),
     /// This owner was opened without the agent's key, so it signs nothing.
@@ -300,9 +302,7 @@ impl Owner {
             return Ok(VdcOutcome::PersonaNotResolved(words));
         }
         if !super::vdc::signed_by(&grant, &introduced.owner_persona_did) {
-            return Ok(VdcOutcome::Refused(
-                super::vdc::VdcProblem::GrantProof.code().into(),
-            ));
+            return Ok(VdcOutcome::SignerNotPersona);
         }
         let resolver = match super::persona::resolver_for(
             &introduced.owner_persona_did,

@@ -187,14 +187,6 @@ pub fn same_digest(a: &str, b: &str) -> bool {
     matches!((multibase::decode(a), multibase::decode(b)), (Ok((_, x)), Ok((_, y))) if x == y)
 }
 
-/// Check the owner's grant to this agent: its shape, that the owner's persona issued it to `agent_did`, that it lives
-/// at most 7 days, and that its proof verifies as its issuer. Expiry is not judged here: a lapsed grant still checks,
-/// and is re-issued by Keyring.
-///
-/// **The order is deliberate:** shape, issuer, subject, validity, then the proof, as keyring-wallet's `verifyVdcPair`
-/// does, so both sides give the same reason for the same credential (`vdc.json`'s two-defect case pins it). It is safe
-/// because every check before the proof only refuses: `Ok` is reached only after the proof verifies as the issuer. A
-/// change that returns `Ok` early, or keeps a value read before the proof, breaks that.
 /// Whether every proof on `doc` names a `verificationMethod` of `signer` itself: the DID before its `#` is `signer`,
 /// exactly. Checked before a proof is verified, so verifying never resolves a DID other than the one the credential
 /// must be signed by; a document with no proof answers no.
@@ -212,6 +204,14 @@ pub fn signed_by(doc: &Value, signer: &str) -> bool {
     }
 }
 
+/// Check the owner's grant to this agent: its shape, that the owner's persona issued it to `agent_did`, that it lives
+/// at most 7 days, and that its proof verifies as its issuer. Expiry is not judged here: a lapsed grant still checks,
+/// and is re-issued by Keyring.
+///
+/// **The order is deliberate:** shape, issuer, subject, validity, then the proof, as keyring-wallet's `verifyVdcPair`
+/// does, so both sides give the same reason for the same credential (`vdc.json`'s two-defect case pins it). It is safe
+/// because every check before the proof only refuses: `Ok` is reached only after the proof verifies as the issuer. A
+/// change that returns `Ok` early, or keeps a value read before the proof, breaks that.
 pub async fn check_grant(
     grant: &Value,
     owner_persona_did: &str,
