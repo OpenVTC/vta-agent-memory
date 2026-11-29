@@ -88,6 +88,9 @@ url = "2"
 # The room writer keeps the DID client its host port starts with, so it names the type. Already in the graph
 # (vta-sdk's, at this version); its features come from there.
 affinidi-did-resolver-cache-sdk = { version = "0.9", default-features = false }
+# A mention is matched by Keyring's own pattern (`\p{L}`, `\p{M}`, `\p{N}`, Unicode simple case folding), so the
+# plugin and the app agree on every text. Already in the graph, at this version.
+regex = "1"
 
 [dev-dependencies]
 tempfile = "3"
