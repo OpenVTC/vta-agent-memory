@@ -438,6 +438,34 @@ struct VdcFixture {
     chat: HolderKey,
     agent_did: String,
     now: DateTime<Utc>,
+    /// The granter that signed the introduction, so a test can introduce again.
+    granter: HolderKey,
+    persona: String,
+}
+
+/// An introduction of `agent_did` to `chat_did` and `persona`, signed by `granter`.
+async fn introduction_doc(
+    granter: &HolderKey,
+    agent_did: &str,
+    vta: &str,
+    chat_did: &str,
+    persona: &str,
+    id: &str,
+    issued_at: &str,
+) -> Value {
+    let mut doc = intro()["valid"][0]["document"].clone();
+    doc.as_object_mut().unwrap().remove("proof");
+    doc["issuer"] = json!(granter.holder_did());
+    doc["recipient"] = json!(agent_did);
+    doc["id"] = json!(id);
+    doc["issuedAt"] = json!(issued_at);
+    doc["payload"]["chatDid"] = json!(chat_did);
+    doc["payload"]["ownerPersonaDid"] = json!(persona);
+    doc["payload"]["vtaDid"] = json!(vta);
+    vta_sdk::trust_task_sign::sign_object_for_assertion(&mut doc, granter)
+        .await
+        .unwrap();
+    doc
 }
 
 /// An owner that is `vdc.json`'s agent, holding its key, introduced (by a granter this test holds) to a chat identity
@@ -470,18 +498,16 @@ async fn vdc_owner(persona: &str) -> VdcFixture {
         .as_str()
         .unwrap()
         .to_string();
-    let mut doc = intro()["valid"][0]["document"].clone();
-    doc.as_object_mut().unwrap().remove("proof");
-    doc["issuer"] = json!(granter_did);
-    doc["recipient"] = json!(agent_did);
-    doc["id"] = json!("urn:uuid:00000000-0000-4000-8000-000000000901");
-    doc["issuedAt"] = json!("2026-11-20T11:00:30Z");
-    doc["payload"]["chatDid"] = json!(chat_did);
-    doc["payload"]["ownerPersonaDid"] = json!(persona);
-    doc["payload"]["vtaDid"] = json!(vta);
-    vta_sdk::trust_task_sign::sign_object_for_assertion(&mut doc, &granter)
-        .await
-        .unwrap();
+    let doc = introduction_doc(
+        &granter,
+        &agent_did,
+        &vta,
+        &chat_did,
+        persona,
+        "urn:uuid:00000000-0000-4000-8000-000000000901",
+        "2026-11-20T11:00:30Z",
+    )
+    .await;
     let mut owner = Owner::open(&config, &agent_did, &vta, DateTime::UNIX_EPOCH)
         .unwrap()
         .with_agent_key(agent);
@@ -495,6 +521,8 @@ async fn vdc_owner(persona: &str) -> VdcFixture {
         chat,
         agent_did,
         now,
+        granter,
+        persona: persona.to_string(),
     }
 }
 
@@ -1063,4 +1091,148 @@ async fn a_queue_for_another_pairing_is_not_sent_and_a_re_pair_drops_the_queue()
     // A re-pair removes the queue.
     start_after_pairing(&config, f.now, Some("did:key:zGranterB")).unwrap();
     assert!(!outgoing_path(&config).exists());
+}
+
+#[tokio::test]
+async fn a_new_chat_identity_drops_what_was_queued_for_the_old_one() {
+    use vta_agent_memory::connect::mediator::{InboundSink, Outgoing};
+    use vta_agent_memory::connect::owner::outgoing_path;
+    let (mut f, config, vta) = owner_with_a_queued_acceptance().await;
+    let old_chat = f.chat.holder_did().to_string();
+    let kept = |config: &std::path::Path| -> Vec<Outgoing> {
+        serde_json::from_str(&std::fs::read_to_string(outgoing_path(config)).unwrap()).unwrap()
+    };
+    assert_eq!(kept(&config).len(), 1);
+    // Control: introduced again to the SAME chat identity, the queue stays.
+    let same = introduction_doc(
+        &f.granter,
+        &f.agent_did,
+        &vta,
+        &old_chat,
+        &f.persona,
+        "urn:uuid:00000000-0000-4000-8000-000000000902",
+        "2026-11-20T11:00:40Z",
+    )
+    .await;
+    assert!(matches!(
+        f.owner.handle(&wrap(&same), f.now).await.unwrap(),
+        Handled::Introduced(_)
+    ));
+    assert_eq!(
+        kept(&config).len(),
+        1,
+        "the same chat identity keeps its queue"
+    );
+    // A new chat identity in the same process: nothing more goes to the old one, in memory or on disk.
+    let (new_chat, _) = common::did_key();
+    let new = introduction_doc(
+        &f.granter,
+        &f.agent_did,
+        &vta,
+        &new_chat,
+        &f.persona,
+        "urn:uuid:00000000-0000-4000-8000-000000000903",
+        "2026-11-20T11:00:50Z",
+    )
+    .await;
+    assert!(matches!(
+        f.owner.handle(&wrap(&new), f.now).await.unwrap(),
+        Handled::Introduced(_)
+    ));
+    assert!(
+        f.owner.take_outgoing().is_empty(),
+        "nothing is sent to the old chat identity"
+    );
+    assert!(kept(&config).is_empty(), "nor kept for it");
+    drop(f.owner);
+    let mut owner = reopen(&config, &f.agent_did, &vta);
+    assert!(owner.take_outgoing().is_empty());
+}
+
+#[tokio::test]
+async fn a_serve_still_running_through_a_re_pair_does_not_write_its_old_queue_back() {
+    use vta_agent_memory::connect::mediator::InboundSink;
+    use vta_agent_memory::connect::owner::outgoing_path;
+    // Control: with no re-pair, reporting the send rewrites the file, now empty.
+    let (mut f, config, _vta) = owner_with_a_queued_acceptance().await;
+    let taken = f.owner.take_outgoing();
+    f.owner.sent(&taken[0]);
+    assert_eq!(
+        std::fs::read_to_string(outgoing_path(&config))
+            .unwrap()
+            .trim(),
+        "[]"
+    );
+    // `pair` runs in another process while this one serves: the queue and the introduction are removed.
+    let (mut f, config, _vta) = owner_with_a_queued_acceptance().await;
+    let taken = f.owner.take_outgoing();
+    f.owner.hand_back(taken);
+    let taken = f.owner.take_outgoing();
+    start_after_pairing(&config, f.now, Some("did:key:zGranterB")).unwrap();
+    assert!(!outgoing_path(&config).exists());
+    // This process still holds the old queue in memory; handing it back or reporting it sent writes nothing back.
+    f.owner.hand_back(taken);
+    let taken = f.owner.take_outgoing();
+    f.owner.sent(&taken[0]);
+    assert!(
+        !outgoing_path(&config).exists(),
+        "the old queue is not written back"
+    );
+}
+
+#[test]
+fn the_send_queue_file_is_owner_only() {
+    // A helper-free check on the file itself, written the way the owner writes it.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (_f, config, _vta) = rt.block_on(owner_with_a_queued_acceptance());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use vta_agent_memory::connect::owner::outgoing_path;
+        let mode = std::fs::metadata(outgoing_path(&config))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0, "{mode:o}");
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_queue_file_is_moved_aside_never_written_over() {
+    use vta_agent_memory::connect::mediator::InboundSink;
+    use vta_agent_memory::connect::owner::outgoing_path;
+    let (f, config, vta) = owner_with_a_queued_acceptance().await;
+    let agent_did = f.agent_did.clone();
+    drop(f.owner);
+    std::fs::write(outgoing_path(&config), "{ not json").unwrap();
+    let mut owner = reopen(&config, &agent_did, &vta);
+    assert!(owner.take_outgoing().is_empty());
+    let aside: Vec<_> = std::fs::read_dir(config.parent().unwrap())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("connect-outgoing.json.unreadable-")
+        })
+        .collect();
+    assert_eq!(aside.len(), 1, "moved aside");
+    assert_eq!(
+        std::fs::read_to_string(aside[0].path()).unwrap(),
+        "{ not json"
+    );
+    // Control: a readable file is taken as it is, and nothing is moved aside.
+    drop(owner);
+    std::fs::remove_file(aside[0].path()).unwrap();
+    let (f2, config2, vta2) = owner_with_a_queued_acceptance().await;
+    let agent2 = f2.agent_did.clone();
+    drop(f2.owner);
+    let mut owner2 = reopen(&config2, &agent2, &vta2);
+    assert_eq!(owner2.take_outgoing().len(), 1);
+    assert!(
+        !std::fs::read_dir(config2.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains("unreadable"))
+    );
 }

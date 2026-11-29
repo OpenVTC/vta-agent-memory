@@ -201,8 +201,9 @@ pub trait InboundSink {
     }
     /// One [`run_owner`] could not send yet, handed back to be tried again, at the front.
     fn hand_back(&mut self, _unsent: Vec<Outgoing>) {}
-    /// One [`run_owner`] sent: the sink may forget it now. Until then a sink that keeps its queue across a restart
-    /// still holds it, so a message is sent at least once.
+    /// One [`run_owner`] sent: the mediator took the frame, and the sink may forget it now. Until then a sink that
+    /// keeps its queue across a restart still holds it, so a message reaches the mediator at least once. A refusal
+    /// the mediator sends later is not matched to a message ([`SendRefusal`]), so it does not bring one back.
     fn sent(&mut self, _sent: &Outgoing) {}
 }
 

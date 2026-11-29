@@ -56,6 +56,11 @@ pub fn introduction_path(config_path: &Path) -> PathBuf {
 }
 
 /// The messages the owner has queued and not yet seen sent, kept so a restart sends them.
+///
+/// **At least once, up to the mediator.** A message leaves the file only when the session reports it sent
+/// ([`InboundSink::sent`]): the mediator took the frame. A refusal the mediator sends later (`limits.queue.*`,
+/// `authorization.send*`) is threaded to a message id the SDK does not return, so it is not matched to a message and
+/// that message is not sent again. Matching refusals to messages is a later item.
 pub fn outgoing_path(config_path: &Path) -> PathBuf {
     config_path.with_file_name("connect-outgoing.json")
 }
@@ -220,6 +225,8 @@ pub struct Owner {
     /// Every message queued and not yet reported sent, whether still in `outgoing` or taken for sending: what
     /// `connect-outgoing.json` holds.
     unconfirmed: Vec<super::mediator::Outgoing>,
+    /// The queue file was there, unreadable, and could not be moved aside: it is left as it is and not written.
+    queue_file_unusable: bool,
 }
 
 impl Owner {
@@ -240,21 +247,49 @@ impl Owner {
             agent_key: None,
             outgoing: std::collections::VecDeque::new(),
             unconfirmed: Vec::new(),
+            queue_file_unusable: false,
         };
         let mut owner = owner;
-        owner.reload_outgoing();
+        owner.reload_outgoing(now);
         owner.reapply_room_offers();
         Ok(owner)
     }
 
     /// The queue kept across a restart: messages to the current introduction's `chatDid` only, so one queued for an
     /// earlier pairing is not sent to this one.
-    fn reload_outgoing(&mut self) {
+    ///
+    /// A file that is there and cannot be read is moved aside (`connect-outgoing.json.unreadable-<when>`) and logged,
+    /// never written over: the queue starts empty and what it held is kept for a person to look at.
+    fn reload_outgoing(&mut self, now: DateTime<Utc>) {
         let Some(chat_did) = self.introduced.as_ref().map(|i| i.chat_did.clone()) else {
             return;
         };
-        let kept: Vec<super::mediator::Outgoing> =
-            load(&outgoing_path(&self.config_path)).unwrap_or_default();
+        let path = outgoing_path(&self.config_path);
+        let kept: Vec<super::mediator::Outgoing> = match std::fs::read_to_string(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            read => match read
+                .map_err(anyhow::Error::from)
+                .and_then(|raw| serde_json::from_str(&raw).map_err(anyhow::Error::from))
+            {
+                Ok(kept) => kept,
+                Err(e) => {
+                    let mut aside = path.as_os_str().to_owned();
+                    aside.push(format!(".unreadable-{}", now.format("%Y%m%dT%H%M%SZ")));
+                    let moved = std::fs::rename(&path, &aside);
+                    tracing::warn!(
+                        error = %e,
+                        aside = %PathBuf::from(&aside).display(),
+                        moved = moved.is_ok(),
+                        "the owner's kept send queue could not be read, so it is moved aside and the queue starts empty"
+                    );
+                    if moved.is_err() {
+                        // Not moved, so not written over either: nothing is kept on disk until it is.
+                        self.queue_file_unusable = true;
+                    }
+                    Vec::new()
+                }
+            },
+        };
         let current: Vec<_> = kept
             .into_iter()
             .filter(|o| o.recipient == chat_did)
@@ -264,9 +299,34 @@ impl Owner {
         self.persist_outgoing();
     }
 
-    /// Write [`Self::unconfirmed`] through a temporary file renamed over `connect-outgoing.json`. A write that fails
-    /// is logged: the message is still sent from memory, and only a restart before it goes would lose it.
+    /// Whether the introduction on disk is still the one this process holds. A `pair` run while this process serves
+    /// removes it (and the queue file); a newer introduction replaces it.
+    fn pairing_is_current(&self) -> bool {
+        let Some(mine) = self.introduced.as_ref() else {
+            return false;
+        };
+        load::<Introduction>(&introduction_path(&self.config_path))
+            .is_some_and(|on_disk| on_disk.id == mine.id)
+    }
+
+    /// Write [`Self::unconfirmed`] through a temporary file renamed over `connect-outgoing.json`, then sync the folder.
+    /// A write that fails is logged: the message is still sent from memory, and only a restart before it goes would
+    /// lose it.
+    ///
+    /// **Only while this process's pairing is current** ([`Self::pairing_is_current`]): a `serve` still running when
+    /// `pair` removed the queue does not write its old queue back. The check and the write are not one step, so a
+    /// `pair` that lands between them can still meet one last write; the next open reads only the current
+    /// introduction's `chatDid` from it ([`Self::reload_outgoing`]).
     fn persist_outgoing(&self) {
+        if self.queue_file_unusable {
+            return;
+        }
+        if !self.pairing_is_current() {
+            tracing::warn!(
+                "this process's pairing is no longer the current one, so its send queue is not written to disk"
+            );
+            return;
+        }
         let path = outgoing_path(&self.config_path);
         let written = serde_json::to_string_pretty(&self.unconfirmed)
             .map_err(anyhow::Error::from)
@@ -278,6 +338,10 @@ impl Owner {
                 std::fs::rename(&tmp, &path).inspect_err(|_| {
                     std::fs::remove_file(&tmp).ok();
                 })?;
+                // The rename is durable once the folder is.
+                if let Some(dir) = path.parent() {
+                    std::fs::File::open(dir)?.sync_all()?;
+                }
                 Ok(())
             });
         if let Err(e) = written {
@@ -524,7 +588,18 @@ impl Owner {
             self.inbox.seen_mut().release(&introduced.id)?;
             return Err(e);
         }
+        // Nothing more goes to an earlier chat identity: a new `chatDid` drops what was queued for the old one.
+        let before = self.unconfirmed.len() + self.outgoing.len();
+        self.outgoing.retain(|o| o.recipient == introduced.chat_did);
+        self.unconfirmed
+            .retain(|o| o.recipient == introduced.chat_did);
         self.introduced = Some(introduced.clone());
+        if self.unconfirmed.len() + self.outgoing.len() != before {
+            tracing::info!(
+                "a new chat identity was introduced, so messages queued for the earlier one are dropped"
+            );
+        }
+        self.persist_outgoing();
         Ok(Handled::Introduced(introduced))
     }
 }
