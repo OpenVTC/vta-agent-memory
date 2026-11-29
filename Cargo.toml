@@ -73,6 +73,12 @@ toml = "1.1"
 getrandom = "0.4"
 # The pairing link as a terminal QR code (`pair`). Text rendering only: no image backend.
 qrcode = { version = "0.14", default-features = false }
+# The VDC acceptance's `accepts`: the grant's digest is SHA-256 over its JCS (RFC 8785) form. Both are already in the
+# graph (vta-sdk's), at these versions.
+serde_json_canonicalizer = "0.4"
+sha2 = "0.10"
+# The digest's multibase encoding, and comparing two digests as bytes. Also a dev-dependency below; already in the graph.
+multibase = "0.9"
 # A sealed room record's body arrives base64url (`rooms/keys/read`), and is
 # verified here, so it is decoded here (#34). Already in the graph.
 base64 = "0.23"

@@ -19,3 +19,4 @@ pub mod pair;
 pub mod pairing;
 pub mod seen;
 pub mod settings;
+pub mod vdc;

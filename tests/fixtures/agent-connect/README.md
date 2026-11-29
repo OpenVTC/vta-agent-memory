@@ -19,3 +19,10 @@ squash, which corrected the order's wording: blob `11f67d3a1455752406932255922e2
 the whole check). It is generated there by `scripts/agent-connect/control_message_vectors.py --introduction`:
 Keyring's introduction to a paired agent, signed by the agent's ACL entry's granter (plan §11 Q7, option 3).
 `tests/connect_introduction.rs` holds this crate's check to every case.
+
+`vdc.json` is copied unchanged from the same repository (`packages/core/src/modules/connected-agents/vectors/vdc.json`,
+wallet pull request #1148, squashed into `feat/agent-connect` as `904cb520d`; blob `c1c36e1ef0a8b5541350ee875f2a000261e2e625`,
+so `git hash-object` against it is the whole check), generated there by
+`scripts/agent-connect/control_message_vectors.py --vdc`: the owner's VDC grant to a paired agent, its digest, the
+agent's acceptance, and what a receiver refuses. `tests/connect_vdc.rs` holds this crate's grant check and acceptance
+to it.
