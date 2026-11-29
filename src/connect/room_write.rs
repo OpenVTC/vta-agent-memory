@@ -4,7 +4,8 @@
 //! with `rooms/keys/present` and sends `rooms/records/put/0.5` to the room's host itself. **D52's bounds, each held
 //! here and each tested:**
 //!
-//! 1. **Only the hosts of rooms in the agent's room registry** (`connect-rooms.json`, the rooms Keyring offered it):
+//! 1. **Only the hosts of rooms in the agent's room registry** (`connect-rooms.json`, the rooms Keyring offered it
+//!    under the current pairing, [`super::room_offer::current`]):
 //!    a room not there is refused before anything is asked of anyone ([`WriteRefusal::RoomNotOffered`]).
 //! 2. **The endpoint is the one the host DID's document names**: its `TrustTaskHTTPS` service
 //!    ([`trust_task_endpoint`]), never a URL from anywhere else.
@@ -36,7 +37,7 @@ use vta_sdk::error::VtaError;
 use vta_sdk::trust_task_proof::{TrustTaskVmResolver, verify_trust_task_proof_value};
 use vta_sdk::trust_task_sign::{HolderKey, build_signed_with};
 
-use super::room_offer::{OfferedRoom, offered};
+use super::room_offer::OfferedRoom;
 
 /// The host request that writes a record, at the version an open room's message, reply or reaction needs.
 pub const PUT: &str = "https://trusttasks.org/spec/rooms/records/put/0.5";
@@ -357,7 +358,7 @@ pub async fn write(
     now: DateTime<Utc>,
 ) -> anyhow::Result<Result<Written, WriteRefusal>> {
     // 1. Only a room Keyring offered this agent, before anything is asked of anyone.
-    let Some(room): Option<OfferedRoom> = offered(config_path)
+    let Some(room): Option<OfferedRoom> = super::room_offer::current(config_path)
         .into_iter()
         .find(|r| r.room_id == room_id)
     else {

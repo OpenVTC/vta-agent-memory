@@ -12,6 +12,11 @@
 //! - **Order:** an offer replaces the one recorded for its room only when it was issued later; an older one is
 //!   [`OfferOutcome::Ignored`]. The envelope's state rule already refuses a room offer not newer than the last one
 //!   applied, across rooms, and Keyring stamps each offer after the last it sent; this is the per-room record of it.
+//! - **The registry belongs to the current pairing.** Each room records the `chatDid` that offered it, and only
+//!   rooms offered by the current introduction's `chatDid` are read ([`current`]); a re-pair also removes the file.
+//!   So a room offered under an earlier pairing is neither read by recall nor written to.
+//!   A re-pair to the **same** `chatDid` is the same connection, so its rooms come back: the inbox's offers from that
+//!   `chatDid` are applied again at the next open.
 //! - **`contexts`:** informational. The agent's memories are its ACL entry's; an offer naming others grants nothing,
 //!   and the difference is recorded on the room (`contextsDiffer`) and logged.
 
@@ -48,6 +53,10 @@ pub struct OfferedRoom {
     pub issued_at: DateTime<Utc>,
     /// The offer's envelope id.
     pub offer_id: String,
+    /// The `chatDid` that offered it: the pairing the room belongs to. Absent on entries written before it was kept,
+    /// which therefore belong to no pairing and are not read.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub offered_by: String,
     /// The offer named memories other than the agent's own set; nothing was granted on them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub contexts_differ: bool,
@@ -110,12 +119,13 @@ fn text<'a>(
         .ok_or(OfferRefusal::Missing(member))
 }
 
-/// Record the offer `payload` (an accepted envelope's), issued at `issued_at` with envelope id `offer_id`, for an
-/// agent bound to `bound_contexts`; `None` when the agent's memories could not be read, and then no difference is
+/// Record the offer `payload` (an accepted envelope's) from `offered_by` (the `chatDid` it came from), issued at
+/// `issued_at` with envelope id `offer_id`, for an agent bound to `bound_contexts`; `None` when the agent's memories could not be read, and then no difference is
 /// judged. A refusal records nothing.
 pub fn apply(
     config_path: &Path,
     payload: &Map<String, Value>,
+    offered_by: &str,
     issued_at: DateTime<Utc>,
     offer_id: &str,
     bound_contexts: Option<&[String]>,
@@ -189,6 +199,7 @@ pub fn apply(
             contexts,
             issued_at,
             offer_id: offer_id.to_string(),
+            offered_by: offered_by.to_string(),
             contexts_differ,
         },
     );
@@ -203,11 +214,14 @@ fn write_replacing(path: &Path, contents: &str) -> anyhow::Result<()> {
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
     crate::config::write_owner_only(&tmp, contents)?;
-    std::fs::rename(&tmp, path)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        std::fs::remove_file(&tmp).ok();
+        return Err(e.into());
+    }
     Ok(())
 }
 
-/// The rooms recorded beside `config_path`.
+/// Every room recorded beside `config_path`, from any pairing.
 pub fn offered(config_path: &Path) -> Vec<OfferedRoom> {
     load(&registry_path(config_path))
         .rooms
@@ -215,9 +229,28 @@ pub fn offered(config_path: &Path) -> Vec<OfferedRoom> {
         .collect()
 }
 
+/// The `chatDid` of the current pairing's introduction, if there is one.
+fn current_chat_did(config_path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(super::owner::introduction_path(config_path)).ok()?;
+    let introduced: super::introduction::Introduction = serde_json::from_str(&raw).ok()?;
+    Some(introduced.chat_did)
+}
+
+/// The rooms the current pairing offered: those whose `offered_by` is the current introduction's `chatDid`. None
+/// before an introduction, and none from an earlier pairing.
+pub fn current(config_path: &Path) -> Vec<OfferedRoom> {
+    let Some(chat_did) = current_chat_did(config_path) else {
+        return Vec::new();
+    };
+    offered(config_path)
+        .into_iter()
+        .filter(|r| r.offered_by == chat_did)
+        .collect()
+}
+
 /// `configured` with every offered room the configuration does not already name, so recall reads both.
 pub fn with_offered(mut configured: Vec<RoomSource>, config_path: &Path) -> Vec<RoomSource> {
-    for room in offered(config_path) {
+    for room in current(config_path) {
         if configured.iter().any(|r| r.room_id == room.room_id) {
             continue;
         }

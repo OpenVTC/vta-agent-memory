@@ -102,6 +102,8 @@ pub fn start_after_pairing(
     std::fs::remove_file(granter_path(config_path)).ok();
     let declared = parse_granter_did(granter_did)?;
     std::fs::remove_file(introduction_path(config_path)).ok();
+    // The room registry belongs to the pairing that offered its rooms.
+    std::fs::remove_file(super::room_offer::registry_path(config_path)).ok();
     super::seen::SeenIds::ensure(
         &super::seen::path_beside(config_path),
         link_shown_at - super::seen::MAX_AHEAD,
@@ -236,14 +238,31 @@ impl Owner {
     /// Apply again every room offer the inbox kept, oldest first: one whose registry write failed is recorded now,
     /// and one already recorded is `Ignored`, since an offer replaces a room's record only when it is newer.
     fn reapply_room_offers(&self) {
-        let paths = super::inbox::Paths::beside(&self.config_path);
-        let Ok(events) = super::inbox::read_events(&paths.inbox) else {
+        // Only the current pairing's offers: those from the introduction's `chatDid`. Before an introduction there
+        // is none, and a line from an earlier pairing is left alone.
+        let Some(chat_did) = self.introduced.as_ref().map(|i| i.chat_did.clone()) else {
             return;
         };
-        for event in events
-            .iter()
-            .filter(|e| super::envelope::base_type(&e.kind) == "keyring/agent/room-offer")
-        {
+        let paths = super::inbox::Paths::beside(&self.config_path);
+        let events = match super::inbox::read_events(&paths.inbox) {
+            Ok(events) => events,
+            Err(e) => {
+                tracing::warn!(error = %e, "the inbox could not be read, so kept room offers are not applied again");
+                return;
+            }
+        };
+        for event in events.iter().filter(|e| {
+            super::envelope::base_type(&e.kind) == "keyring/agent/room-offer"
+                && e.issuer == chat_did
+        }) {
+            // A line kept before the inbox kept `issuedAt` cannot be ordered, so it is not applied again.
+            if event.issued_at.is_none() {
+                tracing::debug!(
+                    seq = event.seq,
+                    "a kept room offer has no issuedAt, so it is not applied again"
+                );
+                continue;
+            }
             if let Err(e) = self.apply_room_offer(event) {
                 tracing::warn!(seq = event.seq, error = %e, "a kept room offer is still not recorded; it is tried again at the next start");
             }
@@ -335,6 +354,7 @@ impl Owner {
         super::room_offer::apply(
             &self.config_path,
             &payload,
+            &event.issuer,
             issued_at,
             &event.id,
             bound.as_deref(),
