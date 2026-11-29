@@ -1031,6 +1031,11 @@ async fn pair(c: PairCommand) -> anyhow::Result<()> {
             capabilities: c.capabilities,
             purposes: c.purposes,
         });
+    // Before anything is minted: a dedicated agent signs in over DIDComm, so a VTA whose DID document advertises no
+    // mediator (an embedded VTA with only a local REST interface, VTI #2854) is refused here, as `setup` refuses it,
+    // rather than after a temporary key and a pairing link were made for nothing.
+    let (mediator_did, url) =
+        setup::discover_didcomm_endpoint(&vta_did, c.mediator_did.clone(), c.url.clone()).await?;
     let started = pair::begin(
         pair::PairArgs {
             vta_did,
@@ -1063,7 +1068,7 @@ async fn pair(c: PairCommand) -> anyhow::Result<()> {
         unix_now,
         || async {
             onboarding
-                .connect(c.url.as_deref(), c.mediator_did.as_deref())
+                .connect(url.as_deref(), Some(mediator_did.as_str()))
                 .await
                 .map_err(|e| anyhow::anyhow!("{e}"))
         },
@@ -1095,7 +1100,7 @@ async fn pair(c: PairCommand) -> anyhow::Result<()> {
 
     // As K_a now: register, read what the grant reaches, prove each memory, and only then write the configuration.
     let client = onboarding
-        .connect(c.url.as_deref(), c.mediator_did.as_deref())
+        .connect(url.as_deref(), Some(mediator_did.as_str()))
         .await
         .map_err(|e| anyhow::anyhow!("signing in as the paired agent failed: {e}"))?;
     let previous = Config::load(&c.config_path).ok();
