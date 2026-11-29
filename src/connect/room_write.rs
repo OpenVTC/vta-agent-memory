@@ -432,9 +432,15 @@ pub async fn write(
     )
 }
 
+/// The lock every unit test takes while it changes the SDK's process-wide private-hosts opt-in, or relies on it being
+/// off: the opt-in is shared by the whole unit-test binary, so two such tests must not overlap. A test that changes it
+/// sets it back before releasing this lock.
+#[cfg(test)]
+pub(crate) static PRIVATE_HOSTS_OPT_IN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The kept client on its own, with the setting's re-check bypassed: a private-hosts setting turned on after start-up
-/// does not widen it. A unit test, because [`NetworkHost::lookup`] is not public; the SDK's opt-in is process-wide, and
-/// no other unit test here builds a network resolver.
+/// does not widen it. A unit test, because [`NetworkHost::lookup`] is not public. It turns the process-wide opt-in on
+/// for a moment, under [`PRIVATE_HOSTS_OPT_IN`], so no other unit test shares that window.
 #[cfg(test)]
 mod kept_client {
     use std::net::{TcpListener, ToSocketAddrs};
@@ -458,8 +464,19 @@ mod kept_client {
         (port, count)
     }
 
-    #[tokio::test]
-    async fn the_kept_client_refuses_a_private_answer_after_the_setting_is_turned_on() {
+    #[test]
+    fn the_kept_client_refuses_a_private_answer_after_the_setting_is_turned_on() {
+        let _guard = super::PRIVATE_HOSTS_OPT_IN
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(kept_client_refuses());
+    }
+
+    async fn kept_client_refuses() {
         let loopback = ("localtest.me", 80)
             .to_socket_addrs()
             .map(|mut a| a.any(|a| a.ip().is_loopback()))

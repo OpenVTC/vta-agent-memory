@@ -673,3 +673,49 @@ async fn a_room_offer_from_chat_did_is_recorded_and_one_of_another_tier_is_not()
     ));
     assert_eq!(offered(&config).len(), 1);
 }
+
+#[tokio::test]
+async fn a_kept_room_offer_whose_registry_write_failed_is_recorded_when_the_owner_opens_again() {
+    use vta_agent_memory::connect::room_offer::{offered, registry_path};
+    let v = vdc_vectors();
+    let f = vdc_owner(v["ownerPersonaDid"].as_str().unwrap()).await;
+    let config = f._dir.path().join("config.json");
+    let agent_did = f.agent_did.clone();
+    let vta = intro()["valid"][0]["receiver"]["vtaDid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut owner = f.owner;
+    let payload = json!({ "roomId": "did:webvh:QmRoom:rooms.example", "hostDid": "did:webvh:QmHost:community.example",
+                          "tier": "open", "contexts": [] })
+    .as_object()
+    .unwrap()
+    .clone();
+    let doc = sign(
+        &f.chat,
+        types::ROOM_OFFER,
+        "urn:uuid:00000000-0000-4000-8000-000000000920",
+        &agent_did,
+        f.now - Duration::seconds(10),
+        payload,
+    )
+    .await
+    .unwrap();
+    let msg = json!({ "id": doc["id"], "type": doc["type"], "body": doc }).to_string();
+    // The registry cannot be written: a folder stands where it would be renamed to.
+    std::fs::create_dir(registry_path(&config)).unwrap();
+    assert!(matches!(
+        owner.handle(&msg, f.now).await.unwrap(),
+        Handled::RoomOfferNotRecorded(..)
+    ));
+    assert!(offered(&config).is_empty());
+    // Once it can be written, the next start records the offer from the kept line.
+    std::fs::remove_dir(registry_path(&config)).unwrap();
+    drop(owner);
+    let reopened = Owner::open(&config, &agent_did, &vta, DateTime::UNIX_EPOCH).unwrap();
+    assert_eq!(offered(&config).len(), 1, "recorded at the next start");
+    // Control: opening again changes nothing, as the recorded offer is not newer than itself.
+    drop(reopened);
+    Owner::open(&config, &agent_did, &vta, DateTime::UNIX_EPOCH).unwrap();
+    assert_eq!(offered(&config).len(), 1);
+}
