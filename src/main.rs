@@ -120,6 +120,11 @@ enum Command {
         /// The name this agent registers under, which your phone shows.
         #[arg(long, default_value = "vta-agent-memory")]
         name: String,
+        /// The DID that granted this agent's access (the administrator key on your phone). No VTA answer names it
+        /// yet, and Keyring's introduction is accepted only from it, so for now it is declared here; a lab run
+        /// records it as declared by hand.
+        #[arg(long, value_name = "DID")]
+        granter_did: Option<String>,
         /// Replace a pairing still under way.
         #[arg(long)]
         force: bool,
@@ -340,6 +345,7 @@ async fn main() -> anyhow::Result<()> {
             url,
             light_terminal,
             name,
+            granter_did,
             force,
         } => {
             pair(PairCommand {
@@ -352,6 +358,7 @@ async fn main() -> anyhow::Result<()> {
                 url,
                 light_terminal,
                 name,
+                granter_did,
                 force,
             })
             .await
@@ -433,6 +440,17 @@ async fn serve(config_path: &std::path::Path) -> anyhow::Result<()> {
 
     let mcp = MemoryMcp::new(lazy.clone());
 
+    // A paired agent's one mediator session: owned here, in the background, so `serve` starts whatever the VTA does.
+    let owner = paired_session(config_path).map(|session_key| {
+        let lazy = lazy.clone();
+        let config_path = config_path.to_path_buf();
+        tokio::spawn(async move {
+            if let Err(e) = run_connect_owner(&lazy, &config_path, &session_key).await {
+                tracing::warn!(error = %e, "the agent's mediator session stopped");
+            }
+        })
+    });
+
     // Serve, wait, then shut the transport down *however* serving ended. A
     // bare `?` on `waiting()` would skip teardown on the ordinary
     // EOF/disconnect path, leaving a live mediator socket behind that
@@ -443,8 +461,64 @@ async fn serve(config_path: &std::path::Path) -> anyhow::Result<()> {
         Ok::<(), anyhow::Error>(())
     }
     .await;
+    // The owner first: it uses the client `lazy` is about to close. Aborted only at an await, never between a seen
+    // id's claim and its inbox line, which run without one.
+    if let Some(owner) = owner {
+        owner.abort();
+        let _ = owner.await;
+    }
     lazy.shutdown().await;
     served
+}
+
+/// The session key of a paired agent (`connect:<vta>`), if this configuration is one.
+fn paired_session(config_path: &std::path::Path) -> Option<String> {
+    Config::load(config_path)
+        .ok()
+        .map(|c| c.identity.session_key)
+        .filter(|k| k.starts_with("connect:"))
+}
+
+/// Run the owner over the client `lazy` connects, until the session fails or `serve` ends.
+async fn run_connect_owner(
+    lazy: &vta_agent_memory::lazy::LazyStore,
+    config_path: &std::path::Path,
+    session_key: &str,
+) -> anyhow::Result<()> {
+    use vta_agent_memory::connect::{mediator, owner};
+    let store = lazy.store().await?;
+    let cfg = lazy.config().await?;
+    let session = vta_sdk::session::SessionStore::new(
+        &cfg.identity.service_name,
+        cfg.identity.sessions_dir.clone(),
+    )
+    .loaded_session(session_key)
+    .ok_or_else(|| anyhow::anyhow!("no session `{session_key}` in the session store"))?;
+    // The mediator the session signs in through, found as the SDK's connect finds it: from the pinned VTA's DID
+    // document. Only its problem reports are believed as refusals of this agent's sends.
+    let (mediator_did, _) =
+        setup::discover_didcomm_endpoint(&cfg.identity.vta_did, None, None).await?;
+    let mut inbound = owner::Owner::open(
+        config_path,
+        session.client_did,
+        cfg.identity.vta_did.clone(),
+        chrono::Utc::now(),
+    )?;
+    let mut refusals = owner::Refusals(std::sync::Arc::new(std::sync::Mutex::new(
+        mediator::Outbox::new(),
+    )));
+    match mediator::run_owner(
+        store.client(),
+        &mediator_did,
+        &mut inbound,
+        &mut refusals,
+        || false,
+    )
+    .await
+    {
+        mediator::Stopped::Asked => Ok(()),
+        mediator::Stopped::Session(e) => Err(anyhow::anyhow!("{e}")),
+    }
 }
 
 async fn recall(
@@ -996,6 +1070,7 @@ struct PairCommand {
     url: Option<String>,
     light_terminal: bool,
     name: String,
+    granter_did: Option<String>,
     force: bool,
 }
 
@@ -1026,6 +1101,9 @@ async fn pair(c: PairCommand) -> anyhow::Result<()> {
         c.vta_did.as_deref(),
         confirmed.as_deref(),
     )?;
+    // Beside the VTA's checks, before anything is minted: a mistyped granter fails here, not after the pairing.
+    let granter_did =
+        vta_agent_memory::connect::owner::parse_granter_did(c.granter_did.as_deref())?;
     let requested =
         (!c.capabilities.is_empty() || !c.purposes.is_empty()).then_some(RequestedScope {
             capabilities: c.capabilities,
@@ -1124,6 +1202,18 @@ async fn pair(c: PairCommand) -> anyhow::Result<()> {
         vta_agent_memory::connect::agent_enrol::agent_config(&pending, &granted, previous.as_ref());
     cfg.save(&c.config_path)?;
     std::fs::remove_file(&pending_path).ok();
+    let shown = chrono::DateTime::<chrono::Utc>::from_timestamp(
+        pending.link_exp.saturating_sub(c.lifetime) as i64,
+        0,
+    )
+    .unwrap_or_else(chrono::Utc::now);
+    if let Some(granter) = vta_agent_memory::connect::owner::start_after_pairing(
+        &c.config_path,
+        shown,
+        granter_did.as_deref(),
+    )? {
+        println!("  granter     {} (declared by hand)", granter.did);
+    }
     println!(
         "\nThis agent is {} with your VTA as an AI agent.",
         match registered {

@@ -127,7 +127,9 @@ fn parse_version(v: &str) -> Option<(u64, u64)> {
     Some((major.parse().ok()?, minor.parse().ok()?))
 }
 
-fn is_urn_uuid(id: &str) -> bool {
+/// Whether `id` is a `urn:uuid:` with a UUID in its 8-4-4-4-12 form: the envelope id rule, shared with the
+/// introduction's check in `connect::owner`.
+pub fn is_urn_uuid(id: &str) -> bool {
     id.strip_prefix("urn:uuid:").is_some_and(|u| {
         u.len() == 36
             && u.char_indices().all(|(i, c)| {

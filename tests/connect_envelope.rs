@@ -157,6 +157,38 @@ async fn the_store_has_one_writer_and_a_second_open_is_refused_while_it_is_held(
     );
 }
 
+/// Each write replaces the store through a rename, never by truncating it in place: the file after a claim is a new
+/// one, so a crash mid-write leaves the old store or the new, never a cut one.
+#[cfg(unix)]
+#[test]
+fn a_write_renames_a_new_file_over_the_store_rather_than_rewriting_it_in_place() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("connect-seen.json");
+    let now = at("2026-11-20T12:00:00Z");
+    let mut seen = SeenIds::open(&path, now).unwrap();
+    let before = std::fs::metadata(&path).unwrap().ino();
+    // Control: a handle opened on the old file still reads the old store after the write.
+    let old = std::fs::read_to_string(&path).unwrap();
+    let held = std::fs::File::open(&path).unwrap();
+    seen.claim("urn:uuid:00000000-0000-4000-8000-000000000001", now, now)
+        .unwrap()
+        .unwrap();
+    assert_ne!(
+        std::fs::metadata(&path).unwrap().ino(),
+        before,
+        "the store is a new file"
+    );
+    let mut through_held = String::new();
+    std::io::Read::read_to_string(&mut &held, &mut through_held).unwrap();
+    assert_eq!(through_held, old, "the old file was not rewritten");
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("000000000001")
+    );
+}
+
 #[test]
 fn ensure_keeps_a_store_that_is_there_and_starts_one_that_is_not() {
     let dir = tempfile::tempdir().unwrap();

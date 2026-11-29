@@ -143,6 +143,11 @@ impl Inbox {
         &self.paths
     }
 
+    /// The seen-id store, shared with the introduction check so an introduction's id is refused a second time too.
+    pub fn seen_mut(&mut self) -> &mut SeenIds {
+        &mut self.seen
+    }
+
     pub fn settings(&self) -> &Settings {
         &self.settings
     }

@@ -50,13 +50,14 @@ pub struct Receiver<'a> {
     pub vta_did: &'a str,
     pub now: DateTime<Utc>,
     /// Whether an id was already accepted.
-    pub seen: &'a dyn Fn(&str) -> bool,
+    pub seen: &'a (dyn Fn(&str) -> bool + Sync),
     /// The `issuedAt` of the last introduction applied, if any.
     pub last_introduction: Option<DateTime<Utc>>,
 }
 
 /// An introduction accepted: what the agent's gate allows from now on.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Introduction {
     pub id: String,
     pub issued_at: DateTime<Utc>,
