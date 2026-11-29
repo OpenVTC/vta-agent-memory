@@ -175,6 +175,9 @@ pub enum Handled {
         super::inbox::Event,
         Result<super::room_offer::OfferOutcome, super::room_offer::OfferRefusal>,
     ),
+    /// A `room-offer` the inbox kept whose registry write failed: the line is kept, and the offer is applied again
+    /// from it when the owner next opens.
+    RoomOfferNotRecorded(super::inbox::Event, String),
 }
 
 /// What became of a VDC grant the inbox kept (plan §11 Q7(b): the grant and its acceptance travel over the chat).
@@ -190,6 +193,9 @@ pub enum VdcOutcome {
     PersonaNotResolved(String),
     /// This owner was opened without the agent's key, so it signs nothing.
     NoKey,
+    /// The grant passed, but its acceptance could not be built or signed: nothing is queued, and the grant's line is
+    /// kept. Keyring sends the grant again after each re-issue.
+    NotAnswered(String),
 }
 
 /// The owner's inbound side.
@@ -213,7 +219,7 @@ impl Owner {
         vta_did: impl Into<String>,
         now: DateTime<Utc>,
     ) -> anyhow::Result<Self> {
-        Ok(Self {
+        let owner = Self {
             config_path: config_path.to_path_buf(),
             inbox: Inbox::open(config_path, now)?,
             agent_did: agent_did.into(),
@@ -222,7 +228,26 @@ impl Owner {
             introduced: load(&introduction_path(config_path)),
             agent_key: None,
             outgoing: std::collections::VecDeque::new(),
-        })
+        };
+        owner.reapply_room_offers();
+        Ok(owner)
+    }
+
+    /// Apply again every room offer the inbox kept, oldest first: one whose registry write failed is recorded now,
+    /// and one already recorded is `Ignored`, since an offer replaces a room's record only when it is newer.
+    fn reapply_room_offers(&self) {
+        let paths = super::inbox::Paths::beside(&self.config_path);
+        let Ok(events) = super::inbox::read_events(&paths.inbox) else {
+            return;
+        };
+        for event in events
+            .iter()
+            .filter(|e| super::envelope::base_type(&e.kind) == "keyring/agent/room-offer")
+        {
+            if let Err(e) = self.apply_room_offer(event) {
+                tracing::warn!(seq = event.seq, error = %e, "a kept room offer is still not recorded; it is tried again at the next start");
+            }
+        }
     }
 
     /// The agent's key `K_a`, so this owner answers a VDC grant with a signed acceptance.
@@ -268,14 +293,19 @@ impl Owner {
                 Ok(Taken::Kept(event))
                     if super::envelope::base_type(&event.kind) == "keyring/agent/vdc-grant" =>
                 {
-                    let outcome = self.answer_vdc_grant(&event, now).await?;
+                    let outcome = match self.answer_vdc_grant(&event, now).await {
+                        Ok(outcome) => outcome,
+                        Err(e) => VdcOutcome::NotAnswered(e.to_string()),
+                    };
                     Handled::Vdc(event, outcome)
                 }
                 Ok(Taken::Kept(event))
                     if super::envelope::base_type(&event.kind) == "keyring/agent/room-offer" =>
                 {
-                    let outcome = self.apply_room_offer(&event)?;
-                    Handled::RoomOffer(event, outcome)
+                    match self.apply_room_offer(&event) {
+                        Ok(outcome) => Handled::RoomOffer(event, outcome),
+                        Err(e) => Handled::RoomOfferNotRecorded(event, e.to_string()),
+                    }
                 }
                 Ok(taken) => Handled::Taken(taken),
                 Err(dropped) => Handled::Dropped(dropped),
@@ -298,11 +328,17 @@ impl Owner {
             .unwrap_or_default();
         let bound = crate::config::Config::load(&self.config_path)
             .map(|c| c.bound_contexts)
-            .unwrap_or_default();
+            .ok();
         let issued_at = event
             .issued_at
             .ok_or_else(|| anyhow::anyhow!("a room offer kept without its issuedAt"))?;
-        super::room_offer::apply(&self.config_path, &payload, issued_at, &event.id, &bound)
+        super::room_offer::apply(
+            &self.config_path,
+            &payload,
+            issued_at,
+            &event.id,
+            bound.as_deref(),
+        )
     }
 
     /// Check a kept `vdc-grant` (its payload's `vdc`) against the introduced persona and, when it passes, queue the
@@ -461,7 +497,11 @@ impl InboundSink for Owner {
                     )
                 }
                 Ok(Handled::Dropped(d)) => tracing::warn!(dropped = ?d, "inbox: dropped"),
-                // The message was not kept and its id, if any, released: the mediator's next copy is taken.
+                Ok(Handled::RoomOfferNotRecorded(e, why)) => {
+                    tracing::warn!(seq = e.seq, %why, "inbox: kept a room offer, not yet recorded; it is applied again at the next start")
+                }
+                // The inbox did not keep the message, and its id, if any, was released: the mediator's next copy is
+                // taken. (A kept room offer or VDC grant whose own step fails is an outcome above, not this.)
                 Err(e) => tracing::warn!(error = %e, "inbox: could not keep a message"),
             }
         }

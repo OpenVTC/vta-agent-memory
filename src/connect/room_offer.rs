@@ -111,13 +111,14 @@ fn text<'a>(
 }
 
 /// Record the offer `payload` (an accepted envelope's), issued at `issued_at` with envelope id `offer_id`, for an
-/// agent bound to `bound_contexts`. A refusal records nothing.
+/// agent bound to `bound_contexts`; `None` when the agent's memories could not be read, and then no difference is
+/// judged. A refusal records nothing.
 pub fn apply(
     config_path: &Path,
     payload: &Map<String, Value>,
     issued_at: DateTime<Utc>,
     offer_id: &str,
-    bound_contexts: &[String],
+    bound_contexts: Option<&[String]>,
 ) -> anyhow::Result<Result<OfferOutcome, OfferRefusal>> {
     let room_id = match text(payload, "roomId") {
         Ok(r) => r.to_string(),
@@ -146,9 +147,12 @@ pub fn apply(
         .unwrap_or_default();
     contexts.sort();
     contexts.dedup();
-    let mut bound: Vec<String> = bound_contexts.to_vec();
-    bound.sort();
-    bound.dedup();
+    let bound: Option<Vec<String>> = bound_contexts.map(|b| {
+        let mut b = b.to_vec();
+        b.sort();
+        b.dedup();
+        b
+    });
     let path = registry_path(config_path);
     let mut registry = load(&path);
     let outcome = match registry.rooms.get(&room_id) {
@@ -162,7 +166,13 @@ pub fn apply(
             room_id: room_id.clone(),
         },
     };
-    let contexts_differ = !contexts.is_empty() && contexts != bound;
+    let contexts_differ = match &bound {
+        Some(bound) => !contexts.is_empty() && contexts != *bound,
+        None => {
+            tracing::warn!(room = %room_id, "this agent's memories could not be read, so a room offer's contexts are not compared");
+            false
+        }
+    };
     if contexts_differ {
         tracing::warn!(room = %room_id, ?contexts, ?bound, "a room offer names memories other than this agent's; nothing was granted on them");
     }
@@ -182,8 +192,19 @@ pub fn apply(
             contexts_differ,
         },
     );
-    crate::config::write_owner_only(&path, &serde_json::to_string_pretty(&registry)?)?;
+    write_replacing(&path, &serde_json::to_string_pretty(&registry)?)?;
     Ok(Ok(outcome))
+}
+
+/// Write the registry through a temporary file beside it, renamed over it, so a crash mid-write leaves the old
+/// registry or the new one, never a cut one.
+fn write_replacing(path: &Path, contents: &str) -> anyhow::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    crate::config::write_owner_only(&tmp, contents)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 /// The rooms recorded beside `config_path`.

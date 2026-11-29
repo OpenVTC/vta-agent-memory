@@ -50,7 +50,7 @@ fn offered_room(host_did: &str) -> (tempfile::TempDir, PathBuf) {
         offer.as_object().unwrap(),
         now(),
         "urn:uuid:00000000-0000-4000-8000-000000000001",
-        &[],
+        Some(&[] as &[String]),
     )
     .unwrap()
     .unwrap();

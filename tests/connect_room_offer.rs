@@ -41,7 +41,7 @@ fn an_open_offer_is_recorded_and_recall_reads_its_room() {
             &o,
             t,
             "urn:uuid:00000000-0000-4000-8000-000000000001",
-            &bound()
+            Some(&bound()[..])
         )
         .unwrap(),
         Ok(OfferOutcome::Added {
@@ -74,6 +74,9 @@ fn an_open_offer_is_recorded_and_recall_reads_its_room() {
     });
     let rooms = with_offered(both, &config);
     assert_eq!(rooms.iter().filter(|r| r.room_id == ROOM).count(), 1);
+    // The configured room's own entry is the one kept, with its label: an offer never replaces it.
+    let kept = rooms.iter().find(|r| r.room_id == ROOM).unwrap();
+    assert_eq!(kept.label.as_deref(), Some("Book club"));
     // The registry is owner-only.
     #[cfg(unix)]
     {
@@ -96,7 +99,7 @@ fn a_newer_offer_replaces_the_rooms_record_and_an_older_one_changes_nothing() {
         &offer("open", HOST, json!([])),
         t,
         "urn:uuid:00000000-0000-4000-8000-000000000001",
-        &bound(),
+        Some(&bound()[..]),
     )
     .unwrap()
     .unwrap();
@@ -107,7 +110,7 @@ fn a_newer_offer_replaces_the_rooms_record_and_an_older_one_changes_nothing() {
             &offer("open", moved, json!([])),
             t + Duration::seconds(1),
             "urn:uuid:00000000-0000-4000-8000-000000000002",
-            &bound()
+            Some(&bound()[..])
         )
         .unwrap(),
         Ok(OfferOutcome::Updated {
@@ -123,7 +126,7 @@ fn a_newer_offer_replaces_the_rooms_record_and_an_older_one_changes_nothing() {
                 &offer("open", HOST, json!([])),
                 when,
                 "urn:uuid:00000000-0000-4000-8000-000000000003",
-                &bound()
+                Some(&bound()[..])
             )
             .unwrap(),
             Ok(OfferOutcome::Ignored {
@@ -145,7 +148,7 @@ fn a_tier_other_than_open_is_refused_and_nothing_is_recorded() {
             &offer(tier, HOST, json!([])),
             t,
             "urn:uuid:00000000-0000-4000-8000-000000000001",
-            &bound(),
+            Some(&bound()[..]),
         )
         .unwrap();
         match (tier, got) {
@@ -165,7 +168,7 @@ fn a_tier_other_than_open_is_refused_and_nothing_is_recorded() {
             &no_host,
             t,
             "urn:uuid:00000000-0000-4000-8000-000000000001",
-            &bound()
+            Some(&bound()[..])
         )
         .unwrap(),
         Err(OfferRefusal::Missing("hostDid"))
@@ -177,7 +180,7 @@ fn a_tier_other_than_open_is_refused_and_nothing_is_recorded() {
             &offer("open", HOST, json!([])),
             t,
             "urn:uuid:00000000-0000-4000-8000-000000000001",
-            &bound()
+            Some(&bound()[..])
         )
         .unwrap(),
         Ok(OfferOutcome::Added { .. })
@@ -198,7 +201,7 @@ fn memories_an_offer_names_beyond_the_agents_own_are_recorded_as_differing_and_g
         ),
         t,
         "urn:uuid:00000000-0000-4000-8000-000000000001",
-        &bound(),
+        Some(&bound()[..]),
     )
     .unwrap()
     .unwrap();
@@ -215,10 +218,93 @@ fn memories_an_offer_names_beyond_the_agents_own_are_recorded_as_differing_and_g
             &offer("open", HOST, contexts.clone()),
             t,
             "urn:uuid:00000000-0000-4000-8000-000000000001",
-            &bound(),
+            Some(&bound()[..]),
         )
         .unwrap()
         .unwrap();
         assert!(!offered(&config)[0].contexts_differ, "{contexts}");
     }
+}
+
+#[test]
+fn an_agent_whose_memories_cannot_be_read_marks_no_offer_as_differing() {
+    let t = at("2026-11-29T10:00:00Z");
+    let naming_others = json!(["keyring-memory-zzzzz99999"]);
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    apply(
+        &config,
+        &offer("open", HOST, naming_others.clone()),
+        t,
+        "urn:uuid:00000000-0000-4000-8000-000000000001",
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        !offered(&config)[0].contexts_differ,
+        "nothing to compare with, so nothing differs"
+    );
+    // Control: with the memories known, the same offer differs.
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    apply(
+        &config,
+        &offer("open", HOST, naming_others),
+        t,
+        "urn:uuid:00000000-0000-4000-8000-000000000001",
+        Some(&bound()[..]),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(offered(&config)[0].contexts_differ);
+}
+
+#[test]
+fn the_registry_is_replaced_whole_and_leaves_no_temporary_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let t = at("2026-11-29T10:00:00Z");
+    apply(
+        &config,
+        &offer("open", HOST, json!([])),
+        t,
+        "urn:uuid:00000000-0000-4000-8000-000000000001",
+        Some(&bound()[..]),
+    )
+    .unwrap()
+    .unwrap();
+    #[cfg(unix)]
+    let before = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(registry_path(&config)).unwrap().ino()
+    };
+    apply(
+        &config,
+        &offer("open", "did:webvh:QmHost:moved.example", json!([])),
+        t + Duration::seconds(1),
+        "urn:uuid:00000000-0000-4000-8000-000000000002",
+        Some(&bound()[..]),
+    )
+    .unwrap()
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_ne!(
+            std::fs::metadata(registry_path(&config)).unwrap().ino(),
+            before,
+            "a new file, renamed over"
+        );
+    }
+    let names: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(!names.iter().any(|n| n.ends_with(".tmp")), "{names:?}");
+    // Control: the update is what was written.
+    assert_eq!(
+        offered(&config)[0].host_did,
+        "did:webvh:QmHost:moved.example"
+    );
 }
