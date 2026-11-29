@@ -525,7 +525,7 @@ async fn run_connect_owner(
     session_key: &str,
     outbox: Arc<std::sync::Mutex<vta_agent_memory::connect::mediator::Outbox>>,
 ) -> anyhow::Result<()> {
-    use vta_agent_memory::connect::{mediator, owner};
+    use vta_agent_memory::connect::owner;
     let cfg = lazy.config().await?;
     let session = vta_sdk::session::SessionStore::new(
         &cfg.identity.service_name,
@@ -540,37 +540,55 @@ async fn run_connect_owner(
         chrono::Utc::now(),
     )?;
     let mut refusals = owner::Refusals(outbox);
-    // A dead session is rebuilt: the SDK reports one with an error (`didcomm_session.rs:905-922`), the client is
-    // closed and forgotten, and the next use connects afresh, after a wait that grows while failures come quickly.
-    let mut wait = mediator::RECONNECT_FIRST;
-    loop {
-        let started = std::time::Instant::now();
-        let why = match connect_for_owner(lazy, &cfg.identity.vta_did).await {
-            Ok((store, mediator_did)) => {
-                // A new session makes the self-grant again (the SDK's `acl-setup`), so what the mediator said about
-                // the last one's sends no longer stands. The outbox is the one `reply` shares.
-                if let Ok(mut o) = refusals.0.lock() {
-                    o.clear();
-                }
-                match mediator::run_owner(
-                    store.client(),
-                    &mediator_did,
-                    &mut inbound,
-                    &mut refusals,
-                    || false,
-                )
-                .await
-                {
-                    mediator::Stopped::Asked => return Ok(()),
-                    mediator::Stopped::Session(e) => format!("the session ended: {e}"),
-                }
-            }
-            Err(e) => format!("could not connect: {e}"),
-        };
-        lazy.reset().await;
-        wait = mediator::next_backoff(wait, started.elapsed());
-        tracing::warn!(%why, wait_secs = wait.as_secs(), "the agent's mediator session is down; reconnecting");
+    let mut source = ServeSession {
+        lazy,
+        vta_did: cfg.identity.vta_did.clone(),
+    };
+    owner::run_reconnecting(&mut source, &mut inbound, &mut refusals, || false).await;
+    Ok(())
+}
+
+/// The real [`SessionSource`](vta_agent_memory::connect::owner::SessionSource) for `serve`: the lazy store's session,
+/// with the mediator found as the SDK's connect finds it, from the pinned VTA's DID document.
+struct ServeSession<'a> {
+    lazy: &'a vta_agent_memory::lazy::LazyStore,
+    vta_did: String,
+}
+
+/// The connected store as the owner's port: its client is the one mediator socket.
+struct StorePort(std::sync::Arc<vta_agent_memory::store::Store>);
+
+impl vta_agent_memory::connect::mediator::MediatorPort for StorePort {
+    fn receive(
+        &self,
+        timeout_secs: u64,
+    ) -> impl std::future::Future<Output = Result<Option<String>, vta_sdk::error::VtaError>> {
+        self.0.client().receive_next(timeout_secs)
+    }
+    fn send(
+        &self,
+        recipient: &str,
+        msg_type: &str,
+        body: serde_json::Value,
+    ) -> impl std::future::Future<Output = Result<(), vta_sdk::error::VtaError>> {
+        self.0.client().send_message(recipient, msg_type, body)
+    }
+}
+
+impl vta_agent_memory::connect::owner::SessionSource for ServeSession<'_> {
+    type Port = StorePort;
+    async fn connect(&mut self) -> anyhow::Result<(StorePort, String)> {
+        let (store, mediator_did) = connect_for_owner(self.lazy, &self.vta_did).await?;
+        Ok((StorePort(store), mediator_did))
+    }
+    async fn reset(&mut self) {
+        self.lazy.reset().await;
+    }
+    async fn sleep(&mut self, wait: std::time::Duration) {
         tokio::time::sleep(wait).await;
+    }
+    fn now(&self) -> std::time::Instant {
+        std::time::Instant::now()
     }
 }
 

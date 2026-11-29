@@ -321,3 +321,62 @@ impl RefusalSink for Refusals {
         }
     }
 }
+
+/// What `serve`'s reconnect loop needs from the outside: a connect of the owner's session, a reset of a dead one, a
+/// wait, and a clock. `main.rs` gives the real ones (the lazy store, `tokio::time::sleep`, `Instant::now`); the tests
+/// give fakes, so the loop's order is held without a mediator.
+pub trait SessionSource {
+    /// What the session receives and sends on.
+    type Port: super::mediator::MediatorPort;
+    /// One connect: the port, and the DID of the mediator it signs in through, whose refusals alone are believed.
+    fn connect(
+        &mut self,
+    ) -> impl std::future::Future<Output = anyhow::Result<(Self::Port, String)>>;
+    /// Close and forget the session, so the next connect starts afresh.
+    fn reset(&mut self) -> impl std::future::Future<Output = ()>;
+    /// Wait `wait` before the next connect.
+    fn sleep(&mut self, wait: std::time::Duration) -> impl std::future::Future<Output = ()>;
+    fn now(&self) -> std::time::Instant;
+}
+
+/// `serve`'s owner loop: connect, run the owner until the session ends, then reset, wait and connect again, until
+/// `stop` says so. A dead session is rebuilt (the SDK reports one with an error, `didcomm_session.rs:905-922`).
+///
+/// - **After every successful connect the outbox is cleared**, and after no other step: a new session makes the
+///   self-grant again (the SDK's `acl-setup`), so what the mediator said about the last one's sends no longer stands,
+///   while a connect that failed changed nothing and keeps any refusal held. The outbox is the one `reply` shares.
+/// - **The waits** grow by [`super::mediator::next_backoff`]: 10 s first after a quick failure, doubling to 300 s,
+///   and 5 s after a session that held for [`super::mediator::RECONNECT_STEADY`].
+///
+/// This re-opens the socket; it retries no operation.
+pub async fn run_reconnecting<S: SessionSource>(
+    source: &mut S,
+    inbound: &mut impl InboundSink,
+    refusals: &mut Refusals,
+    mut stop: impl FnMut() -> bool,
+) {
+    use super::mediator::{RECONNECT_FIRST, Stopped, next_backoff, run_owner};
+    let mut wait = RECONNECT_FIRST;
+    loop {
+        if stop() {
+            return;
+        }
+        let started = source.now();
+        let why = match source.connect().await {
+            Ok((port, mediator_did)) => {
+                if let Ok(mut outbox) = refusals.0.lock() {
+                    outbox.clear();
+                }
+                match run_owner(&port, &mediator_did, inbound, refusals, &mut stop).await {
+                    Stopped::Asked => return,
+                    Stopped::Session(e) => format!("the session ended: {e}"),
+                }
+            }
+            Err(e) => format!("could not connect: {e}"),
+        };
+        source.reset().await;
+        wait = next_backoff(wait, source.now().saturating_duration_since(started));
+        tracing::warn!(%why, wait_secs = wait.as_secs(), "the agent's mediator session is down; reconnecting");
+        source.sleep(wait).await;
+    }
+}
