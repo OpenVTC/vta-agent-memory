@@ -5,9 +5,48 @@
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Map, Value, json};
 use vta_agent_memory::connect::room_offer::{
-    OfferOutcome, OfferRefusal, apply, offered, registry_path, with_offered,
+    OfferOutcome, OfferRefusal, offered, registry_path, with_offered,
 };
 use vta_agent_memory::rooms::RoomSource;
+
+/// The chat identity of the pairing the tests' rooms are offered under.
+const CHAT: &str = "did:key:z6MkmYfXi4nM8PKsWHzYSta1cwf4pXwXwFWjc8SpqEoRC8XA";
+
+/// Introduce `chat_did` beside `config`: the pairing whose offered rooms are read.
+fn introduce(config: &std::path::Path, chat_did: &str) {
+    let introduction = vta_agent_memory::connect::introduction::Introduction {
+        id: "urn:uuid:00000000-0000-4000-8000-000000000301".into(),
+        issued_at: chrono::Utc::now(),
+        chat_did: chat_did.into(),
+        owner_persona_did: "did:key:z6MkmPWFdqsD1P8hwxfqenM967xtrcCvBh59yAybUV4qJqHC".into(),
+        mediator_did: "did:webvh:QmMediator:mailbox.example.org".into(),
+        vta_did: "did:webvh:QmVta:vta.example.org".into(),
+    };
+    std::fs::write(
+        vta_agent_memory::connect::owner::introduction_path(config),
+        serde_json::to_string(&introduction).unwrap(),
+    )
+    .unwrap();
+}
+
+/// `room_offer::apply` from [`CHAT`], the current pairing, introduced first.
+fn apply(
+    config: &std::path::Path,
+    payload: &serde_json::Map<String, serde_json::Value>,
+    issued_at: chrono::DateTime<chrono::Utc>,
+    offer_id: &str,
+    bound: Option<&[String]>,
+) -> anyhow::Result<
+    Result<
+        vta_agent_memory::connect::room_offer::OfferOutcome,
+        vta_agent_memory::connect::room_offer::OfferRefusal,
+    >,
+> {
+    if !vta_agent_memory::connect::owner::introduction_path(config).exists() {
+        introduce(config, CHAT);
+    }
+    vta_agent_memory::connect::room_offer::apply(config, payload, CHAT, issued_at, offer_id, bound)
+}
 
 const ROOM: &str = "did:webvh:QmRoom:rooms.example";
 const HOST: &str = "did:webvh:QmHost:community.example";
