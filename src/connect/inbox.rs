@@ -76,6 +76,10 @@ pub struct Event {
     pub id: String,
     pub kind: String,
     pub issuer: String,
+    /// The envelope's own `issuedAt`, for a reader that orders by it (a room offer). Absent on lines written before it
+    /// was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued_at: Option<DateTime<Utc>>,
     /// A chat event's text, fenced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
@@ -268,6 +272,7 @@ fn take(
         id: accepted.id,
         kind: accepted.kind.clone(),
         issuer: accepted.issuer,
+        issued_at: Some(accepted.issued_at),
         text,
         payload: (!chat).then_some(Value::Object(accepted.payload)),
     };
