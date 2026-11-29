@@ -465,14 +465,26 @@ async fn serve(config_path: &std::path::Path) -> anyhow::Result<()> {
         "serving MCP over stdio; the VTA is contacted on the first memory call"
     );
 
-    let mcp = MemoryMcp::new(lazy.clone());
+    let paired = paired_session(config_path);
+    // One outbox for the owner and `reply`: a refusal the owner hears stops `reply` too.
+    let outbox = Arc::new(std::sync::Mutex::new(
+        vta_agent_memory::connect::mediator::Outbox::new(),
+    ));
+    let mut mcp = MemoryMcp::new(lazy.clone());
+    if paired.is_some() {
+        mcp = mcp.with_connect(Arc::new(vta_agent_memory::server::ConnectSide {
+            config_path: config_path.to_path_buf(),
+            outbox: outbox.clone(),
+        }));
+    }
 
     // A paired agent's one mediator session: owned here, in the background, so `serve` starts whatever the VTA does.
-    let owner = paired_session(config_path).map(|session_key| {
+    let owner = paired.map(|session_key| {
         let lazy = lazy.clone();
         let config_path = config_path.to_path_buf();
+        let outbox = outbox.clone();
         tokio::spawn(async move {
-            if let Err(e) = run_connect_owner(&lazy, &config_path, &session_key).await {
+            if let Err(e) = run_connect_owner(&lazy, &config_path, &session_key, outbox).await {
                 tracing::warn!(error = %e, "the agent's mediator session stopped");
             }
         })
@@ -511,6 +523,7 @@ async fn run_connect_owner(
     lazy: &vta_agent_memory::lazy::LazyStore,
     config_path: &std::path::Path,
     session_key: &str,
+    outbox: Arc<std::sync::Mutex<vta_agent_memory::connect::mediator::Outbox>>,
 ) -> anyhow::Result<()> {
     use vta_agent_memory::connect::{mediator, owner};
     let store = lazy.store().await?;
@@ -531,9 +544,7 @@ async fn run_connect_owner(
         cfg.identity.vta_did.clone(),
         chrono::Utc::now(),
     )?;
-    let mut refusals = owner::Refusals(std::sync::Arc::new(std::sync::Mutex::new(
-        mediator::Outbox::new(),
-    )));
+    let mut refusals = owner::Refusals(outbox);
     match mediator::run_owner(
         store.client(),
         &mediator_did,

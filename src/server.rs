@@ -259,12 +259,142 @@ pub struct ListParams {
 #[derive(Clone)]
 pub struct MemoryMcp {
     lazy: Arc<LazyStore>,
+    /// Set for a paired agent: the channel, `reply` and `inbox`.
+    connect: Option<Arc<ConnectSide>>,
+}
+
+/// What a paired agent's server shares with the owner of its mediator session.
+pub struct ConnectSide {
+    pub config_path: std::path::PathBuf,
+    /// The owner's outbox: the mediator's refusals stop `reply` too.
+    pub outbox: Arc<std::sync::Mutex<crate::connect::mediator::Outbox>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ReplyParams {
+    /// The reply, as plain text, for the user's Keyring app.
+    pub text: String,
 }
 
 #[tool_router]
 impl MemoryMcp {
     pub fn new(lazy: Arc<LazyStore>) -> Self {
-        Self { lazy }
+        Self {
+            lazy,
+            connect: None,
+        }
+    }
+
+    /// The server of a paired agent: the channel, `reply` and `inbox` are live.
+    pub fn with_connect(mut self, side: Arc<ConnectSide>) -> Self {
+        self.connect = Some(side);
+        self
+    }
+
+    fn connect_side(&self) -> Result<&ConnectSide, McpError> {
+        self.connect.as_deref().ok_or_else(|| {
+            McpError::invalid_request(
+                "this agent is not paired with a Keyring app: run `vta-agent-memory pair`",
+                None,
+            )
+        })
+    }
+
+    #[tool(
+        name = "reply",
+        description = "Reply to the user in their Keyring app. The text goes, signed by this agent, to the user's \
+                       Keyring chat identity and nowhere else. Use it to answer a channel event from the user.",
+        meta = crate::channel::always_load(),
+        annotations(read_only_hint = false, destructive_hint = false, open_world_hint = true)
+    )]
+    async fn reply(
+        &self,
+        Parameters(p): Parameters<ReplyParams>,
+    ) -> Result<CallToolResult, McpError> {
+        use crate::connect::{envelope, owner};
+        let side = self.connect_side()?;
+        let introduced: crate::connect::introduction::Introduction =
+            std::fs::read_to_string(owner::introduction_path(&side.config_path))
+                .ok()
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .ok_or_else(|| {
+                    McpError::invalid_request(
+                        "Keyring has not introduced its chat identity to this agent yet, so there is no one to reply to",
+                        None,
+                    )
+                })?;
+        side.outbox
+            .lock()
+            .map_err(|_| McpError::internal_error("the outbox lock is poisoned", None))?
+            .ready(std::time::Instant::now())
+            .map_err(|e| McpError::invalid_request(send_error_words(&e), None))?;
+        let store = self.store().await?;
+        let cfg = self.lazy.config().await.map_err(to_mcp)?;
+        let session = vta_sdk::session::SessionStore::new(
+            &cfg.identity.service_name,
+            cfg.identity.sessions_dir.clone(),
+        )
+        .loaded_session(&cfg.identity.session_key)
+        .ok_or_else(|| {
+            McpError::internal_error("no session for this agent in the session store", None)
+        })?;
+        let key = vta_sdk::trust_task_sign::HolderKey::from_did_key(
+            &session.client_did,
+            &session.private_key_multibase,
+        )
+        .map_err(|e| {
+            McpError::internal_error(format!("this agent's key cannot sign: {e}"), None)
+        })?;
+        let mut payload = serde_json::Map::new();
+        payload.insert("profile".into(), serde_json::json!("keyring.chat/1"));
+        payload.insert(
+            "eventId".into(),
+            serde_json::json!(crate::connect::pairing::new_request_id().map_err(to_mcp)?),
+        );
+        payload.insert("type".into(), serde_json::json!("message"));
+        payload.insert(
+            "content".into(),
+            serde_json::json!({ "format": "text/plain", "text": p.text }),
+        );
+        let id = format!("urn:uuid:{}", new_uuid_v4().map_err(to_mcp)?);
+        let doc = envelope::sign(
+            &key,
+            envelope::types::CHAT,
+            &id,
+            &introduced.chat_did,
+            chrono::Utc::now(),
+            payload,
+        )
+        .await
+        .map_err(to_mcp)?;
+        store
+            .client()
+            .send_message(&introduced.chat_did, envelope::types::CHAT, doc)
+            .await
+            .map_err(|e| McpError::internal_error(format!("the reply did not go: {e}"), None))?;
+        // Handed to the mediator, which can still refuse it: a refusal arrives as a `send-refused` channel event.
+        ok_json(serde_json::json!({
+            "sent": id,
+            "delivery": "handed to the mediator; if it refuses the reply, a send-refused event says so",
+        }))
+    }
+
+    #[tool(
+        name = "inbox",
+        description = "List the events from the user's Keyring that have not been shown in this session yet, and \
+                       mark them shown. Each chat event is the user's own message, inside a fence.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn inbox(&self) -> Result<CallToolResult, McpError> {
+        use crate::connect::inbox::Paths;
+        let side = self.connect_side()?;
+        let paths = Paths::beside(&side.config_path);
+        // What the channel shows, and nothing more: never a control event's payload.
+        ok_json(crate::channel::take_pending_views(&paths).map_err(to_mcp)?)
     }
 
     /// The connected store, or a tool error naming the fix.
@@ -667,19 +797,84 @@ impl ServerHandler for MemoryMcp {
         server_info.name = "vta-agent-memory".to_string();
         server_info.version = env!("CARGO_PKG_VERSION").to_string();
 
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        let capabilities = match self.connect {
+            Some(_) => ServerCapabilities::builder()
+                .enable_experimental_with(crate::channel::experimental())
+                .enable_tools()
+                .build(),
+            None => ServerCapabilities::builder().enable_tools().build(),
+        };
+        let instructions = match self.connect {
+            Some(_) => format!("{MEMORY_INSTRUCTIONS} {}", crate::channel::INSTRUCTIONS),
+            None => MEMORY_INSTRUCTIONS.to_string(),
+        };
+        ServerConfig::new(capabilities)
             .with_server_info(server_info)
-            .with_instructions(
-                "Durable memory for this user, stored in their own Verifiable Trust Agent \
+            .with_instructions(instructions)
+    }
+
+    fn supported_protocol_versions(
+        &self,
+    ) -> std::borrow::Cow<'static, [rmcp::model::ProtocolVersion]> {
+        std::borrow::Cow::Owned(crate::channel::SUPPORTED.to_vec())
+    }
+
+    fn on_initialized(
+        &self,
+        context: rmcp::service::NotificationContext<rmcp::RoleServer>,
+    ) -> impl std::future::Future<Output = ()> + Send + '_ {
+        if let Some(side) = &self.connect {
+            let paths = crate::connect::inbox::Paths::beside(&side.config_path);
+            tokio::spawn(crate::channel::watch(
+                paths,
+                side.outbox.clone(),
+                context.peer,
+            ));
+        }
+        std::future::ready(())
+    }
+}
+
+/// The memory tools' instructions.
+const MEMORY_INSTRUCTIONS: &str = "Durable memory for this user, stored in their own Verifiable Trust Agent \
                  rather than in this tool. Tools: memory_recall (cheap, ranked summaries — \
                  start here), memory_get (full text of one memory), memory_save, \
                  memory_forget (permanent), memory_list, memory_context. \
                  Memories are scoped to one VTA trust context, which is the isolation \
                  boundary: an agent scoped elsewhere cannot see them. Recall ranks on each \
                  memory's one-line description, so write descriptions that say why a memory \
-                 would be worth loading.",
-            )
+                 would be worth loading.";
+
+/// A send refused before it was made, in the words the plan gives it.
+fn send_error_words(e: &crate::connect::mediator::SendError) -> String {
+    use crate::connect::mediator::SendError;
+    match e {
+        SendError::Refused(r) => r.line().to_string(),
+        SendError::WaitUntil(_) => {
+            "Your phone has too many of this agent's messages waiting. Try again in a minute."
+                .to_string()
+        }
+        SendError::Transport(e) => format!("the reply did not go: {e}"),
     }
+}
+
+/// A random v4 UUID, lower-case. A failing OS random source fails the call: a reply id made of zeros would be refused
+/// as repeated from the second reply on.
+fn new_uuid_v4() -> anyhow::Result<String> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b)
+        .map_err(|e| anyhow::anyhow!("the system's random source failed, so no reply id: {e}"))?;
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    ))
 }
 
 #[cfg(test)]
@@ -714,6 +909,9 @@ mod tests {
             "memory_retract",
             "memory_dispute",
             "memory_deprecate",
+            // Agent connect's two (they answer "not paired" for an agent that is not).
+            "reply",
+            "inbox",
         ];
         let have: Vec<String> = router
             .list_all()

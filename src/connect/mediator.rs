@@ -239,6 +239,8 @@ pub enum SendError {
 pub struct Outbox {
     refused: Option<(SendRefusal, std::time::Instant)>,
     wait_until: Option<std::time::Instant>,
+    /// The last refusal noted and not yet told to the session (the channel takes it).
+    unreported: Option<SendRefusal>,
 }
 
 impl Outbox {
@@ -248,6 +250,7 @@ impl Outbox {
 
     /// The owner's report of a refusal.
     pub fn note(&mut self, refusal: SendRefusal, now: std::time::Instant) {
+        self.unreported = Some(refusal.clone());
         if refusal.is_temporary() {
             self.wait_until = Some(now + QUEUE_FULL_WAIT);
         } else {
@@ -255,11 +258,30 @@ impl Outbox {
         }
     }
 
+    /// The last refusal noted since this was last asked, for the session to be told of once.
+    pub fn take_unreported(&mut self) -> Option<SendRefusal> {
+        self.unreported.take()
+    }
+
     /// The self-grant was made again (a new session, or the owner fixed the mediator): sends may go. `serve` calls it
     /// after each reconnect.
     pub fn clear(&mut self) {
         self.refused = None;
         self.wait_until = None;
+    }
+
+    /// Whether a send may be made at `now`: not inside a lasting refusal's [`REFUSAL_RECHECK`], and not inside a full
+    /// queue's wait. For a caller that keeps the outbox behind a lock and must not hold it across the send.
+    pub fn ready(&self, now: std::time::Instant) -> Result<(), SendError> {
+        if let Some((refusal, until)) = &self.refused
+            && now < *until
+        {
+            return Err(SendError::Refused(refusal.clone()));
+        }
+        if let Some(until) = self.wait_until.filter(|until| now < *until) {
+            return Err(SendError::WaitUntil(until));
+        }
+        Ok(())
     }
 
     /// Send once, unless the mediator has already said no or asked to wait. Never retried here: the caller decides.
@@ -271,14 +293,7 @@ impl Outbox {
         body: Value,
         now: std::time::Instant,
     ) -> Result<(), SendError> {
-        if let Some((refusal, until)) = &self.refused
-            && now < *until
-        {
-            return Err(SendError::Refused(refusal.clone()));
-        }
-        if let Some(until) = self.wait_until.filter(|until| now < *until) {
-            return Err(SendError::WaitUntil(until));
-        }
+        self.ready(now)?;
         port.send(recipient, msg_type, body)
             .await
             .map_err(SendError::Transport)

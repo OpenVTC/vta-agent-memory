@@ -12,6 +12,7 @@
 
 pub mod authorship;
 pub mod bundle;
+pub mod channel;
 pub mod cli_inbox;
 pub mod config;
 pub mod connect;
