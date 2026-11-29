@@ -5589,6 +5589,7 @@ dependencies = [
  "multibase",
  "proptest",
  "qrcode",
+ "regex",
  "rmcp",
  "rqrr",
  "schemars 1.2.3",

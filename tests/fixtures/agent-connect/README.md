@@ -26,3 +26,10 @@ so `git hash-object` against it is the whole check), generated there by
 `scripts/agent-connect/control_message_vectors.py --vdc`: the owner's VDC grant to a paired agent, its digest, the
 agent's acceptance, and what a receiver refuses. `tests/connect_vdc.rs` holds this crate's grant check and acceptance
 to it.
+
+`handle.json` is copied unchanged from the same repository
+(`packages/core/src/modules/connected-agents/vectors/handle.json`, as of `567afec1d` on `feat/agent-connect`; blob
+`9e493cfeb123dbf5e10818a9e9dca2473effbf78`, so `git hash-object` against it is the whole check): the agent handle
+derivation of plan §3.6, generated there by an implementation independent of either side. The plugin matches the handle
+Keyring sends it and never derives its own; `tests/connect_mentions.rs` derives each case here only to check that the
+vector is the rule the plan states, and matches each handle it gives.
