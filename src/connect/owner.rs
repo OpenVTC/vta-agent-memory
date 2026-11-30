@@ -308,6 +308,28 @@ impl Owner {
             .is_some_and(|on_disk| on_disk.id == mine.id)
     }
 
+    /// Whether a `pair` has replaced this process's pairing: the introduction on disk is gone, or names another id. A
+    /// file that is there and cannot be read or parsed answers no, and is logged: it says nothing about a re-pair.
+    fn pairing_replaced(&self) -> bool {
+        let Some(mine) = self.introduced.as_ref() else {
+            return false;
+        };
+        match std::fs::read_to_string(introduction_path(&self.config_path)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(e) => {
+                tracing::warn!(error = %e, "the introduction could not be read, so the send queue is kept");
+                false
+            }
+            Ok(raw) => match serde_json::from_str::<Introduction>(&raw) {
+                Ok(on_disk) => on_disk.id != mine.id,
+                Err(e) => {
+                    tracing::warn!(error = %e, "the introduction could not be parsed, so the send queue is kept");
+                    false
+                }
+            },
+        }
+    }
+
     /// Write [`Self::unconfirmed`] through a temporary file renamed over `connect-outgoing.json`, then sync the folder.
     /// A write that fails is logged: the message is still sent from memory, and only a restart before it goes would
     /// lose it.
@@ -651,10 +673,11 @@ impl InboundSink for Owner {
             }
         }
     }
-    /// What is queued, unless this process's pairing is no longer the current one: a `serve` still running when
-    /// `pair` ran sends nothing more from memory to the old chat identity, and forgets its queue.
+    /// What is queued, unless a `pair` has replaced this process's pairing ([`Self::pairing_replaced`]): a `serve`
+    /// still running when `pair` ran sends nothing more from memory to the old chat identity, and forgets its queue.
+    /// An introduction that cannot be read keeps the queue.
     fn take_outgoing(&mut self) -> Vec<super::mediator::Outgoing> {
-        if !self.outgoing.is_empty() && !self.pairing_is_current() {
+        if !self.outgoing.is_empty() && self.pairing_replaced() {
             tracing::warn!(
                 dropped = self.outgoing.len(),
                 "this process's pairing is no longer the current one, so its queued messages are not sent"
