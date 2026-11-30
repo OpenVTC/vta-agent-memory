@@ -17,6 +17,7 @@ pub mod keys;
 pub mod mediator;
 pub mod mentions;
 pub mod oob;
+pub mod others;
 pub mod owner;
 pub mod pair;
 pub mod pairing;
