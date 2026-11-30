@@ -33,3 +33,10 @@ to it.
 derivation of plan §3.6, generated there by an implementation independent of either side. The plugin matches the handle
 Keyring sends it and never derives its own; `tests/connect_mentions.rs` derives each case here only to check that the
 vector is the rule the plan states, and matches each handle it gives.
+
+`mention-report.json` is copied unchanged from the same repository
+(`packages/core/src/modules/connected-agents/vectors/mention-report.json`, as merged into `feat/agent-connect` by
+wallet pull request #1200 at `b05fe75a3`; blob `74d51f15a79a75010366abfc4de7d10398db4216`, so `git hash-object`
+against it is the whole check): the agent's report to its owner of a mention by someone else,
+`keyring/agent/mention-report/1.0`, with the cases Keyring's parser reads. `tests/connect_mention_report.rs` holds this
+crate's builder and check to every case.
