@@ -132,6 +132,10 @@ struct FakeHost {
     records: RefCell<Vec<Held>>,
     page: usize,
     endless: bool,
+    /// Pages listed newest first, against the order asked for.
+    reverse: bool,
+    /// A row at this version added to each page, whatever the watermark.
+    stale: Option<u64>,
     refuse_get: Option<String>,
     /// A `get` answer names this key instead of the one asked for.
     get_key: Option<String>,
@@ -150,6 +154,8 @@ impl FakeHost {
             records: RefCell::new(Vec::new()),
             page: 100,
             endless: false,
+            reverse: false,
+            stale: None,
             refuse_get: None,
             get_key: None,
             posts: RefCell::new(Vec::new()),
@@ -193,6 +199,17 @@ impl FakeHost {
                         m
                     })
                     .collect();
+                let mut page = page;
+                if self.reverse {
+                    page.reverse();
+                }
+                if let Some(v) = self.stale {
+                    page.insert(
+                        0,
+                        json!({ "key": "stale", "version": v, "updatedAt": "2026-11-29T11:00:00Z",
+                                            "createdBy": OWNER, "author": OWNER }),
+                    );
+                }
                 let mut answer = json!({ "records": page });
                 if self.endless || from + self.page < changed.len() {
                     answer["nextCursor"] = json!((from + self.page).to_string());
@@ -392,7 +409,7 @@ async fn a_place_kept_under_another_pairing_starts_a_new_baseline() {
 }
 
 #[tokio::test]
-async fn a_listing_read_page_by_page_to_its_end_is_complete_and_an_endless_one_is_a_new_baseline() {
+async fn a_listing_read_page_by_page_to_its_end_is_complete_and_a_longer_one_is_read_in_parts() {
     let (agent, host) = (party(), party());
     let (_dir, config) = offered_room(&host.did);
     let vta = FakeVta::default();
@@ -428,7 +445,8 @@ async fn a_listing_read_page_by_page_to_its_end_is_complete_and_an_endless_one_i
         .collect();
     assert_eq!(cursors, vec![Value::Null, json!("1"), json!("2")]);
     commit(&config, &paged).unwrap();
-    // A host whose listing never ends: after MAX_PAGES pages nothing is delivered, and the room takes a new baseline.
+    // A host whose listing never ends: after MAX_PAGES pages, what was read (an ascending prefix) is delivered and the
+    // watermark moves to it, so the next poll continues; the room is not re-baselined.
     h.endless = true;
     h.records
         .borrow_mut()
@@ -438,19 +456,14 @@ async fn a_listing_read_page_by_page_to_its_end_is_complete_and_an_endless_one_i
         .await
         .unwrap()
         .unwrap();
-    assert!(!endless.complete && endless.baseline && endless.records.is_empty());
-    assert_eq!(h.tasks().len(), MAX_PAGES);
+    assert!(!endless.complete && !endless.baseline);
+    assert_eq!(endless.records.len(), 1, "what was read is delivered");
+    assert_eq!(endless.through, 6);
+    assert_eq!(h.tasks().iter().filter(|t| *t == LIST).count(), MAX_PAGES);
     commit(&config, &endless).unwrap();
-    assert!(place(&config, ROOM).unwrap().baselining);
-    // The next listing that ends finishes the baseline, delivering nothing, and the one after reads again.
-    h.endless = false;
-    let finished = poll(&config, &vta, &h, &agent.key, &agent.did, ROOM)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(finished.complete && finished.baseline && finished.records.is_empty());
-    commit(&config, &finished).unwrap();
     assert!(!place(&config, ROOM).unwrap().baselining);
+    // The next poll continues from it.
+    h.endless = false;
     h.records
         .borrow_mut()
         .push(held("g", 7, OWNER, "@notes-helper-7f3k five"));
@@ -459,6 +472,7 @@ async fn a_listing_read_page_by_page_to_its_end_is_complete_and_an_endless_one_i
         .unwrap()
         .unwrap();
     assert_eq!(read.records.len(), 1);
+    assert_eq!(read.records[0].key, "g");
 }
 
 // --- bounds 2, 3 and 6: the endpoint the host document names, signed as the agent, only a public host -------------
@@ -1297,4 +1311,126 @@ async fn a_watermark_that_cannot_be_written_holds_the_room_and_the_pass_goes_on(
     .unwrap();
     assert!(pass.held.is_empty());
     assert!(place(&config, ROOM).is_some());
+}
+
+// --- list/0.8: the order the watermark rests on -----------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_listing_is_asked_for_oldest_first_and_one_out_of_order_or_below_the_watermark_is_refused()
+ {
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    let vta = FakeVta::default();
+    let mut h = FakeHost::new(host, &agent.did);
+    h.records.borrow_mut().push(held("a", 1, OWNER, "x"));
+    let base = poll(&config, &vta, &h, &agent.key, &agent.did, ROOM)
+        .await
+        .unwrap()
+        .unwrap();
+    commit(&config, &base).unwrap();
+    let first = h.posts.borrow()[0].1.clone();
+    assert_eq!(first["type"], LIST);
+    assert!(LIST.ends_with("/list/0.8"));
+    assert_eq!(first["payload"]["order"], "oldestFirst");
+    h.records
+        .borrow_mut()
+        .extend([held("b", 2, OWNER, "y"), held("c", 3, OWNER, "z")]);
+    // Newest first, against the order asked for: refused, and nothing asked for.
+    h.reverse = true;
+    h.posts.borrow_mut().clear();
+    assert!(matches!(
+        poll(&config, &vta, &h, &agent.key, &agent.did, ROOM)
+            .await
+            .unwrap(),
+        Err(ReadRefusal::Malformed(_))
+    ));
+    assert!(h.tasks().iter().all(|t| t == LIST));
+    h.reverse = false;
+    // A row at or below the watermark: refused.
+    h.stale = Some(1);
+    assert!(matches!(
+        poll(&config, &vta, &h, &agent.key, &agent.did, ROOM)
+            .await
+            .unwrap(),
+        Err(ReadRefusal::Malformed(_))
+    ));
+    // Control: ascending and above the watermark, it is read.
+    h.stale = None;
+    let read = poll(&config, &vta, &h, &agent.key, &agent.did, ROOM)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.records.len(), 2);
+}
+
+#[tokio::test]
+async fn a_first_baseline_lasts_until_a_listing_is_read_to_its_end() {
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    let vta = FakeVta::default();
+    let mut h = FakeHost::new(host, &agent.did);
+    h.records
+        .borrow_mut()
+        .push(held("a", 1, OWNER, "@notes-helper-7f3k old"));
+    h.endless = true;
+    let part = poll(&config, &vta, &h, &agent.key, &agent.did, ROOM)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(part.baseline && !part.complete && part.records.is_empty());
+    commit(&config, &part).unwrap();
+    assert!(place(&config, ROOM).unwrap().baselining, "still a baseline");
+    h.endless = false;
+    let end = poll(&config, &vta, &h, &agent.key, &agent.did, ROOM)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(end.baseline && end.complete && end.records.is_empty());
+    commit(&config, &end).unwrap();
+    // Control: once a listing has ended, the baseline is over.
+    assert!(!place(&config, ROOM).unwrap().baselining);
+}
+
+#[tokio::test]
+async fn a_read_that_fails_on_this_machine_is_recorded_and_every_later_room_is_still_tried() {
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    with_handle(&config);
+    const FIRST: &str = "did:webvh:QmAaa:rooms.example";
+    assert!(FIRST < ROOM);
+    let h = FakeHost::new(host, &agent.did);
+    let offer =
+        json!({ "version": "1.0", "roomId": FIRST, "hostDid": h.document["id"], "tier": "open" });
+    vta_agent_memory::connect::room_offer::apply(
+        &config,
+        offer.as_object().unwrap(),
+        CHAT,
+        now(),
+        "urn:uuid:00000000-0000-4000-8000-000000000003",
+        Some(&[] as &[String]),
+    )
+    .unwrap()
+    .unwrap();
+    // A key whose private half is not a key: every request fails to sign, an error of this machine's rather than a
+    // refusal. The key is the agent's own and shared by every room, so each room fails the same way; what is held is
+    // that the first room's failure does not end the pass before the later room is tried.
+    let broken = HolderKey::new(format!("{}#key-0", agent.did), "not-a-private-key").unwrap();
+    let pass = poll_rooms_once(&config, &FakeVta::default(), &h, &broken, &agent.did, now())
+        .await
+        .expect("the pass itself goes on");
+    let failed: Vec<&str> = pass.failed.iter().map(|(room, _)| room.as_str()).collect();
+    assert_eq!(failed, vec![FIRST, ROOM], "each room tried, in order");
+    // Control: with the agent's key, both rooms are read.
+    let pass = poll_rooms_once(
+        &config,
+        &FakeVta::default(),
+        &h,
+        &agent.key,
+        &agent.did,
+        now(),
+    )
+    .await
+    .unwrap();
+    assert!(pass.failed.is_empty() && pass.refused.is_empty());
+    assert!(place(&config, FIRST).is_some() && place(&config, ROOM).is_some());
 }

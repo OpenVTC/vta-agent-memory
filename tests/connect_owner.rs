@@ -1241,3 +1241,16 @@ async fn an_unreadable_queue_file_is_moved_aside_never_written_over() {
             .any(|e| e.file_name().to_string_lossy().contains("unreadable"))
     );
 }
+
+#[tokio::test]
+async fn an_introduction_that_cannot_be_read_keeps_the_queue_and_only_a_re_pair_drops_it() {
+    use vta_agent_memory::connect::mediator::InboundSink;
+    // An introduction file that is there and is not an introduction says nothing about a re-pair: the queue is sent.
+    let (mut f, config, _vta) = owner_with_a_queued_acceptance().await;
+    std::fs::write(introduction_path(&config), "{ not an introduction").unwrap();
+    assert_eq!(f.owner.take_outgoing().len(), 1, "kept and sent");
+    // Control: removed, as `pair` removes it, the queue is dropped.
+    let (mut f, config, _vta) = owner_with_a_queued_acceptance().await;
+    std::fs::remove_file(introduction_path(&config)).unwrap();
+    assert!(f.owner.take_outgoing().is_empty());
+}

@@ -17,16 +17,19 @@
 //! 6. the endpoint is `https` on a public host name ([`super::room_write::endpoint_allowed`]), and the real host port
 //!    resolves only a `did:webvh` on one ([`super::room_write::NetworkHost`]).
 //!
-//! **The watermark.** `rooms/records/list/0.6` takes `sinceVersion`, "the watermark that makes incremental sync
-//! possible", and a record's `version` is "server-assigned, monotonic per room". A poll lists every record changed
-//! since the room's watermark, page by page to the end, and moves the watermark to the highest version listed. The
-//! listing's order is not stated, so the watermark moves only after a listing read to its end. A host could still
-//! list a record written while the listing was paged after one written later and pass over it; at a modest interval
-//! a listing is one page and this does not arise.
+//! **The watermark.** `rooms/records/list/0.8` takes `sinceVersion`, "the watermark that makes incremental sync
+//! possible", and a record's `version` is "server-assigned, monotonic per room". The reader asks for `oldestFirst`,
+//! "ascending `version`" (the bundle's own words, at VTI `0a749f27f`; the host scans its by-version index upward,
+//! `vti-rooms/src/storage.rs:1279`), and refuses a listing that is not strictly ascending and above the watermark. So
+//! what a poll has read is always every record changed from the watermark up to the highest version it listed, and a
+//! record written while the listing is paged has a higher version than everything listed before it: nothing is passed
+//! over. The watermark moves to the highest version listed.
+//!
+//! **A listing longer than a poll reads** ([`MAX_PAGES`] pages) is read in parts: what was read is delivered, and
+//! the next poll continues from it.
 //!
 //! **The first poll of a room is a baseline.** It records the room's highest version and delivers nothing, so the
-//! agent does not answer a room's history. A room the reader cannot read to the end within [`MAX_PAGES`] pages is
-//! taken as a new baseline too, and the log says so: nothing from that poll is delivered.
+//! agent does not answer a room's history. A baseline lasts until a listing is read to its end.
 //!
 //! **At least once.** [`poll`] reads; [`commit`] moves the watermark, and the caller commits after it has handled
 //! what the poll returned. A process that stops in between reads the same records again, so **a caller drops repeats
@@ -49,12 +52,12 @@ use super::room_write::{
     HostPort, WriteRefusal, check_answer, endpoint_allowed, trust_task_endpoint,
 };
 
-/// The host's listing, at the version a `read` leaf from `rooms/keys/present/0.2` is for. At VTI `0a749f27f` this
-/// version is a draft "superseded by rooms/records/list/0.8", and the pinned host serves 0.6, 0.7 and 0.8
-/// (`vti-rooms-host/src/files.rs:214,228,250`). 0.7 adds `order` (oldest or newest first) and 0.8 an exclusive
-/// `beforeVersion`; the reader needs neither, and 0.8 requires only `roomId` and `presentation`, so its request is a
-/// valid 0.8 request and moving to 0.8 is a change of this constant.
-pub const LIST: &str = "https://trusttasks.org/spec/rooms/records/list/0.6";
+/// The host's listing. 0.6 and 0.7 are drafts "superseded by rooms/records/list/0.8" at VTI `0a749f27f`, and the pinned
+/// host serves all three (`vti-rooms-host/src/files.rs:214,228,250`). 0.8 states the order (`order`, `oldestFirst` by
+/// default: ascending `version`), which the watermark rests on; its exclusive `beforeVersion` is not used.
+pub const LIST: &str = "https://trusttasks.org/spec/rooms/records/list/0.8";
+/// The listing order asked for: ascending `version`.
+pub const ORDER: &str = "oldestFirst";
 /// One record with its body.
 pub const GET: &str = "https://trusttasks.org/spec/rooms/records/get/0.3";
 /// How often each room is polled.
@@ -176,7 +179,7 @@ pub struct Polled {
     pub records: Vec<RoomRecord>,
     /// The highest version listed: the watermark [`commit`] sets.
     pub through: u64,
-    /// This poll took a baseline, and delivered nothing.
+    /// This poll is (part of) a room's first baseline, and delivered nothing.
     pub baseline: bool,
     /// The listing was read to its end.
     pub complete: bool,
@@ -193,7 +196,8 @@ pub fn commit(config_path: &Path, polled: &Polled) -> anyhow::Result<()> {
         RoomPlace {
             offered_by: polled.offered_by.clone(),
             watermark: polled.through,
-            baselining: !polled.complete,
+            // A baseline lasts until a listing is read to its end; a long incremental listing is only read in parts.
+            baselining: polled.baseline && !polled.complete,
         },
     );
     let path = state_path(config_path);
@@ -277,8 +281,7 @@ pub async fn poll(
     let mut cursor: Option<String> = None;
     let mut complete = false;
     for _ in 0..MAX_PAGES {
-        let mut payload =
-            json!({ "roomId": room_id, "presentation": presentation, "limit": PAGE_LIMIT });
+        let mut payload = json!({ "roomId": room_id, "presentation": presentation, "limit": PAGE_LIMIT, "order": ORDER });
         if let Some(v) = since {
             payload["sinceVersion"] = json!(v);
         }
@@ -320,6 +323,7 @@ pub async fn poll(
         }
     }
     let mut through = since.unwrap_or(0);
+    let mut last: Option<u64> = None;
     for record in &listed {
         let Some(version) = record.get("version").and_then(Value::as_u64) else {
             return Ok(Err(ReadRefusal::Malformed(
@@ -331,6 +335,13 @@ pub async fn poll(
                 "a listed record has no key".into(),
             )));
         }
+        // The order the watermark rests on: strictly ascending, and above the watermark.
+        if last.is_some_and(|l| version <= l) || since.is_some_and(|s| version <= s) {
+            return Ok(Err(ReadRefusal::Malformed(format!(
+                "the host did not list in ascending version above the watermark (version {version})"
+            ))));
+        }
+        last = Some(version);
         through = through.max(version);
     }
     let mut polled = Polled {
@@ -338,12 +349,12 @@ pub async fn poll(
         offered_by: room.offered_by.clone(),
         records: Vec::new(),
         through,
-        baseline: baseline || !complete,
+        baseline,
         complete,
         unread: Vec::new(),
     };
     if !complete {
-        tracing::warn!(room = %room_id, pages = MAX_PAGES, "the room changed by more than a poll reads, so it is taken as a new baseline and nothing from this poll is delivered");
+        tracing::info!(room = %room_id, pages = MAX_PAGES, through, "the room changed by more than a poll reads; what was read is delivered and the next poll continues from it");
     }
     if polled.baseline {
         return Ok(Ok(polled));
