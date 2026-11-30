@@ -7,8 +7,9 @@ can ask for, measured by that repository's reference rung for a 56-byte `did:key
 10-digit deadline. This crate's link builder is held to the same bytes, so the two encoders cannot drift.
 
 `control-messages.json` is copied unchanged from the same repository
-(`packages/core/src/modules/connected-agents/vectors/control-messages.json`, wallet pull request #1074, commit
-`5eb63c870`; draft until the plan owner's own confirmation). It is generated there by
+(`packages/core/src/modules/connected-agents/vectors/control-messages.json`, as merged into `feat/agent-connect` by
+wallet pull request #1233 at `05b2173cb`, which adds `keyring/agent/room-offer/1.1`'s optional `roomName` and its
+rule; blob `14d6937d4afb53b8ab821dd887b141e7fc5cf09a`, so `git hash-object` against it is the whole check). It is generated there by
 `scripts/agent-connect/control_message_vectors.py`, independent of both sides. `tests/connect_vectors_verify_upstream.rs`
 runs this crate's own Trust Task proof verifier (`vta-sdk`'s) over it: the second party to the proof construction.
 
@@ -35,13 +36,14 @@ Keyring sends it and never derives its own; `tests/connect_mentions.rs` derives 
 vector is the rule the plan states, and matches each handle it gives.
 
 `mention-report.json` is copied unchanged from the same repository
-(`packages/core/src/modules/connected-agents/vectors/mention-report.json`, as merged into `feat/agent-connect` by
-wallet pull request #1200 at `b05fe75a3`; blob `74d51f15a79a75010366abfc4de7d10398db4216`, so `git hash-object`
-against it is the whole check): the agent's report to its owner of a mention by someone else,
+(`packages/core/src/modules/connected-agents/vectors/mention-report.json`, as of `05b2173cb` on
+`feat/agent-connect`, wallet pull request #1233's squash; blob `482598d5b9f6c11895f8a973bc06821098187054`, so
+`git hash-object` against it is the whole check): the agent's report to its owner of a mention by someone else,
 `keyring/agent/mention-report/1.0`, with the cases Keyring's parser reads. `tests/connect_mention_report.rs` holds this
 crate's builder and check to every case.
 
 `src/connect/others/messages.json` (not under `tests/`, since the plugin sends it) is Keyring's
-`packages/core/src/modules/connected-agents/vectors/others-reply.json` copied unchanged, as of `df393bb71` on
-`feat/agent-connect` (wallet pull request #1132; blob `7ca31a758b9d7dc7dbc6ebed7ae76ea82da63278`). Its `source` says
+`packages/core/src/modules/connected-agents/vectors/others-reply.json` copied unchanged, as of `05b2173cb` on
+`feat/agent-connect` (wallet pull request #1233's squash, which corrects the path its description gives for this
+copy; blob `0a7ad087b36720f293a9f18f67eacec48fe7f9c8`). Its `source` says
 which wordings are reviewed; `tests/connect_others.rs` holds that only a reviewed one is sent.

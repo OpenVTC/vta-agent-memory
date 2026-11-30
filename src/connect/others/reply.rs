@@ -1,6 +1,6 @@
 //! The fixed reply's text (plan §3.13): one per locale Keyring is localised in, from `messages.json`, which is
 //! Keyring's own vector (`connected-agents/vectors/others-reply.json`) copied unchanged, so the two copies cannot drift:
-//! as of `df393bb71` on `feat/agent-connect`, blob `7ca31a758b9d7dc7dbc6ebed7ae76ea82da63278` (`git hash-object` against it
+//! as of `05b2173cb` on `feat/agent-connect`, blob `0a7ad087b36720f293a9f18f67eacec48fe7f9c8` (`git hash-object` against it
 //! is the whole check).
 //!
 //! **Never an unreviewed wording.** Each locale's `source` says whether its text may be sent: English, the source text
