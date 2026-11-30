@@ -38,6 +38,7 @@ pub struct Report {
 /// Why a payload is not a report: the vectors' reasons, one for one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReportProblem {
+    Version,
     Missing,
     ExtraMember,
     Member,
@@ -50,6 +51,7 @@ impl ReportProblem {
     /// The vectors' spelling.
     pub fn code(&self) -> &'static str {
         match self {
+            Self::Version => "version",
             Self::Missing => "missing",
             Self::ExtraMember => "extraMember",
             Self::Member => "member",
@@ -113,11 +115,12 @@ fn minor_of(payload: &Map<String, Value>) -> Option<u64> {
     Some(minor.parse().unwrap_or(u64::MAX))
 }
 
-/// Read a report's payload by Keyring's rules, in their order. An envelope of another major never reaches this (the
-/// envelope check refuses it), so a payload that names no `1.<minor>` version is refused as `missing`.
+/// Read a report's payload by Keyring's rules, in their order: version, missing, extraMember, member, room, count,
+/// replied. A payload that names no `1.<minor>` version of digits only is refused as `version` (Keyring's envelope
+/// check refuses it first).
 pub fn check_payload(payload: &Map<String, Value>) -> Result<Report, ReportProblem> {
     let Some(minor) = minor_of(payload) else {
-        return Err(ReportProblem::Missing);
+        return Err(ReportProblem::Version);
     };
     if MEMBERS.iter().any(|m| !payload.contains_key(*m)) {
         return Err(ReportProblem::Missing);

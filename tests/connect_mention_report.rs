@@ -22,6 +22,7 @@ fn obj(v: &Value) -> Map<String, Value> {
 
 fn problem(code: &str) -> ReportProblem {
     [
+        ReportProblem::Version,
         ReportProblem::Missing,
         ReportProblem::ExtraMember,
         ReportProblem::Member,
@@ -69,7 +70,7 @@ fn every_valid_payload_reads_as_its_report_and_is_what_build_sends() {
 fn every_refusal_is_refused_for_its_stated_reason() {
     let v = vectors();
     let refuse = v["refuse"].as_array().unwrap();
-    assert_eq!(refuse.len(), 37);
+    assert_eq!(refuse.len(), 39);
     for case in refuse {
         assert_eq!(
             check_payload(&obj(&case["payload"])),
@@ -167,7 +168,7 @@ fn the_minor_is_ascii_digits_as_keyring_reads_it_and_an_overflowing_one_is_later
     for refused in ["1.+1", "1. 1", "1.", "1.1a", "1.-1", "1.١", "2.0", "1"] {
         assert_eq!(
             check_payload(&with(refused)).err(),
-            Some(ReportProblem::Missing),
+            Some(ReportProblem::Version),
             "{refused}"
         );
     }
