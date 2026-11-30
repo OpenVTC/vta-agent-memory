@@ -60,7 +60,30 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Command {
     /// Serve the memory tools over MCP on stdio. The default.
-    Serve,
+    Serve {
+        /// Serve the room-only session instead (plan D56): `room_inbox` and `room_reply` only, no memory tools, no
+        /// VTA connection.
+        #[arg(long)]
+        room: bool,
+    },
+
+    /// Start the room-only session (plan D56): Claude Code with only the room server, in room mode, so the room
+    /// replies never see the owner's memories. Arguments after `--` go to Claude Code as they are.
+    ///
+    /// It signs in on its own: it has a Claude Code configuration folder of its own, so its first run asks you to log
+    /// in, and a sign-in held in your environment (an ANTHROPIC_* key or an OAuth token variable) is not passed to it.
+    RoomSession {
+        /// Print the command and write the room server's configuration, without starting Claude Code.
+        #[arg(long)]
+        print: bool,
+        /// More arguments for Claude Code.
+        #[arg(last = true)]
+        claude_args: Vec<String>,
+    },
+
+    /// The `PreToolUse` hook: in room mode, deny every tool but the room server's own (plan D56's second line).
+    /// Reads the hook's JSON on standard input.
+    HookGate,
 
     /// Phase 1 of enrolment: mint this machine's agent identity and print the
     /// grant it needs. Needs no credential and no `pnm` — the grant is run by
@@ -319,7 +342,7 @@ async fn main() -> anyhow::Result<()> {
         None => Config::default_path()?,
     };
 
-    match cli.command.unwrap_or(Command::Serve) {
+    match cli.command.unwrap_or(Command::Serve { room: false }) {
         Command::Init {
             vta_did,
             context,
@@ -393,7 +416,12 @@ async fn main() -> anyhow::Result<()> {
             print_setup_outcome(&outcome);
             Ok(())
         }
-        Command::Serve => serve(&config_path).await,
+        Command::Serve { room: false } => serve(&config_path).await,
+        Command::Serve { room: true } => serve_room(&config_path).await,
+        Command::RoomSession { print, claude_args } => {
+            room_session(&config_path, print, &claude_args)
+        }
+        Command::HookGate => hook_gate(),
         Command::Recall {
             query,
             kind,
@@ -454,6 +482,59 @@ async fn open(config_path: &std::path::Path) -> anyhow::Result<(Config, Store)> 
     Ok((cfg, store))
 }
 
+/// The room-only session's server (plan D56): no VTA connection, no key, no memory tools.
+async fn serve_room(config_path: &std::path::Path) -> anyhow::Result<()> {
+    let service = vta_agent_memory::room_server::RoomMcp::new(config_path)
+        .serve(stdio())
+        .await?;
+    service.waiting().await?;
+    Ok(())
+}
+
+/// Start the room-only session (plan D56): [`room_session_command`](vta_agent_memory::room_server::room_session_command),
+/// shown with `--print`, run otherwise.
+fn room_session(
+    config_path: &std::path::Path,
+    print: bool,
+    claude_args: &[String],
+) -> anyhow::Result<()> {
+    use vta_agent_memory::room_server::{room_session_command, shown};
+    let exe = std::env::current_exe()?;
+    let mut command = room_session_command(&exe, config_path, claude_args)?;
+    let text = shown(&command);
+    if print {
+        println!("{text}");
+        return Ok(());
+    }
+    let status = command.status().map_err(|e| {
+        anyhow::anyhow!(
+            "Claude Code (`claude`) could not be started: {e}. Run it yourself:\n  {text}"
+        )
+    })?;
+    std::process::exit(status.code().unwrap_or(1));
+}
+
+/// The `PreToolUse` hook (plan D56): read the hook's JSON, and in room mode print a denial for any tool but the room
+/// server's. Never fails the session: an unreadable input denies in room mode and says nothing otherwise.
+fn hook_gate() -> anyhow::Result<()> {
+    use std::io::Read;
+    let room = vta_agent_memory::room_server::is_room_role();
+    let mut raw = String::new();
+    let _ = std::io::stdin().read_to_string(&mut raw);
+    let tool = serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|v| {
+            v.get("tool_name")
+                .and_then(|t| t.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    if let Some(decision) = vta_agent_memory::room_server::hook_decision(room, &tool) {
+        println!("{decision}");
+    }
+    Ok(())
+}
+
 async fn serve(config_path: &std::path::Path) -> anyhow::Result<()> {
     // Serve unconditionally. Claude Code starts this at session start and takes
     // what it gets: a process that exits before speaking MCP does not show up as
@@ -477,6 +558,23 @@ async fn serve(config_path: &std::path::Path) -> anyhow::Result<()> {
             outbox: outbox.clone(),
         }));
     }
+
+    // A paired agent's rooms (plan D53, D56): read here, on the one VTA connection, for the room-only session, and
+    // its replies written here. Nothing of a room reaches this session's model: room lines go to the room inbox.
+    let rooms_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let rooms = paired.clone().map(|session_key| {
+        let lazy = lazy.clone();
+        let config_path = config_path.to_path_buf();
+        let stop = rooms_stop.clone();
+        tokio::task::spawn_blocking(move || {
+            tokio::runtime::Handle::current().block_on(run_rooms(
+                &lazy,
+                &config_path,
+                &session_key,
+                &stop,
+            ));
+        })
+    });
 
     // A paired agent's one mediator session: owned here, in the background, so `serve` starts whatever the VTA does.
     let owner = paired.map(|session_key| {
@@ -506,8 +604,71 @@ async fn serve(config_path: &std::path::Path) -> anyhow::Result<()> {
         owner.abort();
         let _ = owner.await;
     }
+    rooms_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Some(rooms) = rooms {
+        // It looks at the flag at least once a second between passes.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), rooms).await;
+    }
     lazy.shutdown().await;
     served
+}
+
+/// Read the offered rooms and write the room session's replies, every [`POLL_INTERVAL`](vta_agent_memory::connect::room_read::POLL_INTERVAL),
+/// until `stop`. A room host port that will not start (a process that allows private DID hosts) leaves rooms unread.
+async fn run_rooms(
+    lazy: &vta_agent_memory::lazy::LazyStore,
+    config_path: &std::path::Path,
+    session_key: &str,
+    stop: &std::sync::atomic::AtomicBool,
+) {
+    use vta_agent_memory::connect::{room_poll, room_read, room_write};
+    let host = match room_write::NetworkHost::new().await {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::warn!(error = %e, "rooms are not read in this process");
+            return;
+        }
+    };
+    room_poll::run_rooms(
+        config_path,
+        &host,
+        stop,
+        room_read::POLL_INTERVAL,
+        || async {
+            let store = lazy.store().await?;
+            // Read from the session store on every pass, so a key the VTA rotated is used at once. Missing, it is
+            // a warning: the rooms are not read until it is there.
+            let (key, agent_did) = agent_key(lazy, session_key).await.inspect_err(|e| {
+                tracing::warn!(error = %e, "this agent's key is not available, so the rooms are not read")
+            })?;
+            Ok(room_poll::Linked {
+                vta: room_poll::StoreVta(store),
+                key,
+                agent_did,
+            })
+        },
+    )
+    .await;
+}
+
+/// `K_a`'s signing key and DID, from the session store.
+async fn agent_key(
+    lazy: &vta_agent_memory::lazy::LazyStore,
+    session_key: &str,
+) -> anyhow::Result<(vta_sdk::trust_task_sign::HolderKey, String)> {
+    let cfg = lazy.config().await?;
+    let session = vta_sdk::session::SessionStore::new(
+        &cfg.identity.service_name,
+        cfg.identity.sessions_dir.clone(),
+    )
+    .loaded_session(session_key)
+    .ok_or_else(|| anyhow::anyhow!("no session `{session_key}` in the session store"))?;
+    let key = vta_sdk::trust_task_sign::HolderKey::from_did_key(
+        &session.client_did,
+        &session.private_key_multibase,
+    )
+    .map_err(|e| anyhow::anyhow!("this agent's key cannot sign: {e}"))?;
+    Ok((key, session.client_did))
 }
 
 /// The session key of a paired agent (`connect:<vta>`), if this configuration is one.
@@ -634,6 +795,10 @@ async fn recall(
     // The text path keeps ordinary CLI behaviour: a person who ran `recall`
     // wants to know it failed, and wants to be told the context is empty.
     let hook_mode = format == OutputFormat::Json;
+    // The room-only session (plan D56) loads no memory: its `SessionStart` hook gets nothing to inject.
+    if vta_agent_memory::room_server::is_room_role() {
+        return Ok(());
+    }
 
     let outcome = async {
         let (cfg, store) = open(config_path).await?;

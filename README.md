@@ -312,6 +312,8 @@ vault, gated on different capabilities on purpose.
 ```
 vta-agent-memory setup [--vta <did:… | pnm-name>] [--context <id>] [--use-session] [--force]
 vta-agent-memory serve                       # MCP over stdio (the default)
+vta-agent-memory serve --room                # the room-only session's server: room_inbox and room_reply only
+vta-agent-memory room-session [--print] [-- <claude args>]   # start the room-only session (a paired agent's rooms)
 vta-agent-memory recall [--query Q] [--type T] [--limit N] [--full] [--format text|json]
 vta-agent-memory list [--type T]
 vta-agent-memory forget <key>
@@ -320,6 +322,11 @@ vta-agent-memory import FILE|- [--replace] [--dry-run] [--type T] [--basis B] [-
 vta-agent-memory rooms add --room DID --host DID [--member DID] [--label L] | remove ROOM | list
 vta-agent-memory doctor
 ```
+
+`room-session` starts a second Claude Code session that answers the owner's mentions in rooms, and nothing else: no
+memory tools, no memories loaded, room events only. **It signs in on its own.** It has a Claude Code configuration
+folder of its own, so its first run asks you to log in. A sign-in held in your environment (an `ANTHROPIC_*` key or
+an OAuth token variable) is not passed to it. `--print` shows the command, starting with `env -i`, without running it.
 
 `recall --format json` emits the `hookSpecificOutput.additionalContext` envelope
 Claude Code reads from a `SessionStart` hook. That is why this is a CLI as well

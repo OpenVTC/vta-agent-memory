@@ -932,7 +932,7 @@ async fn an_owner_mention_becomes_one_fenced_inbox_line_and_anyone_elses_never_d
     assert_eq!(line.id, room_line_id(ROOM, "m1", 2));
     assert_eq!(
         line.payload,
-        Some(json!({ "roomId": ROOM, "key": "m1", "version": 2 }))
+        Some(json!({ "roomId": ROOM, "key": "m1", "version": 2, "offeredBy": CHAT }))
     );
     let text = line.text.as_deref().unwrap();
     assert!(
@@ -968,6 +968,7 @@ async fn a_mention_read_twice_is_kept_once() {
         "m1",
         2,
         OWNER,
+        CHAT,
         "@notes-helper-7f3k hi",
         now(),
     )
@@ -980,6 +981,7 @@ async fn a_mention_read_twice_is_kept_once() {
             "m1",
             2,
             OWNER,
+            CHAT,
             "@notes-helper-7f3k hi",
             now()
         )
@@ -993,6 +995,7 @@ async fn a_mention_read_twice_is_kept_once() {
         "m1",
         3,
         OWNER,
+        CHAT,
         "@notes-helper-7f3k hi!",
         now(),
     )
@@ -1095,8 +1098,17 @@ fn two_writers_never_give_two_lines_one_seq() {
             let config = config.clone();
             std::thread::spawn(move || {
                 for i in 0..25 {
-                    keep_room_mention(&config, ROOM, &format!("k{t}-{i}"), 1, OWNER, "x", now())
-                        .unwrap();
+                    keep_room_mention(
+                        &config,
+                        ROOM,
+                        &format!("k{t}-{i}"),
+                        1,
+                        OWNER,
+                        CHAT,
+                        "x",
+                        now(),
+                    )
+                    .unwrap();
                 }
             })
         })
@@ -1148,6 +1160,7 @@ async fn a_kept_room_mention_never_reaches_the_chats_readers_and_the_room_reader
         "m1",
         2,
         OWNER,
+        CHAT,
         "@notes-helper-7f3k the room's words",
         now(),
     )
@@ -1244,12 +1257,12 @@ fn a_room_line_id_names_each_record_once() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.json");
     assert!(
-        keep_room_mention(&config, "did:x:a", "b", 1, OWNER, "x", now())
+        keep_room_mention(&config, "did:x:a", "b", 1, OWNER, CHAT, "x", now())
             .unwrap()
             .is_some()
     );
     assert!(
-        keep_room_mention(&config, "did:x", "a:b", 1, OWNER, "x", now())
+        keep_room_mention(&config, "did:x", "a:b", 1, OWNER, CHAT, "x", now())
             .unwrap()
             .is_some(),
         "not taken for the other"
@@ -1260,7 +1273,7 @@ fn a_room_line_id_names_each_record_once() {
 fn the_room_inbox_is_created_owner_only() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.json");
-    keep_room_mention(&config, ROOM, "m1", 1, OWNER, "x", now()).unwrap();
+    keep_room_mention(&config, ROOM, "m1", 1, OWNER, CHAT, "x", now()).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1346,14 +1359,26 @@ async fn the_listing_is_asked_for_oldest_first_and_one_out_of_order_or_below_the
     ));
     assert!(h.tasks().iter().all(|t| t == LIST));
     h.reverse = false;
-    // A row at or below the watermark: refused.
+    // A row at or below the watermark: refused, and no body asked for.
     h.stale = Some(1);
+    h.posts.borrow_mut().clear();
     assert!(matches!(
         poll(&config, &vta, &h, &agent.key, &agent.did, ROOM)
             .await
             .unwrap(),
         Err(ReadRefusal::Malformed(_))
     ));
+    assert!(h.tasks().iter().all(|t| t == LIST));
+    // Two rows with the same version (a stale row at 2 beside the record at 2): refused, and no body asked for.
+    h.stale = Some(2);
+    h.posts.borrow_mut().clear();
+    assert!(matches!(
+        poll(&config, &vta, &h, &agent.key, &agent.did, ROOM)
+            .await
+            .unwrap(),
+        Err(ReadRefusal::Malformed(_))
+    ));
+    assert!(h.tasks().iter().all(|t| t == LIST));
     // Control: ascending and above the watermark, it is read.
     h.stale = None;
     let read = poll(&config, &vta, &h, &agent.key, &agent.did, ROOM)
