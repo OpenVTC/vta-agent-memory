@@ -30,7 +30,7 @@
 //!
 //! **At least once.** [`poll`] reads; [`commit`] moves the watermark, and the caller commits after it has handled
 //! what the poll returned. A process that stops in between reads the same records again, so **a caller drops repeats
-//! by `(key, version)`**.
+//! by `(key, version)`** (the inbox keeps one line per record version, [`super::inbox::keep_room_mention`]).
 //!
 //! The watermarks are kept in `connect-room-reads.json`, owner-only, per room with the `chatDid` that offered it: a
 //! room offered again under another pairing starts from a new baseline.
