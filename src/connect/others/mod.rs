@@ -3,13 +3,17 @@
 //! - [`report`] (RM4a): the report the agent sends its owner about such mentions.
 //! - [`reply`]: the fixed reply's text, by the owner's locale, never an unreviewed wording.
 //! - [`limiter`]: at most one fixed reply per author per room per 60 minutes, and 20 an hour across rooms.
+//! - [`names`]: members' names as the room shows them, for the report.
+//! - [`windows`]: one report line per author per room per hour, handed to the owner's session.
 //! - [`answer`]: the fixed reply to one such mention, written to the room's host through the room writer, so D52's
 //!   six bounds hold for it as for every room write. It is the plugin's own text, never a model's: these mentions
 //!   reach no session and no inbox.
 
 pub mod limiter;
+pub mod names;
 pub mod reply;
 pub mod report;
+pub mod windows;
 
 use std::path::Path;
 

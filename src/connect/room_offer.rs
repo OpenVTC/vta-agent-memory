@@ -60,6 +60,11 @@ pub struct OfferedRoom {
     /// The offer named memories other than the agent's own set; nothing was granted on them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub contexts_differ: bool,
+    /// The room's name as the room shows it (`roomName`, from room offer 1.1 on), for the owner's report of others'
+    /// mentions. Absent from a 1.0 offer, and absent when the offer's is not a name Keyring would draw; then no report
+    /// names the room, and none is sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_name: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -201,6 +206,11 @@ pub fn apply(
             offer_id: offer_id.to_string(),
             offered_by: offered_by.to_string(),
             contexts_differ,
+            room_name: payload
+                .get("roomName")
+                .filter(|n| super::others::report::name_ok(n))
+                .and_then(Value::as_str)
+                .map(str::to_string),
         },
     );
     write_replacing(&path, &serde_json::to_string_pretty(&registry)?)?;

@@ -199,6 +199,11 @@ pub trait InboundSink {
     fn take_outgoing(&mut self) -> Vec<Outgoing> {
         Vec::new()
     }
+    /// Before each [`InboundSink::take_outgoing`]: anything the sink queues from elsewhere (the owner's report of
+    /// others' mentions, which the rooms reader hands it). Nothing by default.
+    fn refill(&mut self) -> impl Future<Output = ()> {
+        std::future::ready(())
+    }
     /// One [`run_owner`] could not send yet, handed back to be tried again, at the front.
     fn hand_back(&mut self, _unsent: Vec<Outgoing>) {}
     /// One [`run_owner`] sent: the mediator took the frame, and the sink may forget it now. Until then a sink that
@@ -262,6 +267,7 @@ pub async fn run_owner<P: MediatorPort>(
             Ok(None) => {}
             Err(e) => return Stopped::Session(e),
         }
+        inbox.refill().await;
         let mut pending: std::collections::VecDeque<Outgoing> = inbox.take_outgoing().into();
         while let Some(next) = pending.front() {
             if !refusals.may_send() {

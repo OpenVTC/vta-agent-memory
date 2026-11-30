@@ -23,6 +23,8 @@ pub enum Limit {
     AuthorInRoom,
     /// 20 replies were sent in the last hour.
     Hourly,
+    /// The limits file is there and cannot be read, so no reply goes until it can: a restart never resets the limits.
+    Unreadable,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,11 +40,22 @@ struct Limits {
     sent: Vec<Sent>,
 }
 
-fn load(config_path: &Path) -> Limits {
-    std::fs::read_to_string(limits_path(config_path))
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+/// The limits kept, or `None` for a file that is there and cannot be read or parsed (logged). A missing file is no
+/// reply sent yet.
+fn load(config_path: &Path) -> Option<Limits> {
+    let path = limits_path(config_path);
+    match std::fs::read_to_string(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Limits::default()),
+        Err(e) => {
+            tracing::warn!(error = %e, "the fixed reply's limits cannot be read, so no fixed reply goes until they can");
+            None
+        }
+        Ok(raw) => serde_json::from_str(&raw)
+            .inspect_err(|e| {
+                tracing::warn!(error = %e, "the fixed reply's limits cannot be parsed, so no fixed reply goes until they can")
+            })
+            .ok(),
+    }
 }
 
 /// Whether a fixed reply to `author` in `room` may go at `now`. Nothing is recorded: [`record`] does that once a reply
@@ -53,7 +66,10 @@ pub fn check(
     room: &str,
     now: DateTime<Utc>,
 ) -> Result<(), Limit> {
-    let recent: Vec<Sent> = load(config_path)
+    let Some(limits) = load(config_path) else {
+        return Err(Limit::Unreadable);
+    };
+    let recent: Vec<Sent> = limits
         .sent
         .into_iter()
         .filter(|s| now - s.at < Duration::hours(1))
@@ -77,7 +93,9 @@ pub fn record(
     room: &str,
     now: DateTime<Utc>,
 ) -> anyhow::Result<()> {
-    let mut limits = load(config_path);
+    let Some(mut limits) = load(config_path) else {
+        anyhow::bail!("the fixed reply's limits cannot be read, so they are not written over");
+    };
     limits.sent.retain(|s| now - s.at < Duration::hours(1));
     limits.sent.push(Sent {
         author: author.to_string(),
