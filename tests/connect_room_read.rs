@@ -92,6 +92,15 @@ struct FakeVta {
     calls: RefCell<usize>,
 }
 
+impl vta_agent_memory::connect::room_write::RoomVta for FakeVta {
+    async fn present_write(&self, room_id: &str) -> Result<Value, VtaError> {
+        Ok(json!({ "presentation": { "room": room_id, "leaf": "w" } }))
+    }
+    async fn check_members(&self, _: &str, _: &str, _: &Value) -> Result<(), VtaError> {
+        Ok(())
+    }
+}
+
 impl ReadVta for FakeVta {
     async fn present_read(&self, room_id: &str) -> Result<Value, VtaError> {
         *self.calls.borrow_mut() += 1;
@@ -231,6 +240,9 @@ impl FakeHost {
                 let named = self.get_key.clone().unwrap_or(r.key.clone());
                 json!({ "key": named, "version": r.version, "updatedAt": "2026-11-29T11:00:00Z",
                         "createdBy": r.created_by, "author": r.created_by, "cleartext": r.body })
+            }
+            t if t == vta_agent_memory::connect::room_write::PUT => {
+                json!({ "key": p["key"], "version": 1 })
             }
             other => panic!("the reader asked the host for {other}"),
         }
@@ -1458,4 +1470,74 @@ async fn a_read_that_fails_on_this_machine_is_recorded_and_every_later_room_is_s
     .unwrap();
     assert!(pass.failed.is_empty() && pass.refused.is_empty());
     assert!(place(&config, FIRST).is_some() && place(&config, ROOM).is_some());
+}
+
+#[tokio::test]
+async fn serves_room_loop_answers_a_strangers_mention_with_the_fixed_reply_once() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use vta_agent_memory::connect::room_poll::{Linked, run_rooms};
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    with_handle(&config);
+    let h = FakeHost::new(host, &agent.did);
+    // A baseline first, so the mention below is new.
+    poll_rooms_once(
+        &config,
+        &FakeVta::default(),
+        &h,
+        &agent.key,
+        &agent.did,
+        now(),
+    )
+    .await
+    .unwrap();
+    h.records.borrow_mut().extend([
+        held("s1", 1, STRANGER, "@notes-helper-7f3k who are you?"),
+        held("o1", 2, OWNER, "@notes-helper-7f3k a question of mine"),
+    ]);
+    h.posts.borrow_mut().clear();
+    let stop = AtomicBool::new(false);
+    let key = agent.key.clone();
+    let did = agent.did.clone();
+    tokio::join!(
+        run_rooms(
+            &config,
+            &h,
+            &stop,
+            std::time::Duration::from_millis(10),
+            || {
+                let (key, did) = (key.clone(), did.clone());
+                async move {
+                    Ok(Linked {
+                        vta: FakeVta::default(),
+                        key,
+                        agent_did: did,
+                    })
+                }
+            }
+        ),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            stop.store(true, Ordering::SeqCst);
+        }
+    );
+    let puts: Vec<Value> = h
+        .posts
+        .borrow()
+        .iter()
+        .filter(|(_, r)| r["type"] == vta_agent_memory::connect::room_write::PUT)
+        .map(|(_, r)| r["payload"].clone())
+        .collect();
+    assert_eq!(
+        puts.len(),
+        1,
+        "one fixed reply, to the stranger only, however many passes ran: {puts:?}"
+    );
+    assert_eq!(puts[0]["cleartext"]["inReplyTo"], "s1");
+    assert_eq!(
+        puts[0]["cleartext"]["body"],
+        "I'm an AI agent and I can't respond to anyone but the person I work for."
+    );
+    // Control: the owner's mention went to the room inbox, not to a fixed reply.
+    assert_eq!(pending(&Paths::room_beside(&config)).unwrap().len(), 1);
 }

@@ -40,3 +40,8 @@ wallet pull request #1200 at `b05fe75a3`; blob `74d51f15a79a75010366abfc4de7d103
 against it is the whole check): the agent's report to its owner of a mention by someone else,
 `keyring/agent/mention-report/1.0`, with the cases Keyring's parser reads. `tests/connect_mention_report.rs` holds this
 crate's builder and check to every case.
+
+`src/connect/others/messages.json` (not under `tests/`, since the plugin sends it) is Keyring's
+`packages/core/src/modules/connected-agents/vectors/others-reply.json` copied unchanged, as of `df393bb71` on
+`feat/agent-connect` (wallet pull request #1132; blob `7ca31a758b9d7dc7dbc6ebed7ae76ea82da63278`). Its `source` says
+which wordings are reviewed; `tests/connect_others.rs` holds that only a reviewed one is sent.

@@ -104,9 +104,14 @@ fn count_of(value: &Value) -> Option<u64> {
 }
 
 /// The payload's minor version, when it is `1.<minor>`; `None` for anything else.
+/// The minor of a `1.<minor>` version, as Keyring's `/^1\.(\d+)$/` reads it: one or more ASCII digits and nothing else.
+/// A minor too large to hold is a later minor than any this knows, not a missing one.
 fn minor_of(payload: &Map<String, Value>) -> Option<u64> {
     let (major, minor) = payload.get("version")?.as_str()?.split_once('.')?;
-    (major == "1").then(|| minor.parse().ok()).flatten()
+    if major != "1" || minor.is_empty() || !minor.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(minor.parse().unwrap_or(u64::MAX))
 }
 
 /// Read a report's payload by Keyring's rules, in their order. An envelope of another major never reaches this (the
