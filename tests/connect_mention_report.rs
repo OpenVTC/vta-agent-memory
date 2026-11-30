@@ -1,5 +1,5 @@
 //! The agent's report to its owner about other people's mentions, held to keyring-wallet's shared
-//! `mention-report.json` (merged into `feat/agent-connect` by #1176): every valid payload reads as its stated report
+//! `mention-report.json` (merged into `feat/agent-connect` by #1200 at `b05fe75a3`): every valid payload reads as its stated report
 //! and is what `build` sends for it, every refusal is refused for its stated reason in the stated order, and names'
 //! white space is Unicode's White_Space, with U+FEFF refused anywhere.
 
@@ -153,4 +153,34 @@ fn build_refuses_what_keyring_would_refuse_rather_than_send_it() {
     );
     // Control: the same report with a good name goes.
     assert!(build("Dana", "Book club", 1, true).is_ok());
+}
+
+#[test]
+fn the_minor_is_ascii_digits_as_keyring_reads_it_and_an_overflowing_one_is_later() {
+    use vta_agent_memory::connect::others::report::{ReportProblem, check_payload};
+    let with = |version: &str| -> Map<String, Value> {
+        serde_json::json!({ "version": version, "member": "Ana", "room": "Book club", "count": 1, "replied": true })
+            .as_object()
+            .unwrap()
+            .clone()
+    };
+    for refused in ["1.+1", "1. 1", "1.", "1.1a", "1.-1", "1.١", "2.0", "1"] {
+        assert_eq!(
+            check_payload(&with(refused)).err(),
+            Some(ReportProblem::Missing),
+            "{refused}"
+        );
+    }
+    // A minor too large to hold is a later one: its extra members are allowed, as for any later minor.
+    let mut later = with("1.99999999999999999999999");
+    later.insert("extra".into(), Value::Bool(true));
+    assert!(check_payload(&later).is_ok());
+    // Control: 1.0 and 1.7 read, and 1.0 refuses an extra member.
+    assert!(check_payload(&with("1.0")).is_ok() && check_payload(&with("1.7")).is_ok());
+    let mut extra = with("1.0");
+    extra.insert("extra".into(), Value::Bool(true));
+    assert_eq!(
+        check_payload(&extra).err(),
+        Some(ReportProblem::ExtraMember)
+    );
 }

@@ -259,13 +259,16 @@ pub async fn run_rooms<V, H, L, Fut>(
                     )
                     .await
                     {
-                        Ok(pass) => tracing::debug!(
-                            kept = pass.kept.len(),
-                            others = pass.others.len(),
-                            refused = pass.refused.len(),
-                            failed = pass.failed.len(),
-                            "rooms read"
-                        ),
+                        Ok(pass) => {
+                            tracing::debug!(
+                                kept = pass.kept.len(),
+                                others = pass.others.len(),
+                                refused = pass.refused.len(),
+                                failed = pass.failed.len(),
+                                "rooms read"
+                            );
+                            answer_others(config_path, &l, host, &pass.others).await;
+                        }
                         Err(e) => {
                             tracing::warn!(error = %e, "the rooms could not be read this time")
                         }
@@ -296,6 +299,45 @@ pub async fn run_rooms<V, H, L, Fut>(
             }
             tokio::time::sleep(step).await;
             waited += step;
+        }
+    }
+}
+
+/// The fixed reply to each mention by someone else (plan §3.13, "Answers other people" off), in the owner's locale.
+/// "Answers other people" on is acted on by the room session (RM5), not built yet; until it is, such a mention is
+/// answered as if the setting were off, and the log says so.
+async fn answer_others<V, H>(config_path: &Path, l: &Linked<V>, host: &H, others: &[OtherMention])
+where
+    V: super::room_write::RoomVta,
+    H: HostPort,
+{
+    if others.is_empty() {
+        return;
+    }
+    let settings = super::settings::Settings::load(&Paths::beside(config_path).settings);
+    if settings.answers_others {
+        tracing::info!(
+            "\"Answers other people\" is on, which this plugin does not act on yet: the fixed reply is sent"
+        );
+    }
+    for mention in others {
+        match super::others::answer(
+            config_path,
+            &l.vta,
+            host,
+            &l.key,
+            mention,
+            &settings.locale,
+            Utc::now(),
+        )
+        .await
+        {
+            Ok(a) => {
+                tracing::debug!(room = %mention.room_id, answered = ?a, "a mention by someone else")
+            }
+            Err(e) => {
+                tracing::warn!(room = %mention.room_id, error = %e, "a mention by someone else could not be answered")
+            }
         }
     }
 }
