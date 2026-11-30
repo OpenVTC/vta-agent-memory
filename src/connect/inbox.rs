@@ -296,6 +296,18 @@ fn append_next_seeing(
     path: &Path,
     build: impl FnOnce(u64, &[Event]) -> Option<Event>,
 ) -> anyhow::Result<Option<Event>> {
+    append_locked(path, |e: &Event| e.seq, build)
+}
+
+/// Append the line `build` makes for the next `seq` to the JSON-lines file at `path`, holding its exclusive lock from
+/// reading the lines already there to the write. The file is created owner-only if missing and never truncated, so two
+/// writers never give two lines one `seq` and never lose a line. `build` sees the lines already kept, and answers
+/// `None` to keep nothing. Shared by the inboxes and the room outbox.
+pub(crate) fn append_locked<T: Serialize + for<'de> Deserialize<'de>>(
+    path: &Path,
+    seq_of: impl Fn(&T) -> u64,
+    build: impl FnOnce(u64, &[T]) -> Option<T>,
+) -> anyhow::Result<Option<T>> {
     use std::io::{Read, Seek};
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
@@ -314,20 +326,20 @@ fn append_next_seeing(
     let mut raw = String::new();
     file.seek(std::io::SeekFrom::Start(0))?;
     file.read_to_string(&mut raw)?;
-    let kept: Vec<Event> = raw
+    let kept: Vec<T> = raw
         .lines()
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).map_err(anyhow::Error::from))
         .collect::<anyhow::Result<_>>()?;
-    let next = kept.last().map(|e| e.seq).unwrap_or(0) + 1;
-    let Some(event) = build(next, &kept) else {
+    let next = kept.last().map(&seq_of).unwrap_or(0) + 1;
+    let Some(item) = build(next, &kept) else {
         return Ok(None);
     };
-    let mut line = serde_json::to_string(&event)?;
+    let mut line = serde_json::to_string(&item)?;
     line.push('\n');
     file.write_all(line.as_bytes())?;
     file.sync_data()?;
-    Ok(Some(event))
+    Ok(Some(item))
 }
 
 /// A room line's id: `room:<len>:<roomId>:<len>:<key>:<version>`, each part's length (in bytes) before it, so no two
@@ -345,17 +357,20 @@ pub fn room_line_id(room_id: &str, key: &str, version: u64) -> String {
 pub const ROOM_MENTION: &str = "room-mention";
 
 /// Keep the owner's mention of this agent in a room as the next line, its text fenced as a room message
-/// ([`Provenance::Room`]): `issuer` the record's author as the host recorded it, `payload` the room and record, as
+/// ([`Provenance::Room`]): `issuer` the record's author as the host recorded it, `payload` the room, the record and the
+/// `chatDid` that offered the room (`offeredBy`, so a reply is refused once another pairing is current), as
 /// identifiers. It goes to the room inbox beside `config_path` ([`Paths::room_beside`]), never to the chat's.
 ///
 /// The line's id is [`room_line_id`], and a line already kept under it is not kept twice, since the reader reads a
 /// record at least once. Answers the line kept, or `None` for one already there.
+#[allow(clippy::too_many_arguments)]
 pub fn keep_room_mention(
     config_path: &Path,
     room_id: &str,
     key: &str,
     version: u64,
     author: &str,
+    offered_by: &str,
     text: &str,
     now: DateTime<Utc>,
 ) -> anyhow::Result<Option<Event>> {
@@ -373,7 +388,9 @@ pub fn keep_room_mention(
             issuer: author.to_string(),
             issued_at: None,
             text: Some(Fence::new(Provenance::Room).wrap(text)),
-            payload: Some(json!({ "roomId": room_id, "key": key, "version": version })),
+            payload: Some(
+                json!({ "roomId": room_id, "key": key, "version": version, "offeredBy": offered_by }),
+            ),
         })
     })
 }

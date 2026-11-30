@@ -20,7 +20,7 @@
 //! **The watermark.** `rooms/records/list/0.8` takes `sinceVersion`, "the watermark that makes incremental sync
 //! possible", and a record's `version` is "server-assigned, monotonic per room". The reader asks for `oldestFirst`,
 //! "ascending `version`" (the bundle's own words, at VTI `0a749f27f`; the host scans its by-version index upward,
-//! `vti-rooms/src/storage.rs:1279`), and refuses a listing that is not strictly ascending and above the watermark. So
+//! `list_records_bounded`, `vti-rooms/src/storage.rs:1311`, its oldest-first arm at `:1332`), and refuses a listing that is not strictly ascending and above the watermark. So
 //! what a poll has read is always every record changed from the watermark up to the highest version it listed, and a
 //! record written while the listing is paged has a higher version than everything listed before it: nothing is passed
 //! over. The watermark moves to the highest version listed.

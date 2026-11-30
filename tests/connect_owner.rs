@@ -1254,3 +1254,27 @@ async fn an_introduction_that_cannot_be_read_keeps_the_queue_and_only_a_re_pair_
     std::fs::remove_file(introduction_path(&config)).unwrap();
     assert!(f.owner.take_outgoing().is_empty());
 }
+
+#[tokio::test]
+async fn an_introduction_naming_another_id_drops_the_queue_and_the_same_id_keeps_it() {
+    use vta_agent_memory::connect::introduction::Introduction;
+    use vta_agent_memory::connect::mediator::InboundSink;
+    // A re-pair whose new introduction is already on disk: another id, so the old queue is not sent.
+    let (mut f, config, _vta) = owner_with_a_queued_acceptance().await;
+    let mut on_disk: Introduction =
+        serde_json::from_str(&std::fs::read_to_string(introduction_path(&config)).unwrap())
+            .unwrap();
+    on_disk.id = "urn:uuid:00000000-0000-4000-8000-000000000999".into();
+    std::fs::write(
+        introduction_path(&config),
+        serde_json::to_string(&on_disk).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        f.owner.take_outgoing().is_empty(),
+        "another pairing's introduction"
+    );
+    // Control: the same introduction, untouched, keeps the queue.
+    let (mut f, _config, _vta) = owner_with_a_queued_acceptance().await;
+    assert_eq!(f.owner.take_outgoing().len(), 1);
+}
