@@ -103,7 +103,6 @@ fn count_of(value: &Value) -> Option<u64> {
     (f.fract() == 0.0 && f >= 1.0 && f <= MAX_COUNT as f64).then_some(f as u64)
 }
 
-/// The payload's minor version, when it is `1.<minor>`; `None` for anything else.
 /// The minor of a `1.<minor>` version, as Keyring's `/^1\.(\d+)$/` reads it: one or more ASCII digits and nothing else.
 /// A minor too large to hold is a later minor than any this knows, not a missing one.
 fn minor_of(payload: &Map<String, Value>) -> Option<u64> {

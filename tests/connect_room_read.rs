@@ -121,6 +121,9 @@ struct Held {
     created_by: String,
     status: Option<String>,
     body: Value,
+    /// An open room's listing shows `kind` and `title`.
+    kind: Option<String>,
+    title: Option<String>,
 }
 
 fn held(key: &str, version: u64, by: &str, text: &str) -> Held {
@@ -130,6 +133,8 @@ fn held(key: &str, version: u64, by: &str, text: &str) -> Held {
         created_by: by.into(),
         status: None,
         body: json!({ "body": text }),
+        kind: None,
+        title: None,
     }
 }
 
@@ -204,6 +209,12 @@ impl FakeHost {
                                             "createdBy": r.created_by, "author": r.created_by });
                         if let Some(s) = &r.status {
                             m["status"] = json!(s);
+                        }
+                        if let Some(k) = &r.kind {
+                            m["kind"] = json!(k);
+                        }
+                        if let Some(t) = &r.title {
+                            m["title"] = json!(t);
                         }
                         m
                     })
@@ -1540,4 +1551,244 @@ async fn serves_room_loop_answers_a_strangers_mention_with_the_fixed_reply_once(
     );
     // Control: the owner's mention went to the room inbox, not to a fixed reply.
     assert_eq!(pending(&Paths::room_beside(&config)).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_members_name_is_read_from_the_room_even_on_a_baseline_and_a_tombstone_withdraws_it() {
+    use vta_agent_memory::connect::others::names::name_of;
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    let vta = FakeVta::default();
+    let h = FakeHost::new(host, &agent.did);
+    let mut name = held("p1", 1, STRANGER, "");
+    name.kind = Some("memberProfile".into());
+    name.title = Some("Bea".into());
+    name.body = json!({ "kind": "memberProfile", "title": "Bea", "body": "" });
+    h.records.borrow_mut().push(name);
+    let base = poll(&config, &vta, &h, &agent.key, &agent.did, ROOM)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        base.baseline,
+        "a baseline, which delivers nothing, still learns names"
+    );
+    assert_eq!(name_of(&config, ROOM, STRANGER).as_deref(), Some("Bea"));
+    // The body is read from the host, like any record: one listing, one get, both the reader's.
+    assert_eq!(h.tasks(), vec![LIST.to_string(), GET.to_string()]);
+    commit(&config, &base).unwrap();
+    // Control: a record of another kind names no one.
+    assert_eq!(name_of(&config, ROOM, OWNER), None);
+    // Retracted: the row carries no `kind`, and the name it gave is dropped by its key.
+    {
+        let mut records = h.records.borrow_mut();
+        records[0].version = 2;
+        records[0].status = Some("retracted".into());
+        records[0].kind = None;
+        records[0].title = None;
+    }
+    poll(&config, &vta, &h, &agent.key, &agent.did, ROOM)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(name_of(&config, ROOM, STRANGER), None);
+}
+
+#[tokio::test]
+async fn a_mention_the_limiter_held_back_is_still_counted_for_the_owners_report() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use vta_agent_memory::connect::others::windows::close_due;
+    use vta_agent_memory::connect::room_poll::{Linked, run_rooms};
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    with_handle(&config);
+    let h = FakeHost::new(host, &agent.did);
+    poll_rooms_once(
+        &config,
+        &FakeVta::default(),
+        &h,
+        &agent.key,
+        &agent.did,
+        now(),
+    )
+    .await
+    .unwrap();
+    // Two mentions by one stranger: the first is answered, the second held back by the limiter.
+    h.records.borrow_mut().extend([
+        held("s1", 1, STRANGER, "@notes-helper-7f3k one"),
+        held("s2", 2, STRANGER, "@notes-helper-7f3k two"),
+    ]);
+    let stop = AtomicBool::new(false);
+    let (key, did) = (agent.key.clone(), agent.did.clone());
+    tokio::join!(
+        run_rooms(
+            &config,
+            &h,
+            &stop,
+            std::time::Duration::from_millis(10),
+            || {
+                let (key, did) = (key.clone(), did.clone());
+                async move {
+                    Ok(Linked {
+                        vta: FakeVta::default(),
+                        key,
+                        agent_did: did,
+                    })
+                }
+            }
+        ),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            stop.store(true, Ordering::SeqCst);
+        }
+    );
+    let windows = close_due(&config, chrono::Utc::now() + chrono::Duration::minutes(61)).unwrap();
+    assert_eq!(windows.len(), 1);
+    assert_eq!(
+        windows[0].count, 2,
+        "the held-back one counts too, and each once"
+    );
+    assert!(windows[0].replied);
+}
+
+#[tokio::test]
+async fn with_answers_other_people_on_the_fixed_reply_is_still_sent_until_the_room_session_acts_on_it()
+ {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use vta_agent_memory::connect::room_poll::{Linked, run_rooms};
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    Settings {
+        handle: Some(HANDLE.into()),
+        answers_others: true,
+        ..Settings::default()
+    }
+    .save(&Paths::beside(&config).settings)
+    .unwrap();
+    let h = FakeHost::new(host, &agent.did);
+    poll_rooms_once(
+        &config,
+        &FakeVta::default(),
+        &h,
+        &agent.key,
+        &agent.did,
+        now(),
+    )
+    .await
+    .unwrap();
+    h.records
+        .borrow_mut()
+        .push(held("s1", 1, STRANGER, "@notes-helper-7f3k hello"));
+    h.posts.borrow_mut().clear();
+    let stop = AtomicBool::new(false);
+    let (key, did) = (agent.key.clone(), agent.did.clone());
+    tokio::join!(
+        run_rooms(
+            &config,
+            &h,
+            &stop,
+            std::time::Duration::from_millis(10),
+            || {
+                let (key, did) = (key.clone(), did.clone());
+                async move {
+                    Ok(Linked {
+                        vta: FakeVta::default(),
+                        key,
+                        agent_did: did,
+                    })
+                }
+            }
+        ),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            stop.store(true, Ordering::SeqCst);
+        }
+    );
+    let puts = h
+        .posts
+        .borrow()
+        .iter()
+        .filter(|(_, r)| r["type"] == vta_agent_memory::connect::room_write::PUT)
+        .count();
+    assert_eq!(puts, 1, "answered as if off: the fixed reply");
+    assert!(
+        pending(&Paths::room_beside(&config)).unwrap().is_empty(),
+        "and the stranger's text reaches no room session"
+    );
+}
+
+fn name_row(key: &str, version: u64, author: &str, name: &str) -> Held {
+    let mut h = held(key, version, author, "");
+    h.kind = Some("memberProfile".into());
+    h.title = Some(name.into());
+    h.body = json!({ "kind": "memberProfile", "title": name, "body": "" });
+    h
+}
+
+#[tokio::test]
+async fn a_name_record_rewritten_to_a_plain_note_names_no_one() {
+    use vta_agent_memory::connect::others::names::name_of;
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    let vta = FakeVta::default();
+    let h = FakeHost::new(host, &agent.did);
+    const BO: &str = "did:key:z6MkBoBoBoBoBoBoBoBoBoBoBoBoBoBoBoBoBoBoBoBoBo";
+    const CY: &str = "did:key:z6MkCyCyCyCyCyCyCyCyCyCyCyCyCyCyCyCyCyCyCyCyCy";
+    h.records.borrow_mut().extend([
+        name_row("bea", 1, STRANGER, "Bea"),
+        name_row("bo", 2, BO, "Bo"),
+    ]);
+    let base = poll(&config, &vta, &h, &agent.key, &agent.did, ROOM)
+        .await
+        .unwrap()
+        .unwrap();
+    commit(&config, &base).unwrap();
+    assert_eq!(name_of(&config, ROOM, STRANGER).as_deref(), Some("Bea"));
+    assert_eq!(name_of(&config, ROOM, BO).as_deref(), Some("Bo"));
+    // Bea's record rewritten to a body with no kind (the listing leaves kind off it), and Cy rewriting Bo's to one.
+    {
+        let mut r = h.records.borrow_mut();
+        r[0] = held("bea", 3, STRANGER, "just a note");
+        r[1] = held("bo", 4, CY, "just a note");
+    }
+    poll(&config, &vta, &h, &agent.key, &agent.did, ROOM)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        name_of(&config, ROOM, STRANGER),
+        None,
+        "no name from a note"
+    );
+    assert_eq!(
+        name_of(&config, ROOM, BO),
+        None,
+        "Bo has no name from Cy's note"
+    );
+    assert_eq!(name_of(&config, ROOM, CY), None, "nor Cy");
+}
+
+#[tokio::test]
+async fn a_record_edited_into_another_kind_before_its_get_does_not_hide_an_older_name() {
+    use vta_agent_memory::connect::others::names::name_of;
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    let vta = FakeVta::default();
+    let h = FakeHost::new(host, &agent.did);
+    h.records
+        .borrow_mut()
+        .push(name_row("old", 1, STRANGER, "Ana"));
+    // Listed as a member's name, but edited into a message by the time it is read.
+    let mut edited = name_row("new", 2, STRANGER, "Ana B.");
+    edited.body = json!({ "kind": "message", "body": "hello" });
+    h.records.borrow_mut().push(edited);
+    poll(&config, &vta, &h, &agent.key, &agent.did, ROOM)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        name_of(&config, ROOM, STRANGER).as_deref(),
+        Some("Ana"),
+        "the older name stands"
+    );
 }

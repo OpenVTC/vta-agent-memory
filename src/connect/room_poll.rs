@@ -268,6 +268,7 @@ pub async fn run_rooms<V, H, L, Fut>(
                                 "rooms read"
                             );
                             answer_others(config_path, &l, host, &pass.others).await;
+                            report_closed_windows(config_path, Utc::now());
                         }
                         Err(e) => {
                             tracing::warn!(error = %e, "the rooms could not be read this time")
@@ -320,23 +321,79 @@ where
             "\"Answers other people\" is on, which this plugin does not act on yet: the fixed reply is sent"
         );
     }
+    let rooms = super::room_offer::current(config_path);
     for mention in others {
-        match super::others::answer(
+        let now = Utc::now();
+        let replied = match super::others::answer(
             config_path,
             &l.vta,
             host,
             &l.key,
             mention,
             &settings.locale,
-            Utc::now(),
+            now,
         )
         .await
         {
             Ok(a) => {
-                tracing::debug!(room = %mention.room_id, answered = ?a, "a mention by someone else")
+                tracing::debug!(room = %mention.room_id, answered = ?a, "a mention by someone else");
+                a.replied()
             }
             Err(e) => {
-                tracing::warn!(room = %mention.room_id, error = %e, "a mention by someone else could not be answered")
+                tracing::warn!(room = %mention.room_id, error = %e, "a mention by someone else could not be answered");
+                false
+            }
+        };
+        // Counted for the owner's report, answered or not.
+        let Some(room) = rooms.iter().find(|r| r.room_id == mention.room_id) else {
+            continue;
+        };
+        if let Err(e) = super::others::windows::count(
+            config_path,
+            &mention.room_id,
+            &room.offered_by,
+            &mention.author,
+            &super::inbox::room_line_id(&mention.room_id, &mention.key, mention.version),
+            replied,
+            now,
+        ) {
+            tracing::warn!(room = %mention.room_id, error = %e, "a mention by someone else could not be counted");
+        }
+    }
+}
+
+/// Each report window that has closed by `now` becomes one report line for the owner's session (plan §3.13): the
+/// member's name as the room shows it ([`super::others::names`]) and the room's (its offer's `roomName`). Without
+/// either, no report is sent, and the log says so.
+pub fn report_closed_windows(config_path: &Path, now: DateTime<Utc>) {
+    let closed = match super::others::windows::close_due(config_path, now) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "the report windows could not be read");
+            return;
+        }
+    };
+    let rooms = super::room_offer::current(config_path);
+    for w in closed {
+        let room_name = rooms
+            .iter()
+            .find(|r| r.room_id == w.room_id && r.offered_by == w.offered_by)
+            .and_then(|r| r.room_name.clone());
+        let member = super::others::names::name_of(config_path, &w.room_id, &w.author);
+        let (Some(room_name), Some(member)) = (room_name, member) else {
+            tracing::info!(room = %w.room_id, count = w.count, "a mention report is not sent: the room's or the member's name is not known");
+            continue;
+        };
+        match super::others::report::build(&member, &room_name, w.count, w.replied) {
+            Ok(payload) => {
+                if let Err(e) =
+                    super::others::windows::queue_report(config_path, &w.offered_by, payload)
+                {
+                    tracing::warn!(error = %e, "a mention report could not be queued");
+                }
+            }
+            Err(problem) => {
+                tracing::info!(room = %w.room_id, ?problem, "a mention report is not sent: a name is not one Keyring would draw")
             }
         }
     }

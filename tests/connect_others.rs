@@ -346,3 +346,41 @@ fn the_fixed_reply_key_is_fixed_by_the_mention() {
     assert_ne!(fixed_reply_key(ROOM, "m1"), fixed_reply_key(ROOM, "m2"));
     let _ = Path::new("");
 }
+
+#[test]
+fn the_twentieth_reply_in_an_hour_goes_and_the_twenty_first_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    for i in 1..PER_HOUR {
+        limiter::record(&config, &format!("did:key:z6Mk{i}"), ROOM, now()).unwrap();
+    }
+    // 19 sent: the 20th goes.
+    assert_eq!(
+        limiter::check(&config, "did:key:z6Mk20", ROOM, now()),
+        Ok(())
+    );
+    limiter::record(&config, "did:key:z6Mk20", ROOM, now()).unwrap();
+    assert_eq!(
+        limiter::check(&config, "did:key:z6Mk21", ROOM, now()),
+        Err(Limit::Hourly)
+    );
+}
+
+#[test]
+fn an_unreadable_limits_file_holds_every_reply_back_and_is_not_written_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    std::fs::write(limiter::limits_path(&config), "{ not json").unwrap();
+    assert_eq!(
+        limiter::check(&config, STRANGER, ROOM, now()),
+        Err(Limit::Unreadable)
+    );
+    assert!(limiter::record(&config, STRANGER, ROOM, now()).is_err());
+    assert_eq!(
+        std::fs::read_to_string(limiter::limits_path(&config)).unwrap(),
+        "{ not json"
+    );
+    // Control: a missing file is no reply sent yet.
+    std::fs::remove_file(limiter::limits_path(&config)).unwrap();
+    assert_eq!(limiter::check(&config, STRANGER, ROOM, now()), Ok(()));
+}

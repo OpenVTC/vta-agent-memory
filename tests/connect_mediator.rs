@@ -552,3 +552,49 @@ fn the_owner_is_told_of_each_send_that_went_and_of_none_that_did_not() {
     assert_eq!(sink.sent.len(), 1);
     assert_eq!(sink.sent[0].body["answers"], chat("two"));
 }
+
+/// A sink whose `refill` queues one message from elsewhere, as the owner's does with a mention report.
+#[derive(Default)]
+struct Refilling {
+    queued: Vec<vta_agent_memory::connect::mediator::Outgoing>,
+    refills: usize,
+}
+impl InboundSink for Refilling {
+    async fn accept(&mut self, _raw: &str) {}
+    async fn refill(&mut self) {
+        self.refills += 1;
+        if self.refills == 1 {
+            self.queued
+                .push(vta_agent_memory::connect::mediator::Outgoing {
+                    recipient: "did:key:zChat".into(),
+                    msg_type: "keyring/agent/mention-report/1.0".into(),
+                    body: json!({ "from": "elsewhere" }),
+                });
+        }
+    }
+    fn take_outgoing(&mut self) -> Vec<vta_agent_memory::connect::mediator::Outgoing> {
+        std::mem::take(&mut self.queued)
+    }
+}
+
+#[test]
+fn what_the_sink_refills_from_elsewhere_goes_out_with_no_message_received() {
+    let port = FakePort::with(vec![Next::Nothing, Next::Nothing]);
+    let held = RefCell::new(false);
+    let mut sink = Refilling::default();
+    let polls = RefCell::new(0);
+    block_on(run_owner(
+        &port,
+        MEDIATOR,
+        &mut sink,
+        &mut Holding(&held),
+        || {
+            *polls.borrow_mut() += 1;
+            *polls.borrow() > 2
+        },
+    ));
+    assert!(sink.refills >= 1);
+    let sent = port.sent.borrow();
+    assert_eq!(sent.len(), 1, "sent once, though nothing was received");
+    assert_eq!(sent[0].1, "keyring/agent/mention-report/1.0");
+}

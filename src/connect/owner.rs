@@ -115,6 +115,14 @@ pub fn start_after_pairing(
     // The room registry belongs to the pairing that offered its rooms, and so does the send queue.
     std::fs::remove_file(super::room_offer::registry_path(config_path)).ok();
     std::fs::remove_file(outgoing_path(config_path)).ok();
+    // The owner's report of others' mentions belongs to the pairing too.
+    for path in [
+        super::others::windows::windows_path(config_path),
+        super::others::windows::reports_path(config_path),
+        super::others::windows::reports_cursor_path(config_path),
+    ] {
+        std::fs::remove_file(path).ok();
+    }
     super::seen::SeenIds::ensure(
         &super::seen::path_beside(config_path),
         link_shown_at - super::seen::MAX_AHEAD,
@@ -676,6 +684,64 @@ impl InboundSink for Owner {
     /// What is queued, unless a `pair` has replaced this process's pairing ([`Self::pairing_replaced`]): a `serve`
     /// still running when `pair` ran sends nothing more from memory to the old chat identity, and forgets its queue.
     /// An introduction that cannot be read keeps the queue.
+    /// The reports of others' mentions the rooms reader queued ([`super::others::windows`]): each for the current
+    /// pairing is signed as a `mention-report` and joins the send queue, kept on disk; one for an earlier pairing is
+    /// passed over. The reports' cursor moves after the queue is kept, so a stop in between sends one report twice
+    /// (at least once), never none.
+    async fn refill(&mut self) {
+        let (Some(introduced), Some(key)) = (self.introduced.clone(), self.agent_key.clone())
+        else {
+            return;
+        };
+        let reports = match super::others::windows::pending_reports(&self.config_path) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(error = %e, "the mention reports could not be read");
+                return;
+            }
+        };
+        for report in reports {
+            if report.offered_by == introduced.chat_did {
+                let kind = super::others::report::MENTION_REPORT;
+                // The same report has the same id however often it is queued, so a resend is one document to Keyring.
+                let id = report_envelope_id(&introduced.chat_did, report.seq);
+                let signed = super::envelope::sign(
+                    &key,
+                    kind,
+                    &id,
+                    &introduced.chat_did,
+                    Utc::now(),
+                    report.payload.clone(),
+                )
+                .await;
+                match signed {
+                    Ok(body) => {
+                        let queued = super::mediator::Outgoing {
+                            recipient: introduced.chat_did.clone(),
+                            msg_type: kind.to_string(),
+                            body,
+                        };
+                        self.outgoing.push_back(queued.clone());
+                        self.unconfirmed.push(queued);
+                        self.persist_outgoing();
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "a mention report could not be signed; it is tried again");
+                        return;
+                    }
+                }
+            } else {
+                tracing::info!(
+                    seq = report.seq,
+                    "a mention report of an earlier pairing is not sent"
+                );
+            }
+            if let Err(e) = super::others::windows::reports_done(&self.config_path, report.seq) {
+                tracing::warn!(error = %e, "the mention reports' place could not be kept");
+                return;
+            }
+        }
+    }
     fn take_outgoing(&mut self) -> Vec<super::mediator::Outgoing> {
         if !self.outgoing.is_empty() && self.pairing_replaced() {
             tracing::warn!(
@@ -699,6 +765,27 @@ impl InboundSink for Owner {
             self.persist_outgoing();
         }
     }
+}
+
+/// A mention report's envelope id, fixed by the pairing (`chat_did`) and the report's sequence number: a `urn:uuid`
+/// in RFC 9562's version 8 layout, from SHA-256 of the two.
+pub fn report_envelope_id(chat_did: &str, seq: u64) -> String {
+    use sha2::{Digest, Sha256};
+    let digest =
+        Sha256::digest(format!("keyring/agent/mention-report\n{chat_did}\n{seq}").as_bytes());
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&digest[..16]);
+    b[6] = (b[6] & 0x0f) | 0x80;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!(
+        "urn:uuid:{}-{}-{}-{}-{}",
+        &h[..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..]
+    )
 }
 
 /// The refusal side: the outbox learns of it, and the owner's terminal log carries the plan's line.
