@@ -71,6 +71,19 @@ enum Command {
         no_channel: bool,
     },
 
+    /// Run headless, with no terminal and no MCP host (plan §3.12, step 7.19): own the agent's mediator session as
+    /// `serve` does, and hand each message from your Keyring to a turn command, one model turn per message. The
+    /// command reads the event as one JSON line on stdin and writes its answer on stdout, which goes back to your
+    /// Keyring. Do not run `serve` for the same agent at the same time: the mediator allows one session per agent.
+    Daemon {
+        /// How long one turn may run, in seconds, before it is stopped.
+        #[arg(long, default_value_t = vta_agent_memory::daemon::DEFAULT_TURN_TIMEOUT.as_secs())]
+        turn_timeout: u64,
+        /// The turn command and its arguments, after `--`. Run directly, not through a shell.
+        #[arg(last = true, required = true, value_name = "COMMAND")]
+        turn_command: Vec<String>,
+    },
+
     /// Start the room-only session (plan D56): Claude Code with only the room server, in room mode, so the room
     /// replies never see the owner's memories. Arguments after `--` go to Claude Code as they are.
     ///
@@ -155,6 +168,10 @@ enum Command {
         /// Replace a pairing still under way.
         #[arg(long)]
         force: bool,
+        /// Also write the pairing link, and then its outcome, to this file (readable by you only): the way to see
+        /// them on a headless host with no terminal (step 7.19).
+        #[arg(long, value_name = "FILE")]
+        notice_file: Option<PathBuf>,
     },
 
     /// Do both phases at once, using a `pnm` login on *this* machine to make
@@ -388,6 +405,7 @@ async fn main() -> anyhow::Result<()> {
             name,
             granter_did,
             force,
+            notice_file,
         } => {
             pair(PairCommand {
                 config_path,
@@ -401,6 +419,7 @@ async fn main() -> anyhow::Result<()> {
                 name,
                 granter_did,
                 force,
+                notice_file,
             })
             .await
         }
@@ -428,6 +447,23 @@ async fn main() -> anyhow::Result<()> {
             no_channel,
         } => serve(&config_path, !no_channel).await,
         Command::Serve { room: true, .. } => serve_room(&config_path).await,
+        Command::Daemon {
+            turn_timeout,
+            turn_command,
+        } => {
+            let (program, args) = turn_command
+                .split_first()
+                .ok_or_else(|| anyhow::anyhow!("name the turn command after `--`"))?;
+            daemon(
+                &config_path,
+                vta_agent_memory::daemon::TurnCommand {
+                    program: program.into(),
+                    args: args.to_vec(),
+                    timeout: std::time::Duration::from_secs(turn_timeout),
+                },
+            )
+            .await
+        }
         Command::RoomSession { print, claude_args } => {
             room_session(&config_path, print, &claude_args)
         }
@@ -625,6 +661,132 @@ async fn serve(config_path: &std::path::Path, channel: bool) -> anyhow::Result<(
     }
     lazy.shutdown().await;
     served
+}
+
+/// `daemon` (plan §3.12, step 7.19): the owner's mediator session as `serve` runs it, with a turn command as the host
+/// in place of an MCP client ([`vta_agent_memory::daemon`]). Runs until SIGINT or SIGTERM; a stop waits for the turn
+/// under way, which `--turn-timeout` bounds. Rooms are not read here: the room-only session runs beside `serve`.
+async fn daemon(
+    config_path: &std::path::Path,
+    turn: vta_agent_memory::daemon::TurnCommand,
+) -> anyhow::Result<()> {
+    use vta_agent_memory::daemon::{CommandHost, WATCH_EVERY, deliver_pending};
+    let session_key = paired_session(config_path).ok_or_else(|| {
+        anyhow::anyhow!(
+            "this agent is not paired with a Keyring yet: run `vta-agent-memory pair` first"
+        )
+    })?;
+    tracing::info!(
+        config = %config_path.display(),
+        command = %turn.program.display(),
+        "running headless: each message from Keyring is one turn of the turn command"
+    );
+    let lazy = Arc::new(vta_agent_memory::lazy::LazyStore::new(config_path));
+    let outbox = Arc::new(std::sync::Mutex::new(
+        vta_agent_memory::connect::mediator::Outbox::new(),
+    ));
+    let owner = {
+        let lazy = lazy.clone();
+        let config_path = config_path.to_path_buf();
+        let outbox = outbox.clone();
+        tokio::spawn(async move {
+            if let Err(e) = run_connect_owner(&lazy, &config_path, &session_key, outbox).await {
+                tracing::warn!(error = %e, "the agent's mediator session stopped");
+            }
+        })
+    };
+
+    let paths = vta_agent_memory::connect::inbox::Paths::beside(config_path);
+    let host = Arc::new(CommandHost::new(turn));
+    let stop = shutdown_signal();
+    tokio::pin!(stop);
+    loop {
+        let refused = outbox.lock().ok().and_then(|mut o| o.take_unreported());
+        if let Some(refusal) = refused {
+            tracing::warn!(
+                "this agent's last reply to Keyring may not have arrived. {}",
+                refusal.line()
+            );
+        }
+        let pass = {
+            let (paths, host) = (paths.clone(), host.clone());
+            tokio::task::spawn_blocking(move || deliver_pending(&paths, &*host)).await?
+        };
+        if let Err(e) = pass {
+            tracing::warn!(error = %e, "the inbox could not be read; it is tried again");
+        }
+        for text in host.take_replies() {
+            match daemon_reply(&lazy, config_path, &outbox, &text).await {
+                Ok(id) => tracing::info!(id = %id, "a reply was handed to the mediator"),
+                Err(e) => tracing::warn!(error = %e, "a reply did not go"),
+            }
+        }
+        tokio::select! {
+            _ = &mut stop => break,
+            _ = tokio::time::sleep(WATCH_EVERY) => {}
+        }
+    }
+    owner.abort();
+    let _ = owner.await;
+    lazy.shutdown().await;
+    Ok(())
+}
+
+/// SIGINT, or SIGTERM where there is one (how a service manager stops the daemon).
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+/// The daemon's reply to the owner's chat: what the `reply` tool sends, built by
+/// [`chat_reply`](vta_agent_memory::connect::envelope::chat_reply), on the one mediator session.
+async fn daemon_reply(
+    lazy: &vta_agent_memory::lazy::LazyStore,
+    config_path: &std::path::Path,
+    outbox: &std::sync::Mutex<vta_agent_memory::connect::mediator::Outbox>,
+    text: &str,
+) -> anyhow::Result<String> {
+    use vta_agent_memory::connect::mediator::SendError;
+    use vta_agent_memory::connect::{envelope, owner};
+    let introduced: vta_agent_memory::connect::introduction::Introduction =
+        std::fs::read_to_string(owner::introduction_path(config_path))
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Keyring has not introduced its chat identity to this agent yet, so there is no one to reply to"
+                )
+            })?;
+    let ready = outbox
+        .lock()
+        .map_err(|_| anyhow::anyhow!("the outbox lock is poisoned"))?
+        .ready(std::time::Instant::now());
+    match ready {
+        Ok(()) => {}
+        Err(SendError::Refused(r)) => anyhow::bail!("{}", r.line()),
+        Err(e) => anyhow::bail!("the reply is held: {e:?}"),
+    }
+    let session_key = lazy.config().await?.identity.session_key.clone();
+    let (key, _) = agent_key(lazy, &session_key).await?;
+    let store = lazy.store().await?;
+    let (id, doc) =
+        envelope::chat_reply(&key, &introduced.chat_did, text, chrono::Utc::now()).await?;
+    store
+        .client()
+        .send_message(&introduced.chat_did, envelope::types::CHAT, doc)
+        .await
+        .map_err(|e| anyhow::anyhow!("the reply did not go: {e}"))?;
+    Ok(id)
 }
 
 /// Read the offered rooms and write the room session's replies, every [`POLL_INTERVAL`](vta_agent_memory::connect::room_read::POLL_INTERVAL),
@@ -1360,6 +1522,7 @@ struct PairCommand {
     name: String,
     granter_did: Option<String>,
     force: bool,
+    notice_file: Option<PathBuf>,
 }
 
 fn unix_now() -> u64 {
@@ -1423,6 +1586,18 @@ async fn pair(c: PairCommand) -> anyhow::Result<()> {
         "\nWaiting for your approval on the phone. The link works for {} s.",
         c.lifetime
     );
+    if let Some(path) = &c.notice_file {
+        use vta_agent_memory::daemon::{PairingNotice, write_pairing_notice};
+        write_pairing_notice(
+            path,
+            &PairingNotice::Waiting {
+                link: started.link.clone(),
+                vta_did: pending.pinned_vta_did.clone(),
+                temp_did: pending.ephemeral_did.clone(),
+                valid_for_secs: c.lifetime,
+            },
+        )?;
+    }
 
     let onboarding = vti_secrets::onboarding::IntegrationOnboarding::with_default_backend(
         vta_agent_memory::enrol::SERVICE_NAME,
@@ -1463,6 +1638,15 @@ async fn pair(c: PairCommand) -> anyhow::Result<()> {
         session.client_did
     );
     println!("(the temporary DID above no longer authenticates).");
+    if let Some(path) = &c.notice_file {
+        use vta_agent_memory::daemon::{PairingNotice, write_pairing_notice};
+        write_pairing_notice(
+            path,
+            &PairingNotice::Approved {
+                agent_did: session.client_did.clone(),
+            },
+        )?;
+    }
 
     // As K_a now: register, read what the grant reaches, prove each memory, and only then write the configuration.
     let client = onboarding

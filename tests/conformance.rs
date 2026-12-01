@@ -10,8 +10,9 @@
 //! 6. **revoke refused on the next call:** Keyring's revocation reaches the model as fixed words, and once the ACL
 //!    entry is gone the next memory call is refused.
 //!
-//! The hosts: the Claude Code front-end (each inbox line pushed as a `notifications/claude/channel`) and a generic MCP
-//! client with inbox polling (`serve --no-channel`: no channel, the host calls `inbox`). Everything else — the owner
+//! The hosts: the Claude Code front-end (each inbox line pushed as a `notifications/claude/channel`), a generic MCP
+//! client with inbox polling (`serve --no-channel`: no channel, the host calls `inbox`), and the headless daemon
+//! (`daemon -- <turn command>`, step 7.19: each line one turn of a real child process). Everything else — the owner
 //! process, the sender gate, the inbox, the reply, the store — is the same core. Keyring, the mediator and the VTA
 //! are in-process doubles (`tests/connect_e2e.rs`'s Keyring and mediator, `tests/common`'s memory keyspace).
 //!
@@ -36,6 +37,7 @@ use vta_agent_memory::connect::introduction::INTRODUCTION;
 use vta_agent_memory::connect::mediator::{MediatorPort, Outbox, run_owner};
 use vta_agent_memory::connect::owner::{Owner, Refusals, start_after_pairing};
 use vta_agent_memory::connect::seen::SeenIds;
+use vta_agent_memory::daemon::{CommandHost, TurnCommand};
 use vta_agent_memory::record::{MemoryRecord, MemoryType};
 use vta_sdk::error::VtaError;
 use vta_sdk::trust_task_sign::HolderKey;
@@ -59,6 +61,8 @@ enum Host {
     ClaudeCodeChannel,
     /// Any other MCP host: it polls the `inbox` tool (`serve --no-channel`).
     GenericMcpPolling,
+    /// The headless daemon: each line is one turn of a turn command, here a shell that keeps what it read.
+    HeadlessDaemon,
 }
 
 /// What a model was shown of one event, the same for every host: its kind, its sender role, its text.
@@ -104,6 +108,30 @@ impl Host {
                     content: v["content"].as_str().unwrap().to_string(),
                 })
                 .collect(),
+            // What each turn command read on its stdin, as it read it.
+            Host::HeadlessDaemon => {
+                let turns = paths.inbox.with_file_name("daemon-turns.jsonl");
+                let _ = std::fs::remove_file(&turns);
+                let host = CommandHost::new(TurnCommand {
+                    program: "/bin/sh".into(),
+                    args: vec!["-c".into(), format!("cat >> '{}'", turns.display())],
+                    timeout: StdDuration::from_secs(30),
+                });
+                let pass = vta_agent_memory::daemon::deliver_pending(paths, &host).unwrap();
+                assert_eq!(pass.failed, 0, "a turn failed");
+                std::fs::read_to_string(&turns)
+                    .unwrap_or_default()
+                    .lines()
+                    .map(|l| {
+                        let t: Value = serde_json::from_str(l).unwrap();
+                        Shown {
+                            kind: t["kind"].as_str().unwrap().to_string(),
+                            sender_role: t["senderRole"].as_str().map(str::to_string),
+                            content: t["content"].as_str().unwrap().to_string(),
+                        }
+                    })
+                    .collect()
+            }
         }
     }
 }
@@ -372,6 +400,11 @@ async fn the_claude_code_channel_passes_the_conformance_suite() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_generic_mcp_client_polling_the_inbox_passes_the_conformance_suite() {
     conformance(Host::GenericMcpPolling).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_headless_daemon_passes_the_conformance_suite() {
+    conformance(Host::HeadlessDaemon).await;
 }
 
 /// A paired agent's configuration in `dir`: a `connect:` session, which no session store holds, so nothing connects.

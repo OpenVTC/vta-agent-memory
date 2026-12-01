@@ -63,6 +63,8 @@ fn the_core_imports_no_vendor_crate() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/connect");
     let mut files = Vec::new();
     rust_files(&root, &mut files);
+    // The headless daemon front-end (step 7.19) names no vendor either: its model is whatever turn command it runs.
+    files.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/daemon.rs"));
     assert!(
         !files.is_empty(),
         "no source found under {}",

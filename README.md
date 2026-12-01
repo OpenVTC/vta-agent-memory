@@ -328,6 +328,8 @@ vta-agent-memory setup [--vta <did:… | pnm-name>] [--context <id>] [--use-sess
 vta-agent-memory serve                       # MCP over stdio (the default)
 vta-agent-memory serve --room                # the room-only session's server: room_inbox and room_reply only
 vta-agent-memory serve --no-channel          # for an MCP host other than Claude Code: nothing pushed; poll `inbox`, answer with `reply`
+vta-agent-memory daemon [--turn-timeout S] -- <turn command> [args]   # headless: each message from Keyring is one turn
+vta-agent-memory pair --notice-file FILE     # also write the pairing link and its outcome to FILE (owner-only), for a headless host
 vta-agent-memory room-session [--print] [-- <claude args>]   # start the room-only session (a paired agent's rooms)
 vta-agent-memory recall [--query Q] [--type T] [--limit N] [--full] [--format text|json]
 vta-agent-memory list [--type T]
@@ -342,6 +344,20 @@ vta-agent-memory doctor
 memory tools, no memories loaded, room events only. **It signs in on its own.** It has a Claude Code configuration
 folder of its own, so its first run asks you to log in. A sign-in held in your environment (an `ANTHROPIC_*` key or
 an OAuth token variable) is not passed to it. `--print` shows the command, starting with `env -i`, without running it.
+
+`daemon` runs a paired agent with no terminal and no MCP host (agent connect step 7.19). It owns the agent's
+mediator session as `serve` does, so run one or the other for an agent, never both. Each message from your Keyring
+that the sender gate accepts becomes one turn of the **turn command**: any program that runs one model turn. It reads
+one JSON line on stdin (`kind`, `senderRole`, `fromDid`, `content`, the fenced message, and `instructions`) and writes
+its answer on stdout. A non-empty answer to your own chat message goes back to your Keyring, as the `reply` tool
+would send it. The daemon contains no model SDK and reads no sign-in; the turn command brings its own. Each message
+is handed on at most once: a turn that fails, or runs past `--turn-timeout` (300 s by default), is logged and not
+run again. A turn command cannot have its tools denied, so another room member's mention is never handed to it, even
+with "Answers other people" on. Rooms are not read by the daemon. To keep it running across logouts and reboots, run
+it under a service manager, for example a systemd user unit with
+`ExecStart=/path/to/vta-agent-memory daemon -- /path/to/turn-command` and `Restart=on-failure` (with
+`loginctl enable-linger`). To pair a headless host, run `pair --notice-file FILE` there and read the link from FILE;
+the approval stays on your phone.
 
 `recall --format json` emits the `hookSpecificOutput.additionalContext` envelope
 Claude Code reads from a `SessionStart` hook. That is why this is a CLI as well

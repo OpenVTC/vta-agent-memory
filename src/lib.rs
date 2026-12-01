@@ -16,6 +16,7 @@ pub mod channel;
 pub mod cli_inbox;
 pub mod config;
 pub mod connect;
+pub mod daemon;
 pub mod enrol;
 pub mod fence;
 pub mod lazy;
