@@ -10,6 +10,8 @@
 
 pub mod agent_enrol;
 pub mod envelope;
+#[cfg(feature = "hcp")]
+pub mod hcp;
 pub mod host;
 pub mod inbox;
 pub mod introduction;

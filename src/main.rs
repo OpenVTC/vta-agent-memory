@@ -263,6 +263,75 @@ enum Command {
 
     /// What this machine's agent connect state is, from its files alone (nothing is contacted).
     Status,
+
+    /// The HCP Context Client: ask your VTA, through your phone, to let this agent read part of your context, then
+    /// query it. One process at a time connects as the HCP identity.
+    #[cfg(feature = "hcp")]
+    Hcp {
+        #[command(subcommand)]
+        action: HcpAction,
+    },
+}
+
+#[cfg(feature = "hcp")]
+#[derive(Subcommand, Debug)]
+enum HcpAction {
+    /// Connect, show the link to approve on your phone, then answer questions read one per line on stdin (one JSON
+    /// line each on stdout) until end of input, `quit`, or you revoke the grant.
+    Connect {
+        #[command(flatten)]
+        args: HcpConnectArgs,
+    },
+    /// Connect, show the link to approve on your phone, answer these questions (one JSON line each), then stop.
+    Ask {
+        #[command(flatten)]
+        args: HcpConnectArgs,
+        /// The questions, in order.
+        #[arg(required = true)]
+        questions: Vec<String>,
+    },
+    /// The HCP client's state on this machine, from its files alone (nothing is contacted).
+    Status {
+        /// The VTA, if not this machine's configured one.
+        #[arg(long, value_name = "DID")]
+        vta_did: Option<String>,
+    },
+    /// Print the HCP events not yet shown (link shown, holds, grants, revocations), one JSON line each, and keep
+    /// printing new ones. Never connects.
+    Follow {
+        /// Print what is pending and stop.
+        #[arg(long)]
+        once: bool,
+    },
+}
+
+#[cfg(feature = "hcp")]
+#[derive(clap::Args, Debug)]
+struct HcpConnectArgs {
+    /// The VTA to ask (default: this machine's configured VTA).
+    #[arg(long, value_name = "DID")]
+    vta_did: Option<String>,
+    /// The mediator the HCP identity connects through (default: the one the VTA's DID document names).
+    #[arg(long, value_name = "DID")]
+    mediator_did: Option<String>,
+    /// A category to ask to read; repeat for more.
+    #[arg(long = "category", value_name = "SLUG", default_value = vta_agent_memory::cli_hcp::DEFAULT_CATEGORY)]
+    categories: Vec<String>,
+    /// The purpose, as its IRI.
+    #[arg(long, value_name = "IRI", default_value = vta_agent_memory::cli_hcp::DEFAULT_PURPOSE)]
+    purpose: String,
+    /// The words your phone shows for the purpose.
+    #[arg(long, default_value = vta_agent_memory::cli_hcp::DEFAULT_PURPOSE_DESCRIPTION)]
+    purpose_description: String,
+    /// How long to ask for, in seconds (60 to 86400; the VTA's default when absent). Never persistent.
+    #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u32).range(60..=86400))]
+    expires_in: Option<u32>,
+    /// Draw the QR code for a light terminal.
+    #[arg(long)]
+    light_terminal: bool,
+    /// Print the link without a QR code.
+    #[arg(long)]
+    no_qr: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -456,7 +525,129 @@ async fn main() -> anyhow::Result<()> {
             );
             Ok(())
         }
+        #[cfg(feature = "hcp")]
+        Command::Hcp { action } => hcp(&config_path, action).await,
     }
+}
+
+/// `hcp …`: see [`vta_agent_memory::cli_hcp`].
+#[cfg(feature = "hcp")]
+async fn hcp(config_path: &std::path::Path, action: HcpAction) -> anyhow::Result<()> {
+    use vta_agent_memory::cli_hcp;
+    use vta_agent_memory::connect::hcp::events::HcpPaths;
+    match action {
+        HcpAction::Status { vta_did } => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&cli_hcp::status(config_path, vta_did.as_deref()))?
+            );
+            Ok(())
+        }
+        HcpAction::Follow { once } => {
+            let paths = HcpPaths::beside(config_path);
+            let mut out = std::io::stdout().lock();
+            if once {
+                cli_hcp::print_pending(&paths, &mut out).map(|_| ())
+            } else {
+                cli_hcp::follow(&paths, &mut out, || false).await
+            }
+        }
+        HcpAction::Connect { args } => hcp_owner(config_path, args, None).await,
+        HcpAction::Ask { args, questions } => hcp_owner(config_path, args, Some(questions)).await,
+    }
+}
+
+/// `hcp connect` and `hcp ask`: own the HCP identity's socket, pair, then answer. The person reads the pairing on
+/// stderr; stdout carries only the answers, one JSON line each.
+#[cfg(feature = "hcp")]
+async fn hcp_owner(
+    config_path: &std::path::Path,
+    args: HcpConnectArgs,
+    questions: Option<Vec<String>>,
+) -> anyhow::Result<()> {
+    use vta_agent_memory::cli_hcp::{self, Ask, Paired, Qr, owner};
+    let mut talk = std::io::stderr();
+    let mut owner = owner::open(
+        &owner::Options {
+            config_path: config_path.to_path_buf(),
+            vta_did: args.vta_did,
+            mediator_did: args.mediator_did,
+        },
+        &mut talk,
+    )
+    .await?;
+    let ask = Ask {
+        categories: args.categories,
+        purpose: args.purpose,
+        purpose_description: args.purpose_description,
+        expires_in: args.expires_in,
+    };
+    let qr = match (args.no_qr, args.light_terminal) {
+        (true, _) => Qr::None,
+        (false, true) => Qr::Light,
+        (false, false) => Qr::Dark,
+    };
+    let paired = cli_hcp::pair(
+        &owner.agent,
+        &ask.request(),
+        qr,
+        &mut talk,
+        &owner.paths,
+        &mut |_| {},
+    )
+    .await?;
+    let grant_id = match paired {
+        Paired::Granted { grant_id, .. } => grant_id,
+        Paired::NotGranted { code, message } => {
+            owner.close().await;
+            anyhow::bail!("not approved ({code}): {message}");
+        }
+    };
+    let mut out = std::io::stdout();
+    let stopped = match questions {
+        Some(questions) => {
+            for q in &questions {
+                let result =
+                    cli_hcp::ask(&owner.agent, &grant_id, q, &ask.purpose, &owner.paths).await;
+                use std::io::Write as _;
+                writeln!(out, "{}", cli_hcp::answer_line(q, &result))?;
+            }
+            "done"
+        }
+        None => {
+            // The receive loop ends only when the socket is gone for good: then so does the session.
+            let serving = &mut owner.serving;
+            let offline = async move {
+                let _ = serving.await;
+            };
+            cli_hcp::answer_lines_until(
+                &owner.agent,
+                &grant_id,
+                &ask.purpose,
+                tokio::io::BufReader::new(tokio::io::stdin()),
+                &mut out,
+                &owner.paths,
+                owner.revoked.clone(),
+                offline,
+            )
+            .await?
+        }
+    };
+    tracing::info!(stopped, "HCP: the session ended");
+    owner.close().await;
+    if matches!(stopped, "revoked" | "stopped" | "offline") {
+        // A stdin read is still pending on a blocking thread, which the runtime waits for when it shuts down: the
+        // process would hang until the next line (found live in P9). Everything is written, the acknowledgement went
+        // out before the revocation was signalled, and the socket is shut and the owner lock let go (`close`).
+        use std::io::Write as _;
+        out.flush()?;
+        if stopped == "offline" {
+            eprintln!("offline: the connection to the mediator could not be rebuilt");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
+    Ok(())
 }
 
 /// Open the configured store. Every non-setup subcommand starts here.
@@ -552,6 +743,16 @@ async fn serve(config_path: &std::path::Path) -> anyhow::Result<()> {
         vta_agent_memory::connect::mediator::Outbox::new(),
     ));
     let mut mcp = MemoryMcp::new(lazy.clone());
+    // `context_query` (feature `hcp`): connects as the HCP identity on its first call, under that identity's owner
+    // lock, so `serve` and `hcp connect` never both hold its socket. Never in the room session.
+    #[cfg(feature = "hcp")]
+    let hcp = Arc::new(vta_agent_memory::connect::hcp::plugin::OwnedHcp::new(
+        config_path,
+    ));
+    #[cfg(feature = "hcp")]
+    {
+        mcp = mcp.with_hcp(hcp.clone());
+    }
     if paired.is_some() {
         mcp = mcp.with_connect(Arc::new(vta_agent_memory::server::ConnectSide {
             config_path: config_path.to_path_buf(),
@@ -598,6 +799,10 @@ async fn serve(config_path: &std::path::Path) -> anyhow::Result<()> {
         Ok::<(), anyhow::Error>(())
     }
     .await;
+    // The HCP connection, if one was opened: a revocation's acknowledgement in flight is sent (waited for briefly)
+    // before its socket is shut and its owner lock let go.
+    #[cfg(feature = "hcp")]
+    hcp.shutdown().await;
     // The owner first: it uses the client `lazy` is about to close. Aborted only at an await, never between a seen
     // id's claim and its inbox line, which run without one.
     if let Some(owner) = owner {

@@ -13,6 +13,8 @@
 pub mod authorship;
 pub mod bundle;
 pub mod channel;
+#[cfg(feature = "hcp")]
+pub mod cli_hcp;
 pub mod cli_inbox;
 pub mod config;
 pub mod connect;

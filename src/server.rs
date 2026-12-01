@@ -261,6 +261,9 @@ pub struct MemoryMcp {
     lazy: Arc<LazyStore>,
     /// Set for a paired agent: the channel, `reply` and `inbox`.
     connect: Option<Arc<ConnectSide>>,
+    /// The HCP Context Client behind `context_query` (feature `hcp`; never in the room session).
+    #[cfg(feature = "hcp")]
+    hcp: Option<Arc<dyn crate::connect::hcp::plugin::ContextQuery>>,
 }
 
 /// What a paired agent's server shares with the owner of its mediator session.
@@ -282,6 +285,8 @@ impl MemoryMcp {
         Self {
             lazy,
             connect: None,
+            #[cfg(feature = "hcp")]
+            hcp: None,
         }
     }
 
@@ -786,7 +791,104 @@ impl MemoryMcp {
     }
 }
 
-#[tool_handler]
+impl MemoryMcp {
+    /// Every tool this build serves: the memory and agent connect tools, and `context_query` with the `hcp` feature.
+    pub fn full_tool_router() -> rmcp::handler::server::router::tool::ToolRouter<Self> {
+        let router = Self::tool_router();
+        #[cfg(feature = "hcp")]
+        let router = router + Self::hcp_tool_router();
+        router
+    }
+}
+
+/// What `context_query` takes.
+#[cfg(feature = "hcp")]
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ContextQueryParams {
+    /// The question, in plain words, e.g. "Where does the person like to sit on a plane?". Only what the person
+    /// approved on their phone is searched.
+    pub question: String,
+}
+
+#[cfg(feature = "hcp")]
+#[tool_router(router = hcp_tool_router)]
+impl MemoryMcp {
+    #[tool(
+        name = "context_query",
+        description = "Ask the person's own context (what they told their Keyring app) a question. The first call \
+            asks for their approval: it returns a link and a match number to show them, and they approve on their \
+            phone; call again once they have. Results carry a \"use until\" time for each entry: do not use an \
+            entry after it. The person can revoke access at any time; the tool then says so.",
+        annotations(read_only_hint = true, open_world_hint = true)
+    )]
+    async fn context_query(
+        &self,
+        Parameters(p): Parameters<ContextQueryParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.context_query_output(p).await
+    }
+}
+
+#[cfg(feature = "hcp")]
+impl MemoryMcp {
+    /// The server with the HCP Context Client behind `context_query`.
+    pub fn with_hcp(mut self, hcp: Arc<dyn crate::connect::hcp::plugin::ContextQuery>) -> Self {
+        self.hcp = Some(hcp);
+        self
+    }
+
+    /// What `context_query` returns, as the model receives it: L1's model view only, fenced when it carries what
+    /// the person disclosed, and checked once more as a whole against every token the agent holds or dropped.
+    pub async fn context_query_output(
+        &self,
+        p: ContextQueryParams,
+    ) -> Result<CallToolResult, McpError> {
+        use crate::connect::hcp::plugin::{ContextReply, ContextRequest};
+        let Some(hcp) = self.hcp.as_ref() else {
+            return ok_json(
+                ContextReply::Unavailable {
+                    text: "This agent has no HCP Context Client.".to_string(),
+                }
+                .to_json(),
+            );
+        };
+        if p.question.len() > crate::connect::hcp::plugin::MAX_QUESTION_BYTES {
+            return ok_json(
+                ContextReply::Answered {
+                    result: crate::hcp::results::ModelResult {
+                        is_error: true,
+                        text: crate::connect::hcp::plugin::words::QUESTION_TOO_LONG.to_string(),
+                        entries: Vec::new(),
+                        purpose: None,
+                    },
+                }
+                .to_json(),
+            );
+        }
+        let reply = hcp
+            .context_query(ContextRequest {
+                question: p.question,
+            })
+            .await;
+        let value = reply.to_json();
+        let all = serde_json::to_string(&value).unwrap_or_default();
+        if all.is_empty() || hcp.contains_token(&all) {
+            return ok_json(
+                ContextReply::Unavailable {
+                    text: crate::hcp::results::WITHHELD.to_string(),
+                }
+                .to_json(),
+            );
+        }
+        if reply.carries_context() {
+            fenced_json(value)
+        } else {
+            ok_json(value)
+        }
+    }
+}
+
+#[tool_handler(router = Self::full_tool_router())]
 impl ServerHandler for MemoryMcp {
     fn get_info(&self) -> ServerConfig {
         // `Implementation` / `InitializeResult` are `#[non_exhaustive]`, so
@@ -811,6 +913,11 @@ impl ServerHandler for MemoryMcp {
         let instructions = match self.connect {
             Some(_) => format!("{MEMORY_INSTRUCTIONS} {}", crate::channel::INSTRUCTIONS),
             None => MEMORY_INSTRUCTIONS.to_string(),
+        };
+        #[cfg(feature = "hcp")]
+        let instructions = match self.hcp {
+            Some(_) => format!("{instructions} {HCP_INSTRUCTIONS}"),
+            None => instructions,
         };
         ServerConfig::new(capabilities)
             .with_server_info(server_info)
@@ -849,6 +956,11 @@ const MEMORY_INSTRUCTIONS: &str = "Durable memory for this user, stored in their
                  memory's one-line description, so write descriptions that say why a memory \
                  would be worth loading.";
 
+/// `context_query`'s instructions (feature `hcp`).
+#[cfg(feature = "hcp")]
+const HCP_INSTRUCTIONS: &str = "context_query asks the person's own context, kept by their Keyring app, a \
+                 question; it needs their approval on their phone first, and each result has a \"use until\" time.";
+
 /// A send refused before it was made, in the words the plan gives it.
 fn send_error_words(e: &crate::connect::mediator::SendError) -> String {
     use crate::connect::mediator::SendError;
@@ -883,8 +995,8 @@ mod tests {
     /// renamed changes what the model can do, without any other test failing.
     #[test]
     fn the_tool_router_exposes_exactly_the_memory_surface() {
-        let router = MemoryMcp::tool_router();
-        let expected = [
+        let router = MemoryMcp::full_tool_router();
+        let mut expected = vec![
             "memory_save",
             "memory_recall",
             "memory_get",
@@ -898,12 +1010,21 @@ mod tests {
             "reply",
             "inbox",
         ];
+        // The HCP Context Client's one tool, only in a build with the `hcp` feature.
+        if cfg!(feature = "hcp") {
+            expected.push("context_query");
+        } else {
+            assert!(
+                !router.has_route("context_query"),
+                "context_query without the hcp feature"
+            );
+        }
         let have: Vec<String> = router
             .list_all()
             .into_iter()
             .map(|t| t.name.to_string())
             .collect();
-        for name in expected {
+        for name in &expected {
             assert!(router.has_route(name), "missing tool {name}; have {have:?}");
         }
         assert_eq!(have.len(), expected.len(), "unexpected tool set: {have:?}");
@@ -1301,5 +1422,111 @@ mod tests {
         let err = mcp.memory_save(Parameters(at_limits)).await.unwrap_err();
         assert_ne!(err.code, ErrorCode::INVALID_PARAMS, "{err:?}");
         assert!(err.message.contains("vta-agent-memory setup"), "{err:?}");
+    }
+}
+
+/// `context_query` (feature `hcp`): its annotations, and what reaches the model whatever the HCP side answers.
+#[cfg(all(test, feature = "hcp"))]
+mod hcp_tests {
+    use super::*;
+    use crate::connect::hcp::plugin::{ContextQuery, ContextReply, ContextRequest};
+    use crate::hcp::results::{ModelEntry, ModelResult};
+
+    /// An HCP side that answers one fixed reply and treats `secret-token` as a held token.
+    struct Fixed(ContextReply);
+    impl ContextQuery for Fixed {
+        fn context_query(
+            &self,
+            _: ContextRequest,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ContextReply> + Send + '_>>
+        {
+            Box::pin(std::future::ready(self.0.clone()))
+        }
+        fn contains_token(&self, text: &str) -> bool {
+            text.contains("secret-token")
+        }
+    }
+
+    fn server(reply: Option<ContextReply>) -> MemoryMcp {
+        let mcp = MemoryMcp::new(Arc::new(LazyStore::new("/nonexistent/config.toml")));
+        match reply {
+            Some(r) => mcp.with_hcp(Arc::new(Fixed(r))),
+            None => mcp,
+        }
+    }
+
+    fn answered(text: &str) -> ContextReply {
+        ContextReply::Answered {
+            result: ModelResult {
+                is_error: false,
+                text: format!("From the person's context:\n- {text}"),
+                entries: vec![ModelEntry {
+                    text: Some(text.to_string()),
+                    categories: vec!["general_preferences".into()],
+                    use_until: "2026-11-30T13:00:00Z".into(),
+                }],
+                purpose: Some(
+                    "https://registry.trustoverip.org/dtg/purpose/task-execution/1".into(),
+                ),
+            },
+        }
+    }
+
+    async fn output(mcp: &MemoryMcp) -> String {
+        let r = mcp
+            .context_query_output(ContextQueryParams {
+                question: "Where do I like to sit?".into(),
+            })
+            .await
+            .unwrap();
+        serde_json::to_string(&r.content).unwrap()
+    }
+
+    #[test]
+    fn context_query_is_read_only_and_says_it_reaches_out() {
+        let tools = MemoryMcp::full_tool_router().list_all();
+        let t = tools.iter().find(|t| t.name == "context_query").unwrap();
+        let a = t.annotations.clone().unwrap();
+        assert_eq!(a.read_only_hint, Some(true));
+        assert_eq!(a.open_world_hint, Some(true));
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_fenced_as_data() {
+        let out = output(&server(Some(answered("Prefers a window seat")))).await;
+        assert!(out.contains("Prefers a window seat"), "{out}");
+        assert!(out.contains("answered"), "{out}");
+        let fence = crate::fence::Fence::new(crate::fence::Provenance::Context);
+        // The preamble is the fence's, whatever its nonce.
+        let preamble_start: String = fence.preamble().chars().take(20).collect();
+        assert!(out.contains(&preamble_start), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_reply_carrying_a_token_never_reaches_the_model() {
+        for reply in [
+            answered("my token is secret-token"),
+            ContextReply::NotApproved {
+                text: "secret-token".into(),
+            },
+        ] {
+            let out = output(&server(Some(reply))).await;
+            assert!(!out.contains("secret-token"), "{out}");
+            assert!(out.contains(crate::hcp::results::WITHHELD), "{out}");
+        }
+    }
+
+    #[tokio::test]
+    async fn without_an_hcp_side_it_says_so() {
+        let out = output(&server(None)).await;
+        assert!(out.contains("unavailable"), "{out}");
+    }
+
+    #[test]
+    fn the_instructions_name_context_query_only_with_an_hcp_side() {
+        let with = server(Some(answered("x"))).get_info().instructions.unwrap();
+        assert!(with.contains("context_query"), "{with}");
+        let without = server(None).get_info().instructions.unwrap();
+        assert!(!without.contains("context_query"), "{without}");
     }
 }

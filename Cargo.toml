@@ -29,8 +29,9 @@ harness = false
 # Off by default (agent-connect plan D43): with `hcp` off, this crate builds and behaves exactly as without it.
 [features]
 default = []
-# The HCP Context Client (agent-connect plan track B, step 7.27): the protocol core in `src/hcp/`.
-hcp = []
+# The HCP Context Client (agent-connect plan track B, steps 7.27 and 7.29): the protocol core in `src/hcp/`, the
+# owner CLI's `hcp` commands and the MCP `context_query` tool, with the dependencies only they use.
+hcp = ["dep:affinidi-messaging-sdk"]
 
 [dependencies]
 # The whole reason this repo is thin: `VtaClient`'s memory methods
@@ -95,6 +96,10 @@ url = "2"
 # The room writer keeps the DID client its host port starts with, so it names the type. Already in the graph
 # (vta-sdk's, at this version); its features come from there.
 affinidi-did-resolver-cache-sdk = { version = "0.9", default-features = false }
+# The HCP transport tells a lost connection from a refused send by the messaging SDK's error kind
+# (`connect/hcp/tsp.rs`). Feature `hcp` only. Already in the graph (vta-sdk's, at this version); its features come
+# from there.
+affinidi-messaging-sdk = { version = "0.51", default-features = false, optional = true }
 # A mention is matched by Keyring's own pattern (`\p{L}`, `\p{M}`, `\p{N}`, Unicode simple case folding), so the
 # plugin and the app agree on every text. Already in the graph, at this version.
 regex = "1"

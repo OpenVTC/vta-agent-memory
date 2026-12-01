@@ -5579,6 +5579,7 @@ name = "vta-agent-memory"
 version = "0.8.3"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
+ "affinidi-messaging-sdk",
  "anyhow",
  "base64 0.23.1",
  "chrono",

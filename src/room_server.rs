@@ -406,6 +406,8 @@ mod tests {
             "memory_save",
             "reply",
             "inbox",
+            // The HCP Context Client's tool (feature `hcp`): never in the room session, in either build (D56).
+            "context_query",
         ] {
             assert!(
                 !router.has_route(memory),
