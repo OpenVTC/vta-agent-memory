@@ -252,6 +252,14 @@ impl super::room_write::RoomVta for StoreVta {
     ) -> impl std::future::Future<Output = Result<(), vta_sdk::error::VtaError>> {
         super::room_write::RoomVta::check_members(self.0.client(), room_id, host_did, body)
     }
+    fn record_members(
+        &self,
+        room_id: &str,
+        host_did: &str,
+    ) -> impl std::future::Future<Output = Result<Option<Vec<String>>, vta_sdk::error::VtaError>>
+    {
+        super::room_write::RoomVta::record_members(self.0.client(), room_id, host_did)
+    }
 }
 
 /// The owner's `serve` loop for the rooms (plan D53, D56): every `interval`, while [`ReadGate`] says so, `link` connects
@@ -312,6 +320,25 @@ pub async fn run_rooms<V, H, L, Fut>(
                         ),
                         Err(e) => {
                             tracing::warn!(error = %e, "the room replies could not be written this time")
+                        }
+                    }
+                    // RM6: the agent's name record, with its delegation where the room lists it.
+                    match super::profile::write_pending(
+                        config_path,
+                        &l.vta,
+                        host,
+                        &l.key,
+                        Utc::now(),
+                    )
+                    .await
+                    {
+                        Ok(p) => tracing::debug!(
+                            settled = p.settled.len(),
+                            failed = p.failed.len(),
+                            "the agent's name records"
+                        ),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "the agent's name records could not be written this time")
                         }
                     }
                 }
