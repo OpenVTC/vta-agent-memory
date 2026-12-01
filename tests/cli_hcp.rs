@@ -754,3 +754,44 @@ async fn the_session_ends_offline_once_the_receive_loop_has_stopped() {
     let last: Value = serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap();
     assert_eq!(last["stopped"], "offline");
 }
+
+/// "Answers on" (B8): a permit kept for a grant that is revoked while it was asked is forgotten by the ask itself, even
+/// when it was kept after the notice's own forget had run.
+#[tokio::test]
+async fn an_answers_on_permit_kept_for_a_revoked_grant_is_forgotten_by_the_next_ask() {
+    use vta_agent_memory::connect::hcp::answers::{ANSWERS_OTHERS_ACTION, decide_at, record};
+    let s = setup();
+    let (paired, _) = pair(&s, Qr::None).await;
+    let grant = grant_id(&paired);
+    let notice = s.vta.send_notice(&grant, false).await;
+    assert!(notice.ack.is_some());
+    for _ in 0..100 {
+        if s.agent.is_revoked(&grant) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(s.agent.is_revoked(&grant));
+    // A query answer that raced the notice keeps its permit after the notice's forget.
+    let d: vta_agent_memory::hcp::wire::Directive = serde_json::from_value(json!({
+        "directiveId": "urn:uuid:answers", "action": ANSWERS_OTHERS_ACTION, "effect": "permit",
+        "text": "You may answer other people in rooms you've been added to.", "setBy": "person",
+        "createdAt": "2026-11-30T11:00:00Z"
+    }))
+    .unwrap();
+    let later = start() + chrono::Duration::hours(1);
+    record(&s.paths.answers, &[d], &grant, Some(later)).unwrap();
+    assert!(decide_at(&s.paths.answers, false, start()));
+    cli_hcp::ask(
+        &s.agent,
+        &grant,
+        "Where do I like to sit?",
+        PURPOSE,
+        &s.paths,
+    )
+    .await;
+    assert!(
+        !decide_at(&s.paths.answers, true, start()),
+        "the permit went with its grant"
+    );
+}

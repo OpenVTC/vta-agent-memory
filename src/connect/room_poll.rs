@@ -115,6 +115,9 @@ pub async fn poll_rooms_once(
     };
     let paths = Paths::beside(config_path);
     let settings = super::settings::Settings::load(&paths.settings);
+    // Read once per pass, as the settings are: "Answers other people" with, under `hcp`, "Answers on" (B8).
+    let answers_others =
+        super::settings::answers_others_from(&paths.settings, settings.answers_others);
     let reader = Reader {
         agent_did,
         owner_persona_did: &introduction.owner_persona_did,
@@ -169,7 +172,7 @@ pub async fn poll_rooms_once(
                     // Plan §3.13: with "Answers other people" on, the mention goes to the room session as a third
                     // party's request; off (the default), it reaches no session and gets the fixed reply.
                     let mut delivered = false;
-                    if settings.answers_others {
+                    if answers_others {
                         if let Err(e) = super::inbox::keep_other_room_mention(
                             config_path,
                             &room.room_id,

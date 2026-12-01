@@ -69,6 +69,8 @@ pub struct HcpEvent {
 pub struct HcpPaths {
     pub events: PathBuf,
     pub cursor: PathBuf,
+    /// What `serve` has seen of "Answers on" ([`super::answers`]).
+    pub answers: PathBuf,
 }
 
 impl HcpPaths {
@@ -76,6 +78,7 @@ impl HcpPaths {
         Self {
             events: config_path.with_file_name("hcp-events.jsonl"),
             cursor: config_path.with_file_name("hcp-events.cursor"),
+            answers: super::answers::path_beside(config_path),
         }
     }
 }

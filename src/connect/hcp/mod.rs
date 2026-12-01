@@ -7,7 +7,9 @@
 //! - [`events`]: the `hcp-events.jsonl` file other processes read, and L1's notice log over it.
 //! - [`directives`]: the host's directive hook: the person's directives applied in code, never shown (P7).
 //! - [`plugin`]: what the MCP tool `context_query` does, and its one-owner front-end for `serve` (P7).
+//! - [`answers`]: "Answers on" as the room hook applies it (B8).
 
+pub mod answers;
 pub mod directives;
 pub mod events;
 pub mod identity;

@@ -387,7 +387,7 @@ pub const ROOM_MENTION_OTHER: &str = "room-mention-other";
 /// Whether a room-inbox line may be shown to the room session now: an owner's mention always, another member's only
 /// while "Answers other people" is on in `settings_path`. A setting file that cannot be read is off.
 pub fn room_line_shown(event: &Event, settings_path: &Path) -> bool {
-    event.kind != ROOM_MENTION_OTHER || Settings::load(settings_path).answers_others
+    event.kind != ROOM_MENTION_OTHER || super::settings::answers_others(settings_path)
 }
 
 /// Keep another member's mention of this agent as the next room-inbox line (plan §3.13, "Answers other people" on),

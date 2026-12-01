@@ -304,7 +304,19 @@ pub async fn ask<T: HcpTransport>(
                     Err(e) => break failed(e, purpose),
                 }
             }
-            Ok(outcome) => break model_view(agent, &outcome),
+            Ok(outcome) => {
+                // "Answers on" (B8): kept for the room hook, in code; never part of the model's view.
+                let until = agent
+                    .grant(grant_id)
+                    .and_then(|g| crate::hcp::wallet::ends_at(&g.grant));
+                crate::connect::hcp::answers::record_outcome(
+                    &paths.answers,
+                    &outcome,
+                    grant_id,
+                    until,
+                );
+                break model_view(agent, &outcome);
+            }
             Err(AgentError::Exchange(ExchangeError::Timeout)) if !retried => {
                 retried = true;
                 tracing::info!("HCP: no answer in time; asking once more");
@@ -312,6 +324,11 @@ pub async fn ask<T: HcpTransport>(
             Err(e) => break failed(e, purpose),
         }
     };
+    // Revoked while it was asked: a permit this answer brought must not outlive the grant (the notice's own forget may
+    // have run before it was kept).
+    if agent.is_revoked(grant_id) {
+        crate::connect::hcp::answers::forget_permit(&paths.answers, Some(grant_id));
+    }
     let result = guard(result, |t| agent.contains_token(t));
     note(
         paths,
@@ -549,6 +566,8 @@ pub mod owner {
             }
             self.serving.abort();
             self.transport.close().await;
+            // The grant goes with this session, and so does any "Answers on" permit it brought (B8).
+            crate::connect::hcp::answers::forget_permit(&self.paths.answers, None);
         }
     }
 
@@ -701,11 +720,14 @@ pub mod owner {
     ) -> (Arc<Agent<T>>, tokio::sync::watch::Receiver<Vec<String>>) {
         let (tx, rx) = tokio::sync::watch::channel(Vec::new());
         let consent_paths = paths.clone();
+        let answers_path = paths.answers.clone();
         let log: Arc<dyn NoticeLog> = Arc::new(FileNoticeLog::new(paths.clone()));
         let agent = Agent::new(key, vta_did, transport, resolver, clock, config)
             .with_notice_log(log)
             // The `revoked` line is the notice log's record, written before this runs.
             .on_revoked(move |n| {
+                // A permit counts only while its grant is held (B8).
+                crate::connect::hcp::answers::forget_permit(&answers_path, Some(&n.grant_id));
                 tx.send_modify(|ids| ids.push(n.grant_id.clone()));
             })
             .on_consent_granted(move |n| {

@@ -752,6 +752,11 @@ async fn serve(config_path: &std::path::Path) -> anyhow::Result<()> {
     #[cfg(feature = "hcp")]
     {
         mcp = mcp.with_hcp(hcp.clone());
+        // No grant is held yet, so no "Answers on" permit counts (B8); a deny stays.
+        vta_agent_memory::connect::hcp::answers::forget_permit(
+            &vta_agent_memory::connect::hcp::answers::path_beside(config_path),
+            None,
+        );
     }
     if paired.is_some() {
         mcp = mcp.with_connect(Arc::new(vta_agent_memory::server::ConnectSide {

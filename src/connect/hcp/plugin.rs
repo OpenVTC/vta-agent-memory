@@ -278,11 +278,13 @@ impl<T: HcpTransport + 'static> HcpSession<T> {
         // Revoked while it was asked: say that, not "no access".
         if self.was_revoked(&grant_id) {
             state.grant_id = None;
+            super::answers::forget_permit(&self.paths.answers, Some(&grant_id));
             return revoked();
         }
         // A grant the agent no longer holds (ended, refused token): the next call asks again.
         if self.agent.grant(&grant_id).is_none() {
             state.grant_id = None;
+            super::answers::forget_permit(&self.paths.answers, Some(&grant_id));
         }
         ContextReply::Answered { result }
     }
