@@ -157,14 +157,9 @@ async fn query_code(
     )
     .unwrap();
     let signed = sign(doc, key).await.unwrap();
-    let reply = exchange(
-        &**agent.transport(),
-        agent.correlator(),
-        &signed,
-        Duration::from_secs(10),
-    )
-    .await
-    .unwrap();
+    let reply = exchange(&**agent.transport(), &signed, Duration::from_secs(10))
+        .await
+        .unwrap();
     assert_eq!(reply.doc.type_uri, uris::TRUST_TASK_ERROR);
     reply.doc.payload["code"].as_str().unwrap().to_string()
 }
@@ -344,14 +339,9 @@ async fn the_fake_answers_a_request_with_no_thread_id_on_its_id() {
     )
     .unwrap();
     let signed = sign(doc, &s.key).await.unwrap();
-    let reply = exchange(
-        &**s.agent.transport(),
-        s.agent.correlator(),
-        &signed,
-        Duration::from_secs(10),
-    )
-    .await
-    .unwrap();
+    let reply = exchange(&**s.agent.transport(), &signed, Duration::from_secs(10))
+        .await
+        .unwrap();
     assert_eq!(reply.doc.thread_id.as_deref(), Some(signed.doc.id.as_str()));
 }
 
@@ -1372,36 +1362,95 @@ fn sent_at(s: &Setup) -> Vec<i64> {
         .collect()
 }
 
-#[tokio::test]
-async fn a_replayed_answer_and_an_unsigned_pipeline_error_on_the_thread_during_a_hold_do_not_end_it_the_real_reply_does()
- {
-    let s = setup();
-    let (outcome, holds) = request(&s, |h, vta, _| {
-        match h.attempt {
-            // Before the second submission's next step: the first next step again, and a forged error.
-            1 => vta.inject(&[&[Inject::ReplayLast, Inject::UnsignedError]]),
-            // Before the grant: the same again.
-            2 => {
-                vta.approve(&h.thread_id);
-                vta.inject(&[&[Inject::ReplayLast, Inject::UnsignedError]]);
-            }
-            _ => {}
-        }
-    })
-    .await;
-    match outcome {
-        Ok(GrantOutcome::Granted(g)) => assert_eq!(g.token_count, 1),
-        other => panic!("expected the grant, got {other:?}"),
+/// Waits until the fake has answered `n` requests in all and the pump has had time to read (and drop) what followed.
+async fn settle_after(s: &Setup, n: usize) {
+    while s.vta.received().len() < n {
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    // The replay did not count as the second hold's answer: the second hold is the fake's own next step.
-    assert_eq!(holds.lock().unwrap().len(), 2);
-    assert_eq!(sent_at(&s), [0, 5, 10]);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+/// The SDK hands a request one reply (vta-sdk 0.98, VTI #2906): the first document on its thread. A forged, a
+/// replayed or an unsigned pipeline-error document arriving first ends the exchange — refused, or that error —
+/// and nothing from it is used: not it, and not the real answer that follows it (no longer this request's; the
+/// pump drops it). Asking again (a new request) then gets the real answer.
+#[tokio::test]
+async fn a_forged_replayed_or_unsigned_error_document_first_on_the_thread_ends_the_exchange_uses_nothing_and_a_retry_succeeds()
+ {
+    use vta_agent_memory::hcp::reply::ReplyError;
+    for first in [Inject::Forged, Inject::ReplayLast, Inject::UnsignedError] {
+        let s = setup();
+        let thread = s.agent.open_grant(&ask()).unwrap().thread_id;
+        // The first submission is held: the hold's next step is the thread's last answer (what a replay re-sends).
+        assert!(
+            matches!(
+                s.agent.resubmit(&thread).await,
+                Ok(GrantOutcome::Held { .. })
+            ),
+            "{first:?}"
+        );
+        s.vta.approve(&thread);
+        s.vta.inject(&[&[first]]);
+        let outcome = s.agent.resubmit(&thread).await;
+        match first {
+            Inject::Forged => assert!(
+                matches!(outcome, Err(AgentError::Reply(ReplyError::Proof(_)))),
+                "{outcome:?}"
+            ),
+            Inject::ReplayLast => assert!(
+                matches!(outcome, Err(AgentError::Reply(ReplyError::Replayed { .. }))),
+                "{outcome:?}"
+            ),
+            Inject::UnsignedError => assert!(
+                matches!(&outcome, Ok(GrantOutcome::Refused { code, .. }) if code == "proofInvalid"),
+                "{outcome:?}"
+            ),
+            Inject::Drop => unreachable!(),
+        }
+        // The fake granted, and its real answer (a token in it) followed the first document; neither was used.
+        settle_after(&s, 2).await;
+        assert_eq!(s.vta.grants().len(), 1, "{first:?}: the fake granted");
+        assert!(
+            s.agent.grants().is_empty(),
+            "{first:?}: no grant, no token stored"
+        );
+        // Asking again gets the real answer: the grant, with the one token this answer carries.
+        let granted = match s.agent.resubmit(&thread).await {
+            Ok(GrantOutcome::Granted(g)) => g,
+            other => panic!("{first:?}: expected the grant on the retry, got {other:?}"),
+        };
+        assert_eq!(granted.token_count, 1, "{first:?}");
+        assert_eq!(s.agent.grants().len(), 1);
+
+        // A query: the first document on its thread is forged or an unsigned error (a query's thread is new, so
+        // there is nothing to replay). Nothing disclosed is kept; asking again gets the answer.
+        if first != Inject::ReplayLast {
+            s.vta.inject(&[&[first]]);
+            let before = s.vta.received().len();
+            let outcome = s.agent.query(&granted.grant_id, &input()).await;
+            match first {
+                Inject::Forged => assert!(
+                    matches!(outcome, Err(AgentError::Reply(ReplyError::Proof(_)))),
+                    "{outcome:?}"
+                ),
+                _ => assert!(
+                    matches!(&outcome, Ok(QueryOutcome::Refused { code, grant_forgotten: false, .. }) if code == "proofInvalid"),
+                    "{outcome:?}"
+                ),
+            }
+            settle_after(&s, before + 1).await;
+            let view = s.agent.grant(&granted.grant_id).expect("the grant is kept");
+            assert!(view.copies.is_empty(), "{first:?}: nothing disclosed kept");
+            let entries = entries_of(s.agent.query(&granted.grant_id, &input()).await.unwrap());
+            assert!(!entries.entries.is_empty(), "{first:?}");
+            assert!(!s.agent.grant(&granted.grant_id).unwrap().copies.is_empty());
+        }
+    }
 }
 
 #[tokio::test]
-async fn an_unsigned_pipeline_error_alone_is_the_answer_only_once_no_signed_reply_came_by_the_deadline()
- {
-    let reply_timeout = Duration::from_millis(300);
+async fn an_unsigned_pipeline_error_first_on_the_thread_is_the_answer_at_once() {
+    let reply_timeout = Duration::from_secs(5);
     let s = setup_with(AgentConfig {
         reply_timeout,
         ..AgentConfig::default()
@@ -1414,8 +1463,8 @@ async fn an_unsigned_pipeline_error_alone_is_the_answer_only_once_no_signed_repl
         "{outcome:?}"
     );
     assert!(
-        began.elapsed() >= reply_timeout,
-        "it waited for a signed reply"
+        began.elapsed() < reply_timeout,
+        "it did not wait for a signed reply"
     );
 }
 
@@ -1528,7 +1577,7 @@ async fn a_request_in_flight_fails_as_gone_at_once_when_the_transport_goes() {
         matches!(outcome, Err(AgentError::Exchange(ExchangeError::Gone(_)))),
         "{outcome:?}"
     );
-    assert_eq!(s.agent.correlator().waiting(), 0);
+    assert_eq!(s.agent.requests_in_flight(), 0);
     assert!(matches!(
         s.agent.query(&g.grant_id, &input()).await,
         Err(AgentError::Exchange(ExchangeError::Gone(_)))

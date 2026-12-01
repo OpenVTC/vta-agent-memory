@@ -112,14 +112,9 @@ pub async fn raw(
     )
     .unwrap();
     let signed = sign(doc, key).await.unwrap();
-    let reply = exchange(
-        &**agent.transport(),
-        agent.correlator(),
-        &signed,
-        Duration::from_secs(10),
-    )
-    .await
-    .unwrap();
+    let reply = exchange(&**agent.transport(), &signed, Duration::from_secs(10))
+        .await
+        .unwrap();
     (reply.doc.type_uri, reply.doc.payload)
 }
 

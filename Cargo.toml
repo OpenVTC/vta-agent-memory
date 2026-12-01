@@ -38,7 +38,7 @@ hcp = ["dep:affinidi-messaging-sdk"]
 # already drive `vta/memory/*` through the generic Trust-Task dispatcher, which
 # picks TSP > DIDComm > REST from what both DID documents advertise. Nothing
 # here is transport-aware.
-vta-sdk = { version = "0.95", features = [
+vta-sdk = { version = "0.98", features = [
   "client",
   "session",
   "didcomm",
@@ -58,7 +58,7 @@ vta-sdk = { version = "0.95", features = [
 # The ephemeral did:key -> ACL grant -> auto-rotate-on-first-connect flow that
 # the mediator, PNM and did-hosting already share. `onboarding` pulls only
 # vta-sdk's session machinery, which is already here.
-vti-secrets = { version = "0.44", default-features = false, features = ["onboarding"] }
+vti-secrets = { version = "0.47", default-features = false, features = ["onboarding"] }
 
 rmcp = { version = "3", features = ["server", "transport-io", "macros", "schemars"] }
 schemars = "1"
@@ -96,10 +96,10 @@ url = "2"
 # The room writer keeps the DID client its host port starts with, so it names the type. Already in the graph
 # (vta-sdk's, at this version); its features come from there.
 affinidi-did-resolver-cache-sdk = { version = "0.9", default-features = false }
-# The HCP transport tells a lost connection from a refused send by the messaging SDK's error kind
-# (`connect/hcp/tsp.rs`). Feature `hcp` only. Already in the graph (vta-sdk's, at this version); its features come
+# The HCP transport tells a lost connection from a refused plain send (an acknowledgement; a request's errors come
+# back from vta-sdk as text) by the messaging SDK's error kind (`connect/hcp/tsp.rs`). Feature `hcp` only. Already in the graph (vta-sdk's, at this version); its features come
 # from there.
-affinidi-messaging-sdk = { version = "0.51", default-features = false, optional = true }
+affinidi-messaging-sdk = { version = "0.52", default-features = false, optional = true }
 # A mention is matched by Keyring's own pattern (`\p{L}`, `\p{M}`, `\p{N}`, Unicode simple case folding), so the
 # plugin and the app agree on every text. Already in the graph, at this version.
 regex = "1"
@@ -114,7 +114,7 @@ rqrr = "0.9"
 # `test-loopback` answers the Trust-Task surface in-process, so the integration
 # tests exercise the real payloads `memory_{put,list,delete}` build without a
 # VTA, a mediator, or a socket. Additive and zero-cost outside tests.
-vta-sdk = { version = "0.95", features = ["test-loopback"] }
+vta-sdk = { version = "0.98", features = ["test-loopback"] }
 # Property tests for the fence sanitizer (`fence.rs`): "no output ever contains
 # a delimiter shape" is easier to state as a property than to enumerate.
 proptest = { version = "1", default-features = false, features = ["std"] }
@@ -123,4 +123,4 @@ ed25519-dalek = "3"
 multibase = "0.9"
 # Validates the vendored HCP golden documents against their Trust Task bundles (`tests/hcp_golden.rs`). Already in
 # the graph, at this version; no default features, so no network or file resolver: every bundle is self-contained.
-jsonschema = { version = "0.61", default-features = false }
+jsonschema = { version = "0.63", default-features = false }

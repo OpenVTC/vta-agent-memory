@@ -393,9 +393,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-sdk"
-version = "0.51.0"
+version = "0.52.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "58637d2756c3b55a089f375166e41d514e8112ccd04a151e4be4383e3cd5341a"
+checksum = "17ff136b65e58ded83eb2a68bedebf26aec72b29587d3464a8ee5d179506bbfd"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-authentication",
@@ -576,9 +576,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-tdk"
-version = "0.50.0"
+version = "0.51.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "81d0feaea763f2f3e5046c66fd7aeb3e699d569356d55e047d9f4f8f216274d3"
+checksum = "2e495593f7e932e05098d7babb430837e0dbdeb714e428a19a6b20928ad616ab"
 dependencies = [
  "affinidi-crypto",
  "affinidi-data-integrity",
@@ -2947,9 +2947,9 @@ dependencies = [
 
 [[package]]
 name = "jsonschema"
-version = "0.61.2"
+version = "0.63.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e37f27df77c7887edbc5f5a59ecd8e5ec4a669319266ec1b61068667a603183"
+checksum = "b0802aebc749a4ef12e76aee083622b100249be0dc6d2103d84bbb2f7936a1ae"
 dependencies = [
  "ahash",
  "bytecount",
@@ -2975,18 +2975,18 @@ dependencies = [
 
 [[package]]
 name = "jsonschema-regex"
-version = "0.61.2"
+version = "0.63.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e41151614b6c927e21982be8bef5a26741ae5a0ae6a781eedee2aa930a980e6"
+checksum = "ba1527289dfcb1400df61b5c591218e8e30031376671f611faecb5b9a1ff4987"
 dependencies = [
  "regex-syntax",
 ]
 
 [[package]]
 name = "jsonschema-value"
-version = "0.61.2"
+version = "0.63.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1515b9a91134ef67d7bac95c2d76fbc7e383c4c55ee544204ceec8088f881fef"
+checksum = "a95285ab129d630f01cf2f1345c28662116340fac1a35eb0795e5dbbf0ef990d"
 dependencies = [
  "ahash",
  "bytecount",
@@ -3964,9 +3964,9 @@ dependencies = [
 
 [[package]]
 name = "referencing"
-version = "0.61.2"
+version = "0.63.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a028057ef852c58a42d75e09da87b5e733f4030f4c7411728955e4f87203a577"
+checksum = "858eb92e3a3c1d120695a04d5c6e8861915ee4394b8f77c90adbf686d6ddbf6e"
 dependencies = [
  "ahash",
  "fluent-uri",
@@ -5252,9 +5252,9 @@ dependencies = [
 
 [[package]]
 name = "trust-tasks-build"
-version = "0.2.2"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d31e8f5435cbb3c2a90c7032c1fb89a20260901213883a97b0617859c11fb849"
+checksum = "0b164ec06bc08b6e4d79b8fd5f4edef8f3a14b29ab5cdbc0d0d9e83989bbde6e"
 dependencies = [
  "anyhow",
  "heck",
@@ -5272,9 +5272,9 @@ dependencies = [
 
 [[package]]
 name = "trust-tasks-capability-client"
-version = "0.41.2"
+version = "0.43.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4596ddd71a217946c169267ec9358987b33a6605c79a69bb63eefe809abeddcd"
+checksum = "1fe32fce744388b5d6a29351100e6ae897f96fe0419010a8e561c5687edfd342"
 dependencies = [
  "chrono",
  "serde",
@@ -5286,9 +5286,9 @@ dependencies = [
 
 [[package]]
 name = "trust-tasks-proof"
-version = "0.41.2"
+version = "0.43.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c19acc5b60962d3a716ba0362ca1c913f1bc028e019c18b89d58b4d6cfa64c9"
+checksum = "1b31bcb4c1c97ca453e4de1d3572a119e9d6c647d20a082c6b30b988e50ea1a5"
 dependencies = [
  "affinidi-crypto",
  "affinidi-data-integrity",
@@ -5306,9 +5306,9 @@ dependencies = [
 
 [[package]]
 name = "trust-tasks-rs"
-version = "0.41.2"
+version = "0.43.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7dd49aefd1ac544e2db3912c448034b8592a53736d5b164bd2154624d5f84548"
+checksum = "cf74a40c7f7110f03995752765fb156ff5d63942a66f3600a91799ee930c2b43"
 dependencies = [
  "async-trait",
  "chrono",
@@ -5322,9 +5322,9 @@ dependencies = [
 
 [[package]]
 name = "trust-tasks-tsp"
-version = "0.41.2"
+version = "0.43.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9eafc01a5e98d129d3e1d1cd614d1e539a35e22767a1fed367b542cd6b54182f"
+checksum = "c1b8557a9a01550041aba7bd2056277b138e9b64881f4394f5b8dbf805ea4a05"
 dependencies = [
  "affinidi-tsp",
  "chrono",
@@ -5612,9 +5612,9 @@ dependencies = [
 
 [[package]]
 name = "vta-sdk"
-version = "0.95.0"
+version = "0.98.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ecc4e68f4eba8b693fadf0339ce27562d95adcc91829ffc67fb885519461c538"
+checksum = "33a40a91fffb90dd0520dbb2c40ec7aaa4eb956f6c028adcf7719f0f6504f010"
 dependencies = [
  "affinidi-crypto",
  "affinidi-data-integrity",
@@ -5681,9 +5681,9 @@ dependencies = [
 
 [[package]]
 name = "vti-common"
-version = "0.71.0"
+version = "0.74.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98f596af410857a7dcba06a7330236e32b6e17206c1280040a02fe40aaf558f4"
+checksum = "72d0f60cc6ec37d781fce7a92b0026fbd562173aa84c2d1d67046e91ab57da9b"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
  "affinidi-messaging-core",
@@ -5725,9 +5725,9 @@ dependencies = [
 
 [[package]]
 name = "vti-secrets"
-version = "0.44.0"
+version = "0.47.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0000d83af709843695e731554451fe474f1c207e4e457a4b5a3960ead116930f"
+checksum = "46bd643dc207f93eb8ee4903be49ad2867d8750b08e597592e69793f957fc427"
 dependencies = [
  "aes-gcm",
  "argon2 0.6.0",
@@ -5747,12 +5747,13 @@ dependencies = [
 
 [[package]]
 name = "vti-specs"
-version = "0.18.0"
+version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f841b0deddf1d44fd8009926b910754ee6bd698e2dc044ecd01289aafbc4de9e"
+checksum = "4f8e4f1bec00e9f1862ce52f6c077a5f5ac2f095a04d17a13822e9533efa7c6d"
 dependencies = [
  "trust-tasks-rs",
  "vti-specs-core",
+ "vti-specs-hcp",
  "vti-specs-rooms",
  "vti-specs-vta",
  "vti-specs-vtc",
@@ -5761,9 +5762,19 @@ dependencies = [
 
 [[package]]
 name = "vti-specs-core"
-version = "0.7.1"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac30280fbe07ba52168efff5333a0569cd5e35e0ce2ee586148a5cf8ddd7465e"
+checksum = "0a5167b6aff299b9cc98341e0329b4dea155945775f05ea6c6443862802a1460"
+dependencies = [
+ "trust-tasks-build",
+ "trust-tasks-rs",
+]
+
+[[package]]
+name = "vti-specs-hcp"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4204285fec29d5f93d80a86aa570aaf13b8e5008dd6aae2660d259dee2908b3"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
@@ -5771,9 +5782,9 @@ dependencies = [
 
 [[package]]
 name = "vti-specs-rooms"
-version = "0.11.1"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d23dc0fc9a551a82928008ca52d74a872181089bc9a10019ff9241640fb8429a"
+checksum = "283ca96fab00e05f75592bb182b6cc6d1b50225b5f38ec7817988a0db245e417"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
@@ -5781,9 +5792,9 @@ dependencies = [
 
 [[package]]
 name = "vti-specs-vta"
-version = "0.12.1"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5faf57c1a367618985662e99adaccde43fc954598d250f5fb64e0a5a818ac01d"
+checksum = "440bb72a3c75401c76ecf8e4f182002c172b7850b7aa812f7688ff9ddb402ee5"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
@@ -5791,9 +5802,9 @@ dependencies = [
 
 [[package]]
 name = "vti-specs-vtc"
-version = "0.9.0"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c210b948b2668bbcf3809245d439303a4462c3087209c0c81cb85aa04d8b67c"
+checksum = "e34acf9ac09db66db490d00810ac5ad59db9e67667b5abdc91a168d8fcadfd63"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
@@ -5801,9 +5812,9 @@ dependencies = [
 
 [[package]]
 name = "vti-specs-vtn"
-version = "0.4.1"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d03d98520b19cf9f19c1314deb57489172f70206936afca9652e39152c3cd731"
+checksum = "a86a34751a5df9317dfe96ae06ac55057ae238d7b49c6fc0b7eaecebc410c23e"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",

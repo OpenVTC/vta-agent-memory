@@ -166,6 +166,9 @@ pub enum Inject {
     /// Before the answer, send an unsigned `trust-task-error` `proofInvalid` on the thread, claiming the VTA as its
     /// issuer: anyone could send it.
     UnsignedError,
+    /// Before the answer, send a forgery of it: the answer under a new id with its payload changed, the VTA's proof
+    /// left as it was (so it no longer verifies). It carries whatever the answer carries, a token included.
+    Forged,
     /// Do not send the answer (it is still computed: an approved grant still mints its token).
     Drop,
 }
@@ -628,6 +631,13 @@ impl FakeVta {
                                 ))
                                 .expect("JSON"),
                             ),
+                            Inject::Forged => {
+                                let mut forged: Value =
+                                    serde_json::from_str(&reply).expect("JSON");
+                                forged["id"] = json!(document::new_id().expect("an id"));
+                                forged["payload"]["forged"] = json!(true);
+                                Some(serde_json::to_string(&forged).expect("JSON"))
+                            }
                             Inject::Drop => None,
                         };
                         if let Some(extra) = extra

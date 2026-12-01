@@ -1,29 +1,37 @@
 //! The agent: one HCP identity talking to one provider (the person's VTA) over one transport.
 //!
-//! It holds what every exchange needs — the agent's signing key, the provider's DID, the transport and the
-//! [`Correlator`] over it, the clock, and the [`ReplyChecker`] — and the state the protocol keeps between exchanges:
+//! It holds what every exchange needs — the agent's signing key, the provider's DID, the transport, the clock, and
+//! the [`ReplyChecker`] — and the state the protocol keeps between exchanges:
 //! each grant request's payload by thread (a resubmission must carry the same payload), and the grants a revocation
 //! notice has named, and the [`Wallet`] of grants and tokens. The operations live beside it: [`super::grant`],
 //! [`super::query`], [`super::notice`].
 //!
-//! Something must run [`Agent::serve`] (or [`Agent::pump`]) while the agent exchanges documents: it reads the
-//! transport, hands each reply to the request waiting for it, and (`serve`) handles each notice. When the transport
-//! is gone, both close the [`Correlator`]: every request in flight fails at once as gone, and so does every later
-//! one. An agent is bound to its transport for life; after a transport failure the host builds a new agent.
+//! **Matching a reply to its request is the SDK's** (vta-sdk 0.98, VTI #2906): [`HcpTransport::request`] hands back
+//! the first document on the request's thread (its `threadId`, else its `id`). The agent keeps no thread registry;
+//! it only refuses a second request on a thread that already has one in flight ([`ExchangeError::Busy`]), since the
+//! SDK keys its waiters on the thread and a second would take the first one's reply.
 //!
-//! **A reply is the first document on the request's thread that passes every check** ([`ReplyChecker::check`]),
-//! not the first to arrive. A candidate that fails (a replay, a re-delivered earlier answer, a forgery) is logged
-//! and discarded, and the wait goes on until [`AgentConfig::reply_timeout`]. One exception: an **unsigned**
-//! pipeline `trust-task-error` passes the checks (the receiving pipeline sends those without a proof), but anyone
-//! could have sent it, claiming to be the provider. It must not pre-empt a signed answer, so it is kept and returned
-//! only if no signed reply arrives by the deadline. The cost: a genuine pipeline error surfaces after the reply
-//! timeout rather than at once.
+//! Something should run [`Agent::serve`] (or [`Agent::pump`]) beside the exchanges: it reads what no request took
+//! (pushes; stale and late replies, which it drops) and (`serve`) handles each notice. A request reads the transport
+//! itself, so it is answered with or without the pump. When the transport is gone, a request in flight fails as
+//! gone, and so does every later one. An agent is bound to its transport for life; after a transport failure the
+//! host builds a new agent.
+//!
+//! **One reply per request, checked once.** The reply the SDK hands back is checked ([`ReplyChecker::check`]); if
+//! it fails (a replay, a re-delivered earlier answer, a forgery), the exchange ends there as a refusal
+//! ([`AgentError::Reply`]), and nothing from it is used: a later document on the thread, the real answer included,
+//! is not this request's any more and the pump drops it. The caller asks again (a new request) to recover. An
+//! **unsigned** pipeline `trust-task-error` passes the checks (the receiving pipeline sends those without a proof)
+//! and is the exchange's answer, though anyone could have sent it claiming to be the provider: it can only ever end
+//! an exchange as an error, never grant or disclose anything, and asking again recovers from a forged one. A push
+//! (a revocation notice) on the request's thread is never a reply: it is handled as a push, and the exchange ends
+//! without one ([`AgentError::Protocol`]).
 //!
 //! **Housekeeping is the host's.** [`Agent::purge_expired`] drops expired copies, ended grants, and old revocation
 //! tombstones and grant threads. [`Agent::query`] runs it before each query; a host that keeps an agent idle for long
 //! should call it on a timer too.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -34,7 +42,7 @@ use vta_sdk::trust_task_proof::TrustTaskVmResolver;
 use vta_sdk::trust_task_sign::HolderKey;
 
 use super::clock::Clock;
-use super::correlate::{self, Correlator, ExchangeError, Received};
+use super::correlate::{self, ExchangeError, Received};
 use super::document::{self, DocumentError};
 use super::notice::{MemNoticeLog, NoticeLog, OnConsentGranted, OnRevoked, SeenConsents};
 use super::reply::{DEFAULT_CLOCK_SKEW, ReplyChecker, ReplyError};
@@ -80,9 +88,9 @@ impl Default for AgentConfig {
 pub enum AgentError {
     /// Building or signing our document failed.
     Document(DocumentError),
-    /// No reply: the transport is gone, the wait timed out, or the thread is busy.
+    /// No reply: the transport is gone, the wait timed out, the thread is busy, or the request failed.
     Exchange(ExchangeError),
-    /// The reply failed its checks and was not used.
+    /// The reply failed its checks and was not used: the exchange ended there, refused.
     Reply(ReplyError),
     /// The reply passed its checks but is not one this agent can act on.
     Protocol(String),
@@ -133,7 +141,8 @@ impl From<ReplyError> for AgentError {
 pub struct Agent<T> {
     pub(crate) key: HolderKey,
     pub(crate) transport: Arc<T>,
-    pub(crate) correlator: Correlator,
+    /// The threads a request is in flight on: one at a time on each.
+    pub(crate) in_flight: Arc<Mutex<HashSet<String>>>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) checker: ReplyChecker,
     pub(crate) config: AgentConfig,
@@ -176,7 +185,7 @@ impl<T: HcpTransport> Agent<T> {
         Self {
             key,
             transport,
-            correlator: Correlator::new(),
+            in_flight: Arc::default(),
             clock,
             checker,
             config,
@@ -230,10 +239,9 @@ impl<T: HcpTransport> Agent<T> {
     /// Reads the transport until it is gone, as [`Agent::pump`], and handles each push with [`Agent::on_push`].
     ///
     /// The pump's push handler cannot await, so pushes go through a channel (at most [`MAX_QUEUED_PUSHES`]; one
-    /// more is dropped and logged) to a loop beside it that handles them in order of arrival. The pump keeps routing
-    /// replies meanwhile, so a request in flight is answered while a notice is handled. Once the transport is gone,
-    /// the correlator is closed (requests in flight fail as gone), and the pushes already read are still handled
-    /// before this returns.
+    /// more is dropped and logged) to a loop beside it that handles them in order of arrival. A request in flight
+    /// reads its own reply meanwhile, so it is answered while a notice is handled. Once the transport is gone, the
+    /// pushes already read are still handled before this returns.
     pub async fn serve(&self, idle: Duration) -> TransportError {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Received>(MAX_QUEUED_PUSHES);
         let pending = &self.pushes_pending;
@@ -261,25 +269,22 @@ impl<T: HcpTransport> Agent<T> {
         gone
     }
 
-    /// Reads the transport until it is gone, handing replies to their requests and pushes to `on_push`
-    /// ([`correlate::pump`]). Then closes the correlator: every request in flight, and every later one, fails as
-    /// gone at once rather than at its reply timeout.
+    /// Reads what no request took until the transport is gone, handing pushes to `on_push` and dropping the rest
+    /// ([`correlate::pump`]). Requests in flight fail on their own once the transport is gone.
     pub async fn pump<F>(&self, idle: Duration, on_push: F) -> TransportError
     where
         F: FnMut(Received) + Send,
     {
-        let gone = correlate::pump(&*self.transport, &self.correlator, idle, on_push).await;
-        self.correlator.close(gone.message());
-        gone
+        correlate::pump(&*self.transport, idle, on_push).await
     }
 
-    /// Sends a request of `type_uri` carrying `payload` on `thread` and returns its reply: the first document on
-    /// the thread that passes every check ([`ReplyChecker::check`]); see the module docs, which also say when an
-    /// unsigned pipeline error is returned. With no `thread`, the request starts its own: it carries no `threadId`,
-    /// and the reply must thread on its `id`.
+    /// Sends a request of `type_uri` carrying `payload` on `thread` and returns its reply: the one document the
+    /// transport matched to it ([`HcpTransport::request`]), once it passes every check ([`ReplyChecker::check`]).
+    /// With no `thread`, the request starts its own: it carries no `threadId`, and the reply must thread on its `id`.
     ///
-    /// With no reply by the deadline: the unsigned pipeline error if one came, else the last candidate's failed
-    /// check ([`AgentError::Reply`]) if any came, else [`ExchangeError::Timeout`].
+    /// A reply that fails its checks ends the exchange: [`AgentError::Reply`], and nothing from it is used. An
+    /// unsigned pipeline error passes them and is returned (see the module docs). No reply in time is
+    /// [`ExchangeError::Timeout`].
     pub(crate) async fn exchange(
         &self,
         type_uri: &str,
@@ -297,50 +302,77 @@ impl<T: HcpTransport> Agent<T> {
         )?;
         let signed = document::sign(doc, &self.key).await?;
         let thread = signed.thread().to_string();
-        let mut pending = self.correlator.expect(&signed.doc)?;
-        self.transport
-            .send(signed.text.as_bytes())
+        let _in_flight = InFlight::claim(&self.in_flight, &thread)?;
+        let reply =
+            correlate::exchange(&*self.transport, &signed, self.config.reply_timeout).await?;
+        if correlate::is_push(&reply.doc.type_uri) {
+            tracing::warn!(
+                thread_id = %thread,
+                type_uri = %reply.doc.type_uri,
+                "HCP: a push came on a request's thread; handled as a push, not taken as the reply"
+            );
+            let type_uri = reply.doc.type_uri.clone();
+            if let Err(e) = self.on_push(reply).await {
+                tracing::warn!(error = %e, type_uri, "HCP: a push was dropped");
+            }
+            return Err(AgentError::Protocol(
+                "a push came on the request's thread instead of a reply".to_string(),
+            ));
+        }
+        match self
+            .checker
+            .check(&reply, &thread, Some(issued_at), self.clock.now())
             .await
-            .map_err(ExchangeError::from)?;
-        let deadline = tokio::time::Instant::now() + self.config.reply_timeout;
-        let mut unsigned_error: Option<Received> = None;
-        let mut last_refused: Option<ReplyError> = None;
-        loop {
-            let candidate = match pending.next_until(deadline).await {
-                Ok(candidate) => candidate,
-                Err(ExchangeError::Timeout) => {
-                    return match (unsigned_error, last_refused) {
-                        (Some(error), _) => Ok(error),
-                        (None, Some(refused)) => Err(AgentError::Reply(refused)),
-                        (None, None) => Err(ExchangeError::Timeout.into()),
-                    };
-                }
-                Err(gone) => return Err(gone.into()),
-            };
-            match self
-                .checker
-                .check(&candidate, &thread, Some(issued_at), self.clock.now())
-                .await
-            {
-                Ok(()) if candidate.doc.proof.is_none() => {
+        {
+            Ok(()) => {
+                if reply.doc.proof.is_none() {
                     tracing::info!(
                         thread_id = %thread,
-                        "HCP: an unsigned pipeline error on the thread; kept, and used only if no signed reply comes"
+                        "HCP: the reply is an unsigned pipeline error; it ends the exchange"
                     );
-                    unsigned_error.get_or_insert(candidate);
                 }
-                Ok(()) => return Ok(candidate),
-                Err(refused) => {
-                    tracing::info!(
-                        error = %refused,
-                        thread_id = %thread,
-                        type_uri = %candidate.doc.type_uri,
-                        "HCP: discarded a document on the thread that failed its checks; still waiting"
-                    );
-                    last_refused = Some(refused);
-                }
+                Ok(reply)
+            }
+            Err(refused) => {
+                tracing::info!(
+                    error = %refused,
+                    thread_id = %thread,
+                    type_uri = %reply.doc.type_uri,
+                    "HCP: the reply failed its checks; the exchange ends, refused"
+                );
+                Err(AgentError::Reply(refused))
             }
         }
+    }
+}
+
+/// A thread with a request in flight, released when dropped.
+struct InFlight {
+    threads: Arc<Mutex<HashSet<String>>>,
+    thread: String,
+}
+
+impl InFlight {
+    fn claim(threads: &Arc<Mutex<HashSet<String>>>, thread: &str) -> Result<Self, ExchangeError> {
+        let mut held = threads.lock().unwrap_or_else(|p| p.into_inner());
+        if !held.insert(thread.to_string()) {
+            return Err(ExchangeError::Busy {
+                thread: thread.to_string(),
+            });
+        }
+        Ok(InFlight {
+            threads: threads.clone(),
+            thread: thread.to_string(),
+        })
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.threads
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.thread);
     }
 }
 
@@ -360,9 +392,9 @@ impl<T> Agent<T> {
         &self.transport
     }
 
-    /// The correlator over the transport.
-    pub fn correlator(&self) -> &Correlator {
-        &self.correlator
+    /// How many requests are in flight (each on its own thread).
+    pub fn requests_in_flight(&self) -> usize {
+        Self::lock(&self.in_flight).len()
     }
 
     /// The grants held, without tokens, ordered by grant id.

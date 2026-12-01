@@ -59,11 +59,16 @@ fn setup_with(wait: Duration, phone: Phone) -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.json");
     let paths = HcpPaths::beside(&config);
-    let clock = ManualClock::at(
+    // While the person has not answered, the agent runs on the system clock (below), so the fake starts at the
+    // system's now: its answers must not look stale to the agent. (Before vta-sdk 0.98 a stale answer was skipped and
+    // the wait went on, which hid a fake an hour or a day behind; now the one reply ends the exchange.)
+    let clock = ManualClock::at(if phone == Phone::Wait {
+        Utc::now()
+    } else {
         DateTime::parse_from_rfc3339("2026-11-30T12:00:00Z")
             .unwrap()
-            .with_timezone(&Utc),
-    );
+            .with_timezone(&Utc)
+    });
     let (vta, end) = FakeVta::start(clock.clone());
     let (did, private_key, _) = generate_did_key().unwrap();
     let key = HolderKey::from_did_key(&did, private_key).unwrap();

@@ -1,12 +1,13 @@
 //! L1's [`HcpTransport`] over a TSP session, rebuilt when it fails (v2 plan §3.2 "Reconnect").
 //!
-//! `vta-sdk` 0.94's [`TspSession`] owns the HCP identity's own websocket: `send_document` routes a document through
-//! the mediator to the VTA, and `receive_next` answers `Ok(Some(doc))`, `Ok(None)` for idle and `Err` once the socket
+//! `vta-sdk` 0.98's [`TspSession`] owns the HCP identity's own websocket: `request` sends a document through the
+//! mediator to the VTA and returns its reply, `send_document` sends one expecting none (an acknowledgement), and
+//! `receive_next` answers `Ok(Some(doc))` for what no request took, `Ok(None)` for idle and `Err` once the socket
 //! is gone. Its `reconnect` is private, so on `Err` this transport **rebuilds**: it shuts the old session down, then
 //! connects and relates again, waiting between tries ([`Rebuild`]: at most five, doubling). While a rebuild succeeds
 //! the agent never sees the loss: `next` answers idle and the pump goes on, so the grants and tokens the agent holds
 //! (in memory only) survive. A reply that was on the old socket may be lost; the request then times out, and the CLI
-//! asks once more. Only when every try fails does `next` answer `Err`, and L1 then fails what is in flight as gone.
+//! asks once more. Only when every try fails does `next` answer `Err`, and every request after it fails as gone.
 //!
 //! **Bounded.** Every connect, the first one included, is given [`CONNECT_TIMEOUT`]; one that takes longer counts as
 //! a failed try. A rebuild therefore ends, one way or the other, within its tries' timeouts and waits.
@@ -27,8 +28,21 @@
 //! more on a rebuilt session; any other failure (the mediator refused it, the VTA's DID did not resolve) is returned as
 //! it is, since a new socket would not change it.
 //!
-//! Replies are matched by L1 on `threadId` (no `vta-sdk` release has #2906 yet), so this transport is a plain pipe:
-//! it never calls `TspSession::request`.
+//! **Replies are matched by the SDK** (vta-sdk 0.98, VTI #2906): [`HcpTransport::request`] is
+//! `TspSession::request`, which keys the reply on the request's `threadId` (else its `id`), parks what no request
+//! wants for `receive_next`, and reconnects its socket once itself to collect a reply stranded in the mediator's
+//! inbox. Its errors come back flattened to text, so a failed request can no longer be told "socket gone" from
+//! "refused" by the messaging SDK's error kind. The rule ([`LinkRequestError`]):
+//!
+//! - **Timeout** (the SDK's "timed out waiting for the TSP reply" text): no reply; nothing is rebuilt (the SDK has
+//!   already reconnected once to look for it).
+//! - **The session was shut** under the request (by a rebuild that `next` started, or by [`TspTransport::close`]):
+//!   the session is rebuilt if no one has yet, and the request ends as a timeout. It is **not** sent again: it may
+//!   have reached the VTA, and the same document again would be a replay. The caller asks again, as after any
+//!   timeout. Once the rebuild fails, or after `close`, it is gone.
+//! - **Anything else** (the send refused, the document unsendable, a socket the SDK could not reopen): returned as a
+//!   failure; nothing is rebuilt here and nothing is sent again. If the socket really is gone, the pump's `next`
+//!   sees it and rebuilds.
 //!
 //! The session is behind [`TspConnect`] and [`TspLink`] so the rebuild rule is tested without a mediator.
 
@@ -41,7 +55,7 @@ use vta_sdk::session::TspSession;
 use vta_sdk::session_hub::SessionHub;
 
 use super::identity::OwnerLock;
-use crate::hcp::transport::{HcpTransport, TransportError};
+use crate::hcp::transport::{HcpTransport, RequestError, TransportError};
 
 /// How long one connect (to the mediator, and relating to the VTA) may take before it counts as failed.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -63,8 +77,25 @@ impl std::fmt::Display for SendError {
     }
 }
 
-/// One live session: send a document, read the next one.
+/// Why a request on a [`TspLink`] got no reply. vta-sdk flattens its errors to text; [`SdkLink`] sorts them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkRequestError {
+    /// No reply in time.
+    Timeout(String),
+    /// The session itself was shut down while the request waited (or before it began).
+    Shut(String),
+    /// Anything else: the send refused, the document unsendable, a socket the SDK could not reopen.
+    Failed(String),
+}
+
+/// One live session: send a request and get its reply, send a document, read the next one no request took.
 pub trait TspLink: Send + Sync + 'static {
+    /// Sends `body` and returns its reply, matched on its thread, waiting at most about `timeout`.
+    fn request(
+        &self,
+        body: &[u8],
+        timeout: Duration,
+    ) -> impl Future<Output = Result<String, LinkRequestError>> + Send;
     fn send(&self, body: &[u8]) -> impl Future<Output = Result<(), SendError>> + Send;
     /// `Ok(None)` idle, `Err` gone.
     fn receive(
@@ -349,6 +380,24 @@ impl<C: TspConnect> HcpTransport for TspTransport<C> {
         }
     }
 
+    /// Sends a request on the current session and returns its reply, as the SDK matches it. See the module docs for
+    /// what a failure rebuilds: only a session shut under the request, which then ends as a timeout, not sent again.
+    async fn request(&self, doc: &[u8], timeout: Duration) -> Result<String, RequestError> {
+        let (link, generation) = self.current().await?;
+        match link.request(doc, timeout).await {
+            Ok(reply) => Ok(reply),
+            Err(LinkRequestError::Timeout(_)) => Err(RequestError::Timeout),
+            Err(LinkRequestError::Failed(e)) => Err(RequestError::Failed(e)),
+            Err(LinkRequestError::Shut(e)) => {
+                self.rebuild(generation, &e).await?;
+                tracing::info!(
+                    "HCP: the TSP session was shut while a request waited; it is asked again, not re-sent"
+                );
+                Err(RequestError::Timeout)
+            }
+        }
+    }
+
     /// The next document; idle after a successful rebuild, gone only when the rebuild failed.
     async fn next(&self, timeout: Duration) -> Result<Option<String>, TransportError> {
         let (link, generation) = self.current().await?;
@@ -379,7 +428,33 @@ fn send_error(e: Box<dyn std::error::Error>) -> SendError {
     }
 }
 
+/// The start of vta-sdk's reply-timeout text (`TSP_REPLY_TIMEOUT_PREFIX`, crate-private there).
+const SDK_REPLY_TIMEOUT: &str = "timed out waiting for the TSP reply";
+/// vta-sdk's texts for a request on a session that was shut down (before it waited, and while it waited).
+const SDK_SESSION_SHUT: [&str; 2] = [
+    "TSP session was shut down",
+    "TSP session shut down while waiting",
+];
+
+/// Sorts a flattened `TspSession::request` error (see the module docs).
+fn request_error(text: String) -> LinkRequestError {
+    if text.starts_with(SDK_REPLY_TIMEOUT) {
+        LinkRequestError::Timeout(text)
+    } else if SDK_SESSION_SHUT.iter().any(|shut| text.starts_with(shut)) {
+        LinkRequestError::Shut(text)
+    } else {
+        LinkRequestError::Failed(text)
+    }
+}
+
 impl TspLink for SdkLink {
+    async fn request(&self, body: &[u8], timeout: Duration) -> Result<String, LinkRequestError> {
+        self.session
+            .request(&self.vta_did, &self.mediator_did, body, timeout)
+            .await
+            .map_err(|e| request_error(e.to_string()))
+    }
+
     async fn send(&self, body: &[u8]) -> Result<(), SendError> {
         self.session
             .send_document(&self.vta_did, &self.mediator_did, body)
@@ -501,9 +576,32 @@ mod tests {
         refusing: std::sync::atomic::AtomicBool,
         sent: StdMutex<Vec<Vec<u8>>>,
         shut: std::sync::atomic::AtomicBool,
+        /// Requests get no reply.
+        silent: std::sync::atomic::AtomicBool,
     }
 
     impl TspLink for Arc<FakeLink> {
+        /// As the SDK: a shut session fails a request as shut; else the request is sent and answered (or not).
+        async fn request(&self, body: &[u8], _: Duration) -> Result<String, LinkRequestError> {
+            if self.broken.load(Ordering::SeqCst) {
+                return Err(LinkRequestError::Shut(format!("link {} shut", self.id)));
+            }
+            if self.refusing.load(Ordering::SeqCst) {
+                return Err(LinkRequestError::Failed(format!(
+                    "link {} refused it",
+                    self.id
+                )));
+            }
+            self.sent.lock().unwrap().push(body.to_vec());
+            if self.silent.load(Ordering::SeqCst) {
+                return Err(LinkRequestError::Timeout("no reply".into()));
+            }
+            Ok(format!(
+                "reply from link {} to {}",
+                self.id,
+                String::from_utf8_lossy(body)
+            ))
+        }
         async fn send(&self, body: &[u8]) -> Result<(), SendError> {
             if self.broken.load(Ordering::SeqCst) {
                 return Err(SendError::Gone(format!("link {} broken", self.id)));
@@ -763,6 +861,112 @@ mod tests {
         assert!(reader.await.unwrap().is_ok(), "never gone while rebuilt");
         assert_eq!(c.tries.load(Ordering::SeqCst), 2, "one rebuild");
         assert_eq!(*c.link(1).sent.lock().unwrap(), vec![b"during".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn a_request_is_answered_on_the_current_session() {
+        let c = FakeConnect::default();
+        let (t, states) = open(&c).await;
+        assert_eq!(
+            t.request(b"q", FAST.first).await.unwrap(),
+            "reply from link 1 to q"
+        );
+        assert_eq!(*c.link(0).sent.lock().unwrap(), vec![b"q".to_vec()]);
+        assert!(states.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_request_whose_session_was_shut_rebuilds_it_ends_as_a_timeout_and_is_not_sent_again()
+    {
+        let c = FakeConnect::default();
+        let (t, states) = open(&c).await;
+        c.link(0).broken.store(true, Ordering::SeqCst);
+        assert_eq!(
+            t.request(b"q", FAST.first).await,
+            Err(RequestError::Timeout)
+        );
+        assert!(
+            c.link(0).shut.load(Ordering::SeqCst),
+            "the old session is shut"
+        );
+        assert!(
+            c.link(1).sent.lock().unwrap().is_empty(),
+            "not re-sent: it may have reached the VTA"
+        );
+        assert_eq!(
+            *states.lock().unwrap(),
+            vec![LinkState::Rebuilt { attempt: 1 }]
+        );
+        // Asked again, it goes out on the new session.
+        assert_eq!(
+            t.request(b"again", FAST.first).await.unwrap(),
+            "reply from link 2 to again"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_refused_or_unanswered_is_returned_as_it_is_and_nothing_is_rebuilt() {
+        let c = FakeConnect::default();
+        let (t, states) = open(&c).await;
+        c.link(0).refusing.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            t.request(b"q", FAST.first).await,
+            Err(RequestError::Failed(e)) if e.contains("refused it")
+        ));
+        c.link(0).refusing.store(false, Ordering::SeqCst);
+        c.link(0).silent.store(true, Ordering::SeqCst);
+        assert_eq!(
+            t.request(b"q", FAST.first).await,
+            Err(RequestError::Timeout)
+        );
+        assert_eq!(c.tries.load(Ordering::SeqCst), 1, "no new connect");
+        assert!(!c.link(0).shut.load(Ordering::SeqCst), "the socket stays");
+        assert!(states.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_request_is_gone_once_the_rebuild_fails_or_after_close() {
+        let c = FakeConnect::default();
+        c.fail_on.lock().unwrap().extend([2, 3, 4]);
+        let (t, _) = open(&c).await;
+        c.link(0).broken.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            t.request(b"q", FAST.first).await,
+            Err(RequestError::Gone(_))
+        ));
+        assert!(matches!(
+            t.request(b"q", FAST.first).await,
+            Err(RequestError::Gone(_))
+        ));
+        let c = FakeConnect::default();
+        let (t, _) = open(&c).await;
+        t.close().await;
+        assert!(matches!(
+            t.request(b"q", FAST.first).await,
+            Err(RequestError::Gone(_))
+        ));
+        assert_eq!(c.tries.load(Ordering::SeqCst), 1, "no rebuild after close");
+    }
+
+    #[test]
+    fn the_sdks_request_errors_are_sorted_by_their_text() {
+        assert!(matches!(
+            request_error("timed out waiting for the TSP reply to request 'urn:uuid:x'".into()),
+            LinkRequestError::Timeout(_)
+        ));
+        for shut in [
+            "TSP session was shut down",
+            "TSP session shut down while waiting for a reply",
+        ] {
+            assert!(matches!(
+                request_error(shut.into()),
+                LinkRequestError::Shut(_)
+            ));
+        }
+        assert!(matches!(
+            request_error("HTTP 503 from the mediator".into()),
+            LinkRequestError::Failed(_)
+        ));
     }
 
     fn lock_in(dir: &std::path::Path) -> (Arc<OwnerLock>, std::path::PathBuf) {

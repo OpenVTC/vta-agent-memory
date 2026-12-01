@@ -14,9 +14,10 @@
 //! - [`uris`]: the type URIs, as the transcript spells them.
 //! - [`wire`]: the documents and payloads as serde types; no I/O.
 //! - [`document`]: building a document, signing it for `authentication`, and verifying a received one's proof.
-//! - [`transport`]: the [`transport::HcpTransport`] trait the core is written against, and an in-memory pair.
-//! - [`correlate`]: matching what arrives to what was asked (on the thread), dropping stale replies, routing
-//!   pushes.
+//! - [`transport`]: the [`transport::HcpTransport`] trait the core is written against (a request returns its
+//!   reply, matched on the thread by vta-sdk 0.98, VTI #2906), and an in-memory pair that mirrors that matching.
+//! - [`correlate`]: what arrives and what an exchange fails with; routing what no request took (pushes to the
+//!   handler, stale replies dropped). Matching a reply to its request is the SDK's, not this crate's.
 //! - [`clock`]: the injected clock: now, and waiting.
 //! - [`reply`]: the checks a reply passes before it is used (sender, thread, freshness, replay, proof, shape).
 //! - [`agent`]: one HCP identity and its provider, over one transport.

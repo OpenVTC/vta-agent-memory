@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::watch;
-use vta_agent_memory::hcp::transport::{HcpTransport, MemTransport, TransportError};
+use vta_agent_memory::hcp::transport::{HcpTransport, MemTransport, RequestError, TransportError};
 use vta_agent_memory::hcp::uris;
 
 /// Held acknowledgements, and whether they may go.
@@ -71,6 +71,10 @@ impl HcpTransport for GatedAcks {
             let _ = open.wait_for(|o| *o).await;
         }
         self.inner.send(doc).await
+    }
+
+    async fn request(&self, doc: &[u8], timeout: Duration) -> Result<String, RequestError> {
+        self.inner.request(doc, timeout).await
     }
 
     async fn next(&self, timeout: Duration) -> Result<Option<String>, TransportError> {
