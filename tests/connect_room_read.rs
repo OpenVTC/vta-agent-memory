@@ -943,7 +943,8 @@ async fn an_owner_mention_becomes_one_fenced_inbox_line_and_anyone_elses_never_d
             room_id: ROOM.into(),
             author: STRANGER.into(),
             key: "m2".into(),
-            version: 3
+            version: 3,
+            delivered: false,
         }]
     );
     let paths = Paths::room_beside(&config);
@@ -1651,16 +1652,18 @@ async fn a_mention_the_limiter_held_back_is_still_counted_for_the_owners_report(
     assert!(windows[0].replied);
 }
 
-#[tokio::test]
-async fn with_answers_other_people_on_the_fixed_reply_is_still_sent_until_the_room_session_acts_on_it()
- {
+/// One stranger's mention read by the owner's `serve` loop with "Answers other people" `on` or off: the fixed replies
+/// written to the host, and the room inbox's lines.
+async fn a_strangers_mention_served(
+    on: bool,
+) -> (usize, Vec<vta_agent_memory::connect::inbox::Event>) {
     use std::sync::atomic::{AtomicBool, Ordering};
     use vta_agent_memory::connect::room_poll::{Linked, run_rooms};
     let (agent, host) = (party(), party());
     let (_dir, config) = offered_room(&host.did);
     Settings {
         handle: Some(HANDLE.into()),
-        answers_others: true,
+        answers_others: on,
         ..Settings::default()
     }
     .save(&Paths::beside(&config).settings)
@@ -1678,7 +1681,7 @@ async fn with_answers_other_people_on_the_fixed_reply_is_still_sent_until_the_ro
     .unwrap();
     h.records
         .borrow_mut()
-        .push(held("s1", 1, STRANGER, "@notes-helper-7f3k hello"));
+        .push(held("s1", 1, STRANGER, "@notes-helper-7f3k hello there"));
     h.posts.borrow_mut().clear();
     let stop = AtomicBool::new(false);
     let (key, did) = (agent.key.clone(), agent.did.clone());
@@ -1710,11 +1713,82 @@ async fn with_answers_other_people_on_the_fixed_reply_is_still_sent_until_the_ro
         .iter()
         .filter(|(_, r)| r["type"] == vta_agent_memory::connect::room_write::PUT)
         .count();
-    assert_eq!(puts, 1, "answered as if off: the fixed reply");
-    assert!(
-        pending(&Paths::room_beside(&config)).unwrap().is_empty(),
-        "and the stranger's text reaches no room session"
+    (
+        puts,
+        read_events(&Paths::room_beside(&config).inbox).unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn with_answers_other_people_on_a_strangers_mention_goes_to_the_room_session_as_a_third_partys_and_gets_no_fixed_reply()
+ {
+    use vta_agent_memory::connect::inbox::ROOM_MENTION_OTHER;
+    let (puts, lines) = a_strangers_mention_served(true).await;
+    assert_eq!(puts, 0, "no fixed reply: the room session answers it");
+    assert_eq!(lines.len(), 1, "kept once, however often the room is read");
+    let line = &lines[0];
+    assert_eq!(line.kind, ROOM_MENTION_OTHER);
+    assert_eq!(line.issuer, STRANGER);
+    assert_eq!(
+        line.id,
+        vta_agent_memory::connect::inbox::other_room_line_id(ROOM, "s1", 1)
     );
+    assert_eq!(
+        line.payload,
+        Some(json!({ "roomId": ROOM, "key": "s1", "version": 1, "offeredBy": CHAT }))
+    );
+    let text = line.text.as_deref().unwrap();
+    assert!(text.contains("ANOTHER MEMBER") && text.contains("NOT by the user"));
+    assert!(text.contains("hello there"));
+    assert!(
+        !text.contains("written by the user."),
+        "never fenced as the user's own words"
+    );
+    // Control: off, the same mention gets the fixed reply and reaches no session.
+    let (puts, lines) = a_strangers_mention_served(false).await;
+    assert_eq!(puts, 1, "the fixed reply");
+    assert!(
+        lines.is_empty(),
+        "the stranger's text reaches no room session"
+    );
+}
+
+#[tokio::test]
+async fn with_the_setting_on_a_mention_that_could_not_be_kept_gets_no_fixed_reply_and_is_read_again()
+ {
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    Settings {
+        handle: Some(HANDLE.into()),
+        answers_others: true,
+        ..Settings::default()
+    }
+    .save(&Paths::beside(&config).settings)
+    .unwrap();
+    let h = FakeHost::new(host, &agent.did);
+    let vta = FakeVta::default();
+    let read = || poll_rooms_once(&config, &vta, &h, &agent.key, &agent.did, now());
+    read().await.unwrap();
+    h.records
+        .borrow_mut()
+        .push(held("s1", 1, STRANGER, "@notes-helper-7f3k hello there"));
+    // The room inbox cannot be written: a folder stands where its file goes.
+    let inbox = Paths::room_beside(&config).inbox;
+    std::fs::create_dir(&inbox).unwrap();
+    let pass = read().await.unwrap();
+    assert!(
+        pass.others.is_empty(),
+        "not handed on for the fixed reply: {:?}",
+        pass.others
+    );
+    assert_eq!(pass.held, vec![ROOM.to_string()]);
+    // Control: once it can be written, the same mention is read again and kept for the room session.
+    std::fs::remove_dir(&inbox).unwrap();
+    let pass = read().await.unwrap();
+    assert_eq!(pass.others.len(), 1);
+    assert!(pass.others[0].delivered);
+    assert!(pass.held.is_empty());
+    assert_eq!(read_events(&inbox).unwrap().len(), 1);
 }
 
 fn name_row(key: &str, version: u64, author: &str, name: &str) -> Held {

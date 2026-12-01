@@ -67,13 +67,17 @@ impl ReadGate {
     }
 }
 
-/// Another member's mention of this agent, for the fixed reply.
+/// Another member's mention of this agent: for the fixed reply, or, with "Answers other people" on, kept for the
+/// room session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OtherMention {
     pub room_id: String,
     pub author: String,
     pub key: String,
     pub version: u64,
+    /// Kept as a room-inbox line for the room session ("Answers other people" was on when it was read), so it gets
+    /// no fixed reply.
+    pub delivered: bool,
 }
 
 /// What one pass did.
@@ -159,13 +163,37 @@ pub async fn poll_rooms_once(
                     author,
                     key,
                     version,
+                    text,
                     ..
                 } => {
+                    // Plan §3.13: with "Answers other people" on, the mention goes to the room session as a third
+                    // party's request; off (the default), it reaches no session and gets the fixed reply.
+                    let mut delivered = false;
+                    if settings.answers_others {
+                        if let Err(e) = super::inbox::keep_other_room_mention(
+                            config_path,
+                            &room.room_id,
+                            &key,
+                            version,
+                            &author,
+                            &room.offered_by,
+                            &text,
+                            now,
+                        ) {
+                            // Not handed on for the fixed reply either: the room is read again, and the mention
+                            // is then kept for the room session, so its author would get both replies.
+                            tracing::warn!(room = %room.room_id, %key, error = %e, "another member's mention could not be kept; the room is read again next time");
+                            all_kept = false;
+                            continue;
+                        }
+                        delivered = true;
+                    }
                     pass.others.push(OtherMention {
                         room_id: room.room_id.clone(),
                         author,
                         key,
                         version,
+                        delivered,
                     });
                 }
                 RoomEvent::NotForMe => {}
@@ -304,9 +332,9 @@ pub async fn run_rooms<V, H, L, Fut>(
     }
 }
 
-/// The fixed reply to each mention by someone else (plan §3.13, "Answers other people" off), in the owner's locale.
-/// "Answers other people" on is acted on by the room session (RM5), not built yet; until it is, such a mention is
-/// answered as if the setting were off, and the log says so.
+/// The fixed reply to each mention by someone else that was not kept for the room session (plan §3.13, "Answers other
+/// people" off), in the owner's locale. One kept for the room session ([`OtherMention::delivered`]) gets no fixed
+/// reply. Every one is counted for the owner's report.
 async fn answer_others<V, H>(config_path: &Path, l: &Linked<V>, host: &H, others: &[OtherMention])
 where
     V: super::room_write::RoomVta,
@@ -316,32 +344,31 @@ where
         return;
     }
     let settings = super::settings::Settings::load(&Paths::beside(config_path).settings);
-    if settings.answers_others {
-        tracing::info!(
-            "\"Answers other people\" is on, which this plugin does not act on yet: the fixed reply is sent"
-        );
-    }
     let rooms = super::room_offer::current(config_path);
     for mention in others {
         let now = Utc::now();
-        let replied = match super::others::answer(
-            config_path,
-            &l.vta,
-            host,
-            &l.key,
-            mention,
-            &settings.locale,
-            now,
-        )
-        .await
-        {
-            Ok(a) => {
-                tracing::debug!(room = %mention.room_id, answered = ?a, "a mention by someone else");
-                a.replied()
-            }
-            Err(e) => {
-                tracing::warn!(room = %mention.room_id, error = %e, "a mention by someone else could not be answered");
-                false
+        let replied = if mention.delivered {
+            false
+        } else {
+            match super::others::answer(
+                config_path,
+                &l.vta,
+                host,
+                &l.key,
+                mention,
+                &settings.locale,
+                now,
+            )
+            .await
+            {
+                Ok(a) => {
+                    tracing::debug!(room = %mention.room_id, answered = ?a, "a mention by someone else");
+                    a.replied()
+                }
+                Err(e) => {
+                    tracing::warn!(room = %mention.room_id, error = %e, "a mention by someone else could not be answered");
+                    false
+                }
             }
         };
         // Counted for the owner's report, answered or not.

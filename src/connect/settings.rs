@@ -94,6 +94,27 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn answers_others_is_on_only_for_the_boolean_true() {
+        let with = |v: Value| {
+            Settings::default()
+                .applied(json!({ "answersOthers": v }).as_object().unwrap())
+                .answers_others
+        };
+        for not_a_boolean in [
+            json!("true"),
+            json!(1),
+            json!(null),
+            json!(["true"]),
+            json!({ "on": true }),
+        ] {
+            assert!(!with(not_a_boolean.clone()), "{not_a_boolean}");
+        }
+        assert!(!with(json!(false)));
+        // Control: the boolean true turns it on.
+        assert!(with(json!(true)));
+    }
+
+    #[test]
     fn only_a_handle_keyrings_rule_could_give_is_taken() {
         let with = |h: &str| {
             json!({ "answersOthers": false, "handle": h })

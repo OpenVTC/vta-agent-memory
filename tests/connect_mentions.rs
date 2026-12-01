@@ -243,6 +243,7 @@ fn the_owners_mention_is_an_owner_mention_and_anyone_elses_is_an_other_mention()
             author: STRANGER.into(),
             key: "rec-1".into(),
             version: 7,
+            text: "@notes-helper-7f3k summarise".into(),
             how: MentionMatch::Handle,
         }
     );

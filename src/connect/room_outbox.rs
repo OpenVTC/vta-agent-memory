@@ -6,8 +6,12 @@
 //! configuration; the owner's `serve`, which holds the one connection, **drains** it ([`drain`]) through the room
 //! writer ([`super::room_write::write`]), under D52's bounds.
 //!
-//! - **A reply answers one kept owner mention**, named by its room-inbox line id ([`super::inbox::room_line_id`]): the
-//!   room and the record it answers come from that line, never from the room session's model.
+//! - **A reply answers one kept mention**, named by its room-inbox line id ([`super::inbox::room_line_id`]): the
+//!   room and the record it answers come from that line, never from the room session's model. The mention is the
+//!   owner's, or, with "Answers other people" on (plan §3.13), another member's.
+//! - **"Answers other people" off stops a reply to another member's mention** at both ends: [`queue_reply`] refuses
+//!   it, and [`drain`] refuses one queued while the setting was still on. The setting is read when the reply would be
+//!   written, so turning it off takes effect at once.
 //! - **The caps** ([`queue_reply`]): at most one reply per mention; at most [`MAX_WAITING`] replies waiting; text
 //!   non-empty and at most [`super::inbox::MAX_TEXT_BYTES`]. So a room model in a loop can queue at most one reply
 //!   per owner mention and never flood a host.
@@ -25,7 +29,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use vta_sdk::trust_task_sign::HolderKey;
 
-use super::inbox::{Event, MAX_TEXT_BYTES, Paths, ROOM_MENTION, append_locked, read_events};
+use super::inbox::{
+    Event, MAX_TEXT_BYTES, Paths, ROOM_MENTION, ROOM_MENTION_OTHER, append_locked, read_events,
+};
 use super::room_write::{HostPort, RoomVta, WriteRefusal};
 
 /// At most this many replies wait to be written.
@@ -65,6 +71,8 @@ pub enum QueueRefusal {
     AlreadyReplied,
     /// [`MAX_WAITING`] replies are already waiting.
     TooManyWaiting,
+    /// The mention is another member's, and "Answers other people" is off.
+    AnswersOthersOff,
 }
 
 impl QueueRefusal {
@@ -75,6 +83,7 @@ impl QueueRefusal {
             Self::TooLong(_) => "too-long",
             Self::AlreadyReplied => "already-replied",
             Self::TooManyWaiting => "too-many-waiting",
+            Self::AnswersOthersOff => "answers-others-off",
         }
     }
 }
@@ -90,11 +99,18 @@ fn write_cursor(config_path: &Path, seq: u64) -> anyhow::Result<()> {
     crate::config::write_owner_only(&cursor_path(config_path), &seq.to_string())
 }
 
-/// The kept owner mention under `line_id`, if any.
+/// The kept mention under `line_id`, if any: the owner's, or another member's kept while "Answers other people" was
+/// on.
 fn mention(config_path: &Path, line_id: &str) -> anyhow::Result<Option<Event>> {
     Ok(read_events(&Paths::room_beside(config_path).inbox)?
         .into_iter()
-        .find(|e| e.id == line_id && e.kind == ROOM_MENTION))
+        .find(|e| e.id == line_id && (e.kind == ROOM_MENTION || e.kind == ROOM_MENTION_OTHER)))
+}
+
+/// Whether `line` may be answered now: an owner's mention always, another member's only while "Answers other people"
+/// is on (plan §3.13).
+fn answerable(config_path: &Path, line: &Event) -> bool {
+    super::inbox::room_line_shown(line, &Paths::room_beside(config_path).settings)
 }
 
 /// Queue a reply to the kept owner mention `line_id`, within the caps.
@@ -113,6 +129,9 @@ pub fn queue_reply(
     let Some(line) = mention(config_path, line_id)? else {
         return Ok(Err(QueueRefusal::NoSuchMention));
     };
+    if !answerable(config_path, &line) {
+        return Ok(Err(QueueRefusal::AnswersOthersOff));
+    }
     let payload = line.payload.unwrap_or(Value::Null);
     let (Some(room_id), Some(key)) = (
         payload.get("roomId").and_then(Value::as_str),
@@ -164,6 +183,9 @@ pub enum DrainRefusal {
     EarlierPairing,
     /// The room is not in the current pairing's registry.
     RoomNotCurrent,
+    /// The mention is another member's, and "Answers other people" is off now, whatever it was when the reply was
+    /// queued.
+    AnswersOthersOff,
     /// The room writer refused it.
     Write(WriteRefusal),
 }
@@ -176,6 +198,7 @@ impl DrainRefusal {
             Self::NotTheMention => "not-the-mention",
             Self::EarlierPairing => "earlier-pairing",
             Self::RoomNotCurrent => "room-not-current",
+            Self::AnswersOthersOff => "answers-others-off",
             Self::Write(w) => w.code(),
         }
     }
@@ -273,6 +296,8 @@ pub async fn drain(
                     Some(DrainRefusal::EarlierPairing)
                 } else if !current_rooms.iter().any(|r| r.room_id == reply.room_id) {
                     Some(DrainRefusal::RoomNotCurrent)
+                } else if !answerable(config_path, &line) {
+                    Some(DrainRefusal::AnswersOthersOff)
                 } else {
                     None
                 }
