@@ -18,6 +18,8 @@ pub mod config;
 pub mod connect;
 pub mod enrol;
 pub mod fence;
+#[cfg(feature = "hcp")]
+pub mod hcp;
 pub mod lazy;
 pub mod lifecycle;
 pub mod pnm;

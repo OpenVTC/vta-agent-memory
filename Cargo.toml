@@ -26,6 +26,12 @@ name = "eval"
 path = "tests/eval.rs"
 harness = false
 
+# Off by default (agent-connect plan D43): with `hcp` off, this crate builds and behaves exactly as without it.
+[features]
+default = []
+# The HCP Context Client (agent-connect plan track B, step 7.27): the protocol core in `src/hcp/`.
+hcp = []
+
 [dependencies]
 # The whole reason this repo is thin: `VtaClient`'s memory methods
 # already drive `vta/memory/*` through the generic Trust-Task dispatcher, which
@@ -55,7 +61,8 @@ vti-secrets = { version = "0.44", default-features = false, features = ["onboard
 
 rmcp = { version = "3", features = ["server", "transport-io", "macros", "schemars"] }
 schemars = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }
+# `sync`: the HCP core's reply waiters and in-memory transport (`src/hcp/`). Already on through vta-sdk.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
@@ -109,3 +116,6 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 # Minting a throwaway did:key to sign test records with. Already in the graph.
 ed25519-dalek = "3"
 multibase = "0.9"
+# Validates the vendored HCP golden documents against their Trust Task bundles (`tests/hcp_golden.rs`). Already in
+# the graph, at this version; no default features, so no network or file resolver: every bundle is self-contained.
+jsonschema = { version = "0.61", default-features = false }

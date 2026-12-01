@@ -1,0 +1,9 @@
+{
+  "description": "VTI's HCP V0 demo transcript (A9): the documents the VTA sends and receives in the demo, recorded by vta-service/tests/it/hcp_demo.rs. Vendored unmodified; test/vta-a9.ts builds the fake VTA's answers from it. Update the file and this record together from one upstream commit.",
+  "repository": "https://github.com/OpenVTC/verifiable-trust-infrastructure",
+  "path": "vta-service/tests/it/hcp_demo.transcript.golden.txt",
+  "commit": "3a1abb27d4e9ef4f938a356501f67523b5b6f533",
+  "files": {
+    "hcp_demo.transcript.golden.txt": "68160e2f563e1ecf96d742aa8414027a6aba3c5b1eb1dcc48309b17fe9192f5c"
+  }
+}

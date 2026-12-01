@@ -1,0 +1,9 @@
+{
+  "description": "The match-number vectors the TS HCP agent client tests against (Keyring's matchNumber.ts rule: the first four bytes of SHA-256(threadId || 0x00 || vid), big-endian, mod 10000). Vendored unmodified; tests/hcp_a9.rs checks src/hcp/match_number.rs against every case. Update the file and this record together from one upstream commit.",
+  "repository": "https://github.com/bmiller59/openvti-starter",
+  "path": "packages/hcp-agent-client/test/vectors/match-number.json",
+  "commit": "492c6de824530b2d12e2aa803fdc1d3c42c3b808",
+  "files": {
+    "match-number.json": "e4531df1fb5090cc8218f4d11e9e3e79e3ee2e635c4a946d893aaeb6157cc9ff"
+  }
+}

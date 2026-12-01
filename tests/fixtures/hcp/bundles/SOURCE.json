@@ -1,0 +1,37 @@
+{
+  "description": "The Trust Task schemas the HCP wire types are validated against (tests/hcp_golden.rs). Vendored unmodified, each from the source named with it; update a file and its record together from one upstream commit. Each sha256 is over the file's bytes, so for a bundle it equals the digest trust-tasks.lock records.",
+  "sources": [
+    {
+      "description": "The six bundles the TS HCP agent client vendors (its trust-tasks/ directory, resolved by trust-tasks.lock). The four hcp/* bundles are byte-identical to VTI's vti-specs-hcp at 3a1abb27d4e9.",
+      "repository": "https://github.com/bmiller59/openvti-starter",
+      "path": "packages/hcp-agent-client/trust-tasks",
+      "commit": "492c6de824530b2d12e2aa803fdc1d3c42c3b808",
+      "files": {
+        "hcp/entries/query/0.1.bundle.json": "0ab943e462141d4eea33bc0e71f887e3c389920b045af2b51b356f7648d69e00",
+        "hcp/grants/request/0.1.bundle.json": "40fd6181cfdfb4bf36fc6d506b7c785a60902f5c8a3ff0dc684be585f6f27f7d",
+        "hcp/grants/revoke/0.1.bundle.json": "81a2367dce9c221e648dd670035a771d450d990a6fedfb84eb79dccaa8cd7d84",
+        "hcp/grants/revoked/0.1.bundle.json": "cea976657d8d0c651477e6b773d0b8cd7344f332ac761f1d96a19293eebc9fea",
+        "trust-task-discovery/0.4.bundle.json": "77698b66128bd0c424d76ae970b47455d133c4eaeafdb52a951e3845464773b6",
+        "trust-task-next-step/0.1.bundle.json": "ac1ca19b28381d551876e21ce316f07929b19c2c5932b76442d069d16361a055"
+      }
+    },
+    {
+      "description": "task-consent/granted 0.1, which the TS client does not vendor: VTI's own bundle, at the commit the A9 transcript is pinned to.",
+      "repository": "https://github.com/OpenVTC/verifiable-trust-infrastructure",
+      "path": "vti-specs-core/trust-tasks/task-consent/granted/0.1.bundle.json",
+      "commit": "3a1abb27d4e9ef4f938a356501f67523b5b6f533",
+      "files": {
+        "task-consent/granted/0.1.bundle.json": "27db819b28c446267d85796c816839dd02f0a39a429bc530fd290114b07fd00e"
+      }
+    },
+    {
+      "description": "trust-task-error 0.6, the error payload schema, which has no bundle in either source above: the registry's payload schema, self-contained.",
+      "repository": "https://github.com/trustoverip/dtgwg-trust-tasks-tf",
+      "path": "specs/trust-task-error/0.6/payload.schema.json",
+      "commit": "f53d3dcd2db076ced87c871af3ed87c6f9791def",
+      "files": {
+        "trust-task-error/0.6.payload.schema.json": "47ff559781c7858d2c40910dfb257fc8558623b162c627fe9f0eab0f40679f64"
+      }
+    }
+  ]
+}
