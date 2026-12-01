@@ -22,6 +22,7 @@ pub mod owner;
 pub mod pair;
 pub mod pairing;
 pub mod persona;
+pub mod profile;
 pub mod room_events;
 pub mod room_offer;
 pub mod room_outbox;

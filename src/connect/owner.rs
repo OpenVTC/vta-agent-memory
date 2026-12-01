@@ -115,11 +115,14 @@ pub fn start_after_pairing(
     // The room registry belongs to the pairing that offered its rooms, and so does the send queue.
     std::fs::remove_file(super::room_offer::registry_path(config_path)).ok();
     std::fs::remove_file(outgoing_path(config_path)).ok();
-    // The owner's report of others' mentions belongs to the pairing too.
+    // The owner's report of others' mentions belongs to the pairing too, and so do the agent's name records.
     for path in [
         super::others::windows::windows_path(config_path),
         super::others::windows::reports_path(config_path),
         super::others::windows::reports_cursor_path(config_path),
+        // The agent's name records and the pair they carry (RM6).
+        super::profile::delegation_path(config_path),
+        super::profile::state_path(config_path),
     ] {
         std::fs::remove_file(path).ok();
     }
@@ -555,6 +558,13 @@ impl Owner {
             Ok(a) => a,
             Err(problem) => return Ok(VdcOutcome::Refused(problem.code().into())),
         };
+        // RM6: the pair the agent's name records carry in its rooms (plan §3.16). Not kept is logged, not fatal: the
+        // acceptance still goes to Keyring, and the name records keep the pair they had.
+        if let Err(e) =
+            super::profile::keep(&self.config_path, &introduced.chat_did, &grant, &acceptance)
+        {
+            tracing::warn!(error = %e, "the accepted VDC was not kept for the agent's name records");
+        }
         let mut payload = serde_json::Map::new();
         payload.insert("vdc".into(), acceptance);
         let id = super::envelope::new_envelope_id()?;

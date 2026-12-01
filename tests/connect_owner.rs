@@ -581,6 +581,12 @@ async fn the_vectors_grant_is_accepted_and_its_acceptance_queued_for_chat_did_on
         a
     };
     assert_eq!(without_proof(&acceptance), without_proof(&v["acceptance"]));
+    // RM6: the pair is kept for the agent's name records, from this pairing's chatDid, with the acceptance sent.
+    let kept =
+        vta_agent_memory::connect::profile::kept(&f._dir.path().join("config.json")).unwrap();
+    assert_eq!(kept.chat_did, chat_did);
+    assert_eq!(kept.grant, v["grant"]);
+    assert_eq!(kept.acceptance, acceptance);
     assert_eq!(
         vta_agent_memory::connect::vdc::check_acceptance(
             &acceptance,

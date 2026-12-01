@@ -47,3 +47,9 @@ crate's builder and check to every case.
 `feat/agent-connect` (wallet pull request #1233's squash, which corrects the path its description gives for this
 copy; blob `0a7ad087b36720f293a9f18f67eacec48fe7f9c8`). Its `source` says
 which wordings are reviewed; `tests/connect_others.rs` holds that only a reviewed one is sent.
+
+`profile-record.json` is **produced here**, not copied: the agent's `memberProfile` record as this plugin writes it
+(RM6; plan step 7.15, §3.16), built from `vdc.json`'s grant and acceptance (its `source` names that file's blob).
+`listed.body` is the record where the room's profile lists `delegation`, and `notListed.body` the plain name record
+where it does not. `tests/connect_profile.rs` holds the plugin's builder to it byte for byte. Keyring's
+`delegationRecord.ts` (`verifyDelegationRecord`) is its reader; the rolling plugin pin carries the file to Keyring.

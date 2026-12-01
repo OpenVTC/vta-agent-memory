@@ -57,6 +57,16 @@ pub trait RoomVta {
         host_did: &str,
         body: &Value,
     ) -> impl Future<Output = Result<(), VtaError>>;
+    /// The room profile's `recordMembers` as listed (`None`: no profile, or none listed), for a writer that must know
+    /// whether a member the SDK's rule does not govern is listed (RM6's `delegation`, [`super::profile`]). By
+    /// default `None`, which lists nothing, so a port that does not answer it is never written a name record.
+    fn record_members(
+        &self,
+        _room_id: &str,
+        _host_did: &str,
+    ) -> impl Future<Output = Result<Option<Vec<String>>, VtaError>> {
+        async { Ok(None) }
+    }
 }
 
 impl RoomVta for vta_sdk::client::VtaClient {
@@ -70,6 +80,13 @@ impl RoomVta for vta_sdk::client::VtaClient {
         body: &Value,
     ) -> impl Future<Output = Result<(), VtaError>> {
         self.room_check_record_members(room_id, host_did, None, body)
+    }
+    fn record_members(
+        &self,
+        room_id: &str,
+        host_did: &str,
+    ) -> impl Future<Output = Result<Option<Vec<String>>, VtaError>> {
+        self.room_record_members(room_id, host_did, None)
     }
 }
 
