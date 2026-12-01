@@ -27,8 +27,13 @@ name: CI
 on:
   push:
     branches: [main]
+    # A release is a tag `v*` (there is no release workflow; the plugin installs by cloning a branch). A tag push runs
+    # the jobs below as a branch push does, and the `release gate` job too.
+    tags: ['v*']
   pull_request:
   merge_group:
+  release:
+    types: [published]
 
 permissions:
   contents: read
@@ -206,6 +211,14 @@ jobs:
           done
           exit $fail
 
+      # The release gate's own tests, and its readers table checked for shape only: well formed, and its wording the
+      # one in `src/connect/others/messages.json`. Whether a native reader has approved it is asked only on a release
+      # (`release gate` below), so empty entries do not fail a pull request.
+      - name: Release gate script
+        run: |
+          python3 scripts/release-gate_test.py
+          python3 scripts/release-gate.py --structure-only
+
       # Every command and skill needs frontmatter to be loaded at all; a missing
       # `description` makes a command invisible rather than broken.
       - name: Check command and skill frontmatter
@@ -220,3 +233,19 @@ jobs:
             fi
           done
           exit $fail
+
+  # The agent-connect plan's step 10b (7.15) and D16: the plugin is not released until a native reader of French and
+  # of Brazilian Portuguese has approved the fixed reply's wording (§3.13), with their names and dates in
+  # RELEASE-CHECKLIST.md. Runs only on a tag `v*` or a published release, and fails while either entry lacks a name or
+  # a date; on a pull request or a branch push it is skipped.
+  release-gate:
+    name: release gate
+    if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Native readers have approved the fr and pt-br fixed reply
+        run: python3 scripts/release-gate.py
