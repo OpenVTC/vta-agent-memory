@@ -91,11 +91,13 @@ pub enum RoomEvent {
         text: String,
         how: MentionMatch,
     },
-    /// Someone else mentioned the agent: the fixed reply's case with "Answers other people" off (§3.13).
+    /// Someone else mentioned the agent (§3.13): the fixed reply's case with "Answers other people" off, and a third
+    /// party's request for the room session with it on.
     OtherMention {
         author: String,
         key: String,
         version: u64,
+        text: String,
         how: MentionMatch,
     },
     /// No mention of this agent.
@@ -149,6 +151,7 @@ pub fn on_record(record: &RoomRecord, reader: &Reader<'_>) -> RoomEvent {
             author: created_by.to_string(),
             key: record.key.clone(),
             version: record.version,
+            text: text.to_string(),
             how,
         }
     }

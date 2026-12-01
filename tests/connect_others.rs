@@ -225,6 +225,7 @@ fn mention(key: &str) -> OtherMention {
         author: STRANGER.into(),
         key: key.into(),
         version: 1,
+        delivered: false,
     }
 }
 
