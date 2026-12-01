@@ -329,6 +329,7 @@ vta-agent-memory serve                       # MCP over stdio (the default)
 vta-agent-memory serve --room                # the room-only session's server: room_inbox and room_reply only
 vta-agent-memory serve --no-channel          # for an MCP host other than Claude Code: nothing pushed; poll `inbox`, answer with `reply`
 vta-agent-memory daemon [--turn-timeout S] -- <turn command> [args]   # headless: each message from Keyring is one turn
+vta-agent-memory daemon --provider NAME [--model M]   # headless, with a model CLI as the turn: claude, codex, ollama, llm
 vta-agent-memory pair --notice-file FILE     # also write the pairing link and its outcome to FILE (owner-only), for a headless host
 vta-agent-memory room-session [--print] [-- <claude args>]   # start the room-only session (a paired agent's rooms)
 vta-agent-memory recall [--query Q] [--type T] [--limit N] [--full] [--format text|json]
@@ -358,6 +359,12 @@ it under a service manager, for example a systemd user unit with
 `ExecStart=/path/to/vta-agent-memory daemon -- /path/to/turn-command` and `Restart=on-failure` (with
 `loginctl enable-linger`). To pair a headless host, run `pair --notice-file FILE` there and read the link from FILE;
 the approval stays on your phone.
+
+`daemon --provider NAME` runs a model CLI in print mode as the turn command, in place of one you write (agent connect
+step 7.25): `claude` (`claude -p`), `codex` (`codex exec -`), `ollama` (`ollama run MODEL`, which needs `--model`) or
+`llm` (`llm -m MODEL`). The CLI must be on `PATH` and signed in on its own. It reads the message as a plain prompt on
+stdin and its stdout is the answer. Which hosts and providers pass the conformance suite, offline and live, and on
+which versions, is recorded in [`docs/host-matrix.md`](docs/host-matrix.md).
 
 `recall --format json` emits the `hookSpecificOutput.additionalContext` envelope
 Claude Code reads from a `SessionStart` hook. That is why this is a CLI as well

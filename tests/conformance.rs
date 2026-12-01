@@ -16,6 +16,13 @@
 //! process, the sender gate, the inbox, the reply, the store — is the same core. Keyring, the mediator and the VTA
 //! are in-process doubles (`tests/connect_e2e.rs`'s Keyring and mediator, `tests/common`'s memory keyspace).
 //!
+//! The provider and host matrix (step 7.25; test `agent-connect-p2-matrix`) runs the same suite on the daemon once
+//! per provider adapter (`daemon --provider NAME`, `vta_agent_memory::provider`): the adapter's own program and
+//! arguments, run by `/bin/sh` as a stand-in CLI that keeps its argv and the prompt it read and prints a fixed
+//! answer. So each cell checks the adapter's command line, the prompt's header and fence, and that the answer to the
+//! owner's chat, and nothing else, goes back as the reply. No real model runs here: the live cells, and the CLI
+//! versions they were run on, are recorded in `docs/host-matrix.md` (NOT RUN until a lab run fills them).
+//!
 //! The last test runs the generic host's front-end over the real binary's stdio, as such a client would.
 
 mod common;
@@ -37,7 +44,8 @@ use vta_agent_memory::connect::introduction::INTRODUCTION;
 use vta_agent_memory::connect::mediator::{MediatorPort, Outbox, run_owner};
 use vta_agent_memory::connect::owner::{Owner, Refusals, start_after_pairing};
 use vta_agent_memory::connect::seen::SeenIds;
-use vta_agent_memory::daemon::{CommandHost, TurnCommand};
+use vta_agent_memory::daemon::{CommandHost, PROMPT_INSTRUCTIONS, TurnCommand};
+use vta_agent_memory::provider::{PROVIDERS, by_name};
 use vta_agent_memory::record::{MemoryRecord, MemoryType};
 use vta_sdk::error::VtaError;
 use vta_sdk::trust_task_sign::HolderKey;
@@ -63,6 +71,49 @@ enum Host {
     GenericMcpPolling,
     /// The headless daemon: each line is one turn of a turn command, here a shell that keeps what it read.
     HeadlessDaemon,
+    /// The headless daemon with a provider adapter (`daemon --provider NAME --model MODEL`), the CLI stood in for.
+    DaemonProvider(&'static str),
+}
+
+/// The model each matrix cell names, and the answer its stand-in CLI prints.
+const MATRIX_MODEL: &str = "matrix-model";
+const MATRIX_ANSWER: &str = "You saved the train times.";
+
+/// The arguments each adapter must run its CLI with for [`MATRIX_MODEL`]: pinned here, so a change to an adapter's
+/// command line is a change to this suite too.
+fn expected_argv(provider: &str) -> Vec<&'static str> {
+    match provider {
+        "claude" => vec!["-p", "--output-format", "text", "--model", MATRIX_MODEL],
+        "codex" => vec!["exec", "--skip-git-repo-check", "-m", MATRIX_MODEL, "-"],
+        "ollama" => vec!["run", MATRIX_MODEL],
+        "llm" => vec!["-m", MATRIX_MODEL],
+        other => panic!(
+            "the matrix has no row for the provider `{other}`: add one here and in docs/host-matrix.md"
+        ),
+    }
+}
+
+/// One prompt a provider's CLI read, back into what the model was shown: [`PROMPT_INSTRUCTIONS`], a blank line, the
+/// header lines, a blank line, the content.
+fn shown_from_prompt(prompt: &str) -> Shown {
+    let (instructions, rest) = prompt
+        .split_once("\n\n")
+        .expect("instructions, then the header");
+    assert_eq!(instructions, PROMPT_INSTRUCTIONS);
+    let (header, content) = rest
+        .split_once("\n\n")
+        .expect("the header, then the content");
+    let field = |name: &str| {
+        header
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("{name}: ")))
+            .map(str::to_string)
+    };
+    Shown {
+        kind: field("kind").expect("a kind line"),
+        sender_role: field("senderRole"),
+        content: content.trim_end_matches('\n').to_string(),
+    }
 }
 
 /// What a model was shown of one event, the same for every host: its kind, its sender role, its text.
@@ -131,6 +182,65 @@ impl Host {
                         }
                     })
                     .collect()
+            }
+            // What each turn of the provider's CLI read, as it read it, run with the adapter's own arguments.
+            Host::DaemonProvider(name) => {
+                let dir = paths.inbox.parent().unwrap().to_path_buf();
+                let (prompts, argv) = (dir.join("cli-prompts"), dir.join("cli-argv"));
+                let _ = std::fs::remove_file(&prompts);
+                // The stand-in CLI: keeps its arguments and its stdin, ends each prompt with a record separator,
+                // and prints the answer. Run by `/bin/sh` rather than executed, so no test writes a program it runs.
+                let cli = dir.join("stand-in-cli.sh");
+                std::fs::write(
+                    &cli,
+                    format!(
+                        "printf '%s\\n' \"$@\" > '{argv}'\ncat >> '{prompts}'\nprintf '\\036' >> '{prompts}'\necho '  {MATRIX_ANSWER}  '\n",
+                        argv = argv.display(),
+                        prompts = prompts.display(),
+                    ),
+                )
+                .unwrap();
+                let (turn, input) = by_name(name)
+                    .unwrap()
+                    .turn_command(Some(MATRIX_MODEL), StdDuration::from_secs(30))
+                    .unwrap();
+                let mut args = vec![cli.display().to_string()];
+                args.extend(turn.args.clone());
+                let host = CommandHost::with_input(
+                    TurnCommand {
+                        program: "/bin/sh".into(),
+                        args,
+                        timeout: turn.timeout,
+                    },
+                    input,
+                );
+                let pass = vta_agent_memory::daemon::deliver_pending(paths, &host).unwrap();
+                assert_eq!(pass.failed, 0, "{name}: a turn failed");
+                let shown: Vec<Shown> = std::fs::read_to_string(&prompts)
+                    .unwrap_or_default()
+                    .split('\u{1e}')
+                    .filter(|p| !p.is_empty())
+                    .map(shown_from_prompt)
+                    .collect();
+                if !shown.is_empty() {
+                    let got = std::fs::read_to_string(&argv).unwrap();
+                    assert_eq!(
+                        got.lines().collect::<Vec<_>>(),
+                        expected_argv(name),
+                        "{name}: the CLI's arguments"
+                    );
+                }
+                // The answer goes back for the owner's chat only, trimmed; a control event's turn sends nothing.
+                let owners_chats = shown
+                    .iter()
+                    .filter(|s| s.kind == types::CHAT && s.sender_role.as_deref() != Some("other"))
+                    .count();
+                assert_eq!(
+                    host.take_replies(),
+                    vec![MATRIX_ANSWER.to_string(); owners_chats],
+                    "{name}: the reply"
+                );
+                shown
             }
         }
     }
@@ -405,6 +515,74 @@ async fn a_generic_mcp_client_polling_the_inbox_passes_the_conformance_suite() {
 #[tokio::test(flavor = "current_thread")]
 async fn the_headless_daemon_passes_the_conformance_suite() {
     conformance(Host::HeadlessDaemon).await;
+}
+
+// The provider and host matrix (step 7.25, test `agent-connect-p2-matrix`): the suite on the daemon, once per
+// provider adapter.
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_daemon_with_the_claude_provider_passes_the_conformance_suite() {
+    conformance(Host::DaemonProvider("claude")).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_daemon_with_the_codex_provider_passes_the_conformance_suite() {
+    conformance(Host::DaemonProvider("codex")).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_daemon_with_the_ollama_provider_passes_the_conformance_suite() {
+    conformance(Host::DaemonProvider("ollama")).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_daemon_with_the_llm_provider_passes_the_conformance_suite() {
+    conformance(Host::DaemonProvider("llm")).await;
+}
+
+/// Every adapter has a cell in the suite above and a row in the recorded matrix, and the record says which cells
+/// were run live: a cell is PASS only with the versions it ran on, and anything else is NOT RUN.
+#[test]
+fn the_matrix_record_has_a_row_for_every_host_and_provider() {
+    let doc = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/host-matrix.md"),
+    )
+    .unwrap();
+    let rows: Vec<&str> = doc.lines().filter(|l| l.starts_with("| ")).collect();
+    for p in PROVIDERS {
+        let _ = expected_argv(p.name); // panics for an adapter with no cell in this suite
+        assert!(
+            rows.iter()
+                .any(|r| r.contains(&format!("`--provider {}`", p.name))),
+            "docs/host-matrix.md has no row for the `{}` provider",
+            p.name
+        );
+    }
+    for host in [
+        "`serve`",
+        "`serve --no-channel`",
+        "`daemon -- <turn command>`",
+    ] {
+        assert!(
+            rows.iter().any(|r| r.contains(host)),
+            "docs/host-matrix.md has no row for {host}"
+        );
+    }
+    // The live table: a row is NOT RUN, or PASS with a version recorded.
+    let live = doc
+        .split("## Live")
+        .nth(1)
+        .expect("docs/host-matrix.md has a `## Live` section");
+    for row in live
+        .lines()
+        .filter(|l| l.starts_with("| ") && !l.starts_with("| Host"))
+    {
+        assert!(
+            row.contains("NOT RUN")
+                || (row.contains("PASS") && row.chars().any(|c| c.is_ascii_digit())),
+            "a live cell is neither NOT RUN nor PASS with its versions: {row}"
+        );
+    }
 }
 
 /// A paired agent's configuration in `dir`: a `connect:` session, which no session store holds, so nothing connects.

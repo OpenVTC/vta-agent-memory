@@ -303,3 +303,35 @@ fn daemon_needs_a_turn_command_and_a_paired_agent() {
     let err = String::from_utf8_lossy(&unpaired.stderr);
     assert!(err.contains("not paired"), "{err}");
 }
+
+/// `--provider` (step 7.25) takes a known adapter, a model where the CLI needs one, and no turn command beside it;
+/// `--model` comes only with a provider. Each refusal is before the agent's pairing is looked at.
+#[test]
+fn daemon_refuses_an_unknown_provider_a_missing_model_and_a_provider_with_a_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let bin = env!("CARGO_BIN_EXE_vta-agent-memory");
+    let run = |args: &[&str]| {
+        let out = Command::new(bin)
+            .args(["--config", config.to_str().unwrap(), "daemon"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?} started");
+        String::from_utf8_lossy(&out.stderr).to_string()
+    };
+    let err = run(&["--provider", "nope"]);
+    assert!(
+        err.contains("no provider called `nope`") && err.contains("ollama"),
+        "{err}"
+    );
+    let err = run(&["--provider", "ollama"]);
+    assert!(err.contains("needs a model"), "{err}");
+    let err = run(&["--provider", "claude", "--", "true"]);
+    assert!(err.contains("cannot be used with"), "{err}");
+    let err = run(&["--model", "m", "--", "true"]);
+    assert!(err.contains("--provider"), "{err}");
+    // A known provider gets as far as the pairing check.
+    let err = run(&["--provider", "claude"]);
+    assert!(err.contains("not paired"), "{err}");
+}

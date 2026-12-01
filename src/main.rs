@@ -74,13 +74,26 @@ enum Command {
     /// Run headless, with no terminal and no MCP host (plan §3.12, step 7.19): own the agent's mediator session as
     /// `serve` does, and hand each message from your Keyring to a turn command, one model turn per message. The
     /// command reads the event as one JSON line on stdin and writes its answer on stdout, which goes back to your
-    /// Keyring. Do not run `serve` for the same agent at the same time: the mediator allows one session per agent.
+    /// Keyring. `--provider` runs a model CLI (claude, codex, ollama, llm) as the turn command instead, with the
+    /// message as a plain prompt. Do not run `serve` for the same agent at the same time: the mediator allows one
+    /// session per agent.
     Daemon {
         /// How long one turn may run, in seconds, before it is stopped.
         #[arg(long, default_value_t = vta_agent_memory::daemon::DEFAULT_TURN_TIMEOUT.as_secs())]
         turn_timeout: u64,
+        /// A provider adapter in place of a turn command (plan step 7.25): a model CLI in print mode, found on
+        /// `PATH` and signed in on its own, that reads the message as a prompt on stdin. One of: claude, codex, ollama, llm.
+        #[arg(long, value_name = "NAME", conflicts_with = "turn_command")]
+        provider: Option<String>,
+        /// The model the provider runs (ollama needs one; the others use their own default without it).
+        #[arg(long, value_name = "MODEL", requires = "provider")]
+        model: Option<String>,
         /// The turn command and its arguments, after `--`. Run directly, not through a shell.
-        #[arg(last = true, required = true, value_name = "COMMAND")]
+        #[arg(
+            last = true,
+            value_name = "COMMAND",
+            required_unless_present = "provider"
+        )]
         turn_command: Vec<String>,
     },
 
@@ -449,20 +462,35 @@ async fn main() -> anyhow::Result<()> {
         Command::Serve { room: true, .. } => serve_room(&config_path).await,
         Command::Daemon {
             turn_timeout,
+            provider,
+            model,
             turn_command,
         } => {
-            let (program, args) = turn_command
-                .split_first()
-                .ok_or_else(|| anyhow::anyhow!("name the turn command after `--`"))?;
-            daemon(
-                &config_path,
-                vta_agent_memory::daemon::TurnCommand {
-                    program: program.into(),
-                    args: args.to_vec(),
-                    timeout: std::time::Duration::from_secs(turn_timeout),
-                },
-            )
-            .await
+            let timeout = std::time::Duration::from_secs(turn_timeout);
+            // Said here as well as by clap: clap's `requires` is not applied beside the `last` arguments.
+            if model.is_some() && provider.is_none() {
+                anyhow::bail!(
+                    "`--model` names the model of a `--provider`; give one, or drop `--model`"
+                );
+            }
+            let (turn, input) = match provider {
+                Some(name) => vta_agent_memory::provider::by_name(&name)?
+                    .turn_command(model.as_deref(), timeout)?,
+                None => {
+                    let (program, args) = turn_command.split_first().ok_or_else(|| {
+                        anyhow::anyhow!("name the turn command after `--`, or a `--provider`")
+                    })?;
+                    (
+                        vta_agent_memory::daemon::TurnCommand {
+                            program: program.into(),
+                            args: args.to_vec(),
+                            timeout,
+                        },
+                        vta_agent_memory::daemon::TurnInput::Json,
+                    )
+                }
+            };
+            daemon(&config_path, turn, input).await
         }
         Command::RoomSession { print, claude_args } => {
             room_session(&config_path, print, &claude_args)
@@ -669,6 +697,7 @@ async fn serve(config_path: &std::path::Path, channel: bool) -> anyhow::Result<(
 async fn daemon(
     config_path: &std::path::Path,
     turn: vta_agent_memory::daemon::TurnCommand,
+    input: vta_agent_memory::daemon::TurnInput,
 ) -> anyhow::Result<()> {
     use vta_agent_memory::daemon::{CommandHost, WATCH_EVERY, deliver_pending};
     let session_key = paired_session(config_path).ok_or_else(|| {
@@ -697,7 +726,7 @@ async fn daemon(
     };
 
     let paths = vta_agent_memory::connect::inbox::Paths::beside(config_path);
-    let host = Arc::new(CommandHost::new(turn));
+    let host = Arc::new(CommandHost::with_input(turn, input));
     let stop = shutdown_signal();
     tokio::pin!(stop);
     loop {

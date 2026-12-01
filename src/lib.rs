@@ -23,6 +23,7 @@ pub mod lazy;
 pub mod lifecycle;
 pub mod pnm;
 pub mod provenance;
+pub mod provider;
 pub mod record;
 pub mod room_server;
 pub mod rooms;
