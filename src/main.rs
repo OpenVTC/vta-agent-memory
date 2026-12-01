@@ -65,6 +65,10 @@ enum Command {
         /// VTA connection.
         #[arg(long)]
         room: bool,
+        /// For an MCP host other than Claude Code (plan §3.18, step 7.24): no channel is declared and no event is
+        /// pushed; the host polls the `inbox` tool for the owner's messages and answers with `reply`.
+        #[arg(long, conflicts_with = "room")]
+        no_channel: bool,
     },
 
     /// Start the room-only session (plan D56): Claude Code with only the room server, in room mode, so the room
@@ -342,7 +346,10 @@ async fn main() -> anyhow::Result<()> {
         None => Config::default_path()?,
     };
 
-    match cli.command.unwrap_or(Command::Serve { room: false }) {
+    match cli.command.unwrap_or(Command::Serve {
+        room: false,
+        no_channel: false,
+    }) {
         Command::Init {
             vta_did,
             context,
@@ -416,8 +423,11 @@ async fn main() -> anyhow::Result<()> {
             print_setup_outcome(&outcome);
             Ok(())
         }
-        Command::Serve { room: false } => serve(&config_path).await,
-        Command::Serve { room: true } => serve_room(&config_path).await,
+        Command::Serve {
+            room: false,
+            no_channel,
+        } => serve(&config_path, !no_channel).await,
+        Command::Serve { room: true, .. } => serve_room(&config_path).await,
         Command::RoomSession { print, claude_args } => {
             room_session(&config_path, print, &claude_args)
         }
@@ -535,7 +545,7 @@ fn hook_gate() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn serve(config_path: &std::path::Path) -> anyhow::Result<()> {
+async fn serve(config_path: &std::path::Path, channel: bool) -> anyhow::Result<()> {
     // Serve unconditionally. Claude Code starts this at session start and takes
     // what it gets: a process that exits before speaking MCP does not show up as
     // a broken memory service, it shows up as no memory tools at all, and the
@@ -557,6 +567,9 @@ async fn serve(config_path: &std::path::Path) -> anyhow::Result<()> {
             config_path: config_path.to_path_buf(),
             outbox: outbox.clone(),
         }));
+        if !channel {
+            mcp = mcp.without_channel();
+        }
     }
 
     // A paired agent's rooms (plan D53, D56): read here, on the one VTA connection, for the room-only session, and

@@ -392,6 +392,31 @@ pub fn new_envelope_id() -> anyhow::Result<String> {
     Ok(format!("urn:uuid:{}", new_uuid_v4()?))
 }
 
+/// The agent's reply to its owner: a `keyring.chat/1` message with `text`, signed by the agent's `key` to Keyring's
+/// chat identity `chat_did`, issued at `now`. Returns the envelope id and the document, ready for the mediator. Every
+/// front-end's `reply` goes through this, so what Keyring receives does not depend on the host.
+pub async fn chat_reply(
+    key: &HolderKey,
+    chat_did: &str,
+    text: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<(String, Value)> {
+    let mut payload = Map::new();
+    payload.insert("profile".into(), json!("keyring.chat/1"));
+    payload.insert(
+        "eventId".into(),
+        json!(crate::connect::pairing::new_request_id()?),
+    );
+    payload.insert("type".into(), json!("message"));
+    payload.insert(
+        "content".into(),
+        json!({ "format": "text/plain", "text": text }),
+    );
+    let id = new_envelope_id()?;
+    let doc = sign(key, types::CHAT, &id, chat_did, now, payload).await?;
+    Ok((id, doc))
+}
+
 /// A random v4 UUID, lower-case. A failing OS random source fails the call: a reply id made of zeros would be refused
 /// as repeated from the second reply on.
 fn new_uuid_v4() -> anyhow::Result<String> {

@@ -327,6 +327,7 @@ vault, gated on different capabilities on purpose.
 vta-agent-memory setup [--vta <did:… | pnm-name>] [--context <id>] [--use-session] [--force]
 vta-agent-memory serve                       # MCP over stdio (the default)
 vta-agent-memory serve --room                # the room-only session's server: room_inbox and room_reply only
+vta-agent-memory serve --no-channel          # for an MCP host other than Claude Code: nothing pushed; poll `inbox`, answer with `reply`
 vta-agent-memory room-session [--print] [-- <claude args>]   # start the room-only session (a paired agent's rooms)
 vta-agent-memory recall [--query Q] [--type T] [--limit N] [--full] [--format text|json]
 vta-agent-memory list [--type T]

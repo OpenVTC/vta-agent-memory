@@ -115,12 +115,21 @@ pub fn refusal_notification(refusal: &crate::connect::mediator::SendRefusal) -> 
     CustomNotification::new(
         NOTIFICATION,
         Some(json!({
-            "content": format!(
-                "This agent's last reply to Keyring may not have arrived. {}",
-                refusal.line()
-            ),
+            "content": refusal_content(refusal),
             "meta": { "kind": SEND_REFUSED },
         })),
+    )
+}
+
+/// The same refusal as the `inbox` tool lists it for a host with no channel: its kind and the same fixed words.
+pub fn refusal_view(refusal: &crate::connect::mediator::SendRefusal) -> Value {
+    json!({ "kind": SEND_REFUSED, "content": refusal_content(refusal) })
+}
+
+fn refusal_content(refusal: &crate::connect::mediator::SendRefusal) -> String {
+    format!(
+        "This agent's last reply to Keyring may not have arrived. {}",
+        refusal.line()
     )
 }
 
