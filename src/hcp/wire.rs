@@ -481,6 +481,57 @@ pub struct GrantsRevoked {
 #[serde(deny_unknown_fields)]
 pub struct GrantsRevokedAck {}
 
+// ---- hcp/grants/read-own 0.1 and hcp/grants/relinquish 0.1 (HCP V1) ---------------------------------------------
+//
+// No VTI build serves these yet. Their shapes are the registry's bundles (`tests/fixtures/hcp/bundles/`, recorded in
+// its SOURCE.json); `tests/hcp_v1_shapes.rs` holds these types and the fake VTA's answers to them, and is where a
+// difference from VTI's V1 shows first.
+
+/// Reads the grant the agent acts under (closed). The token names the grant, so the request names none.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GrantsReadOwn {
+    pub access_token: String,
+}
+
+impl fmt::Debug for GrantsReadOwn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GrantsReadOwn")
+            .field("access_token", &"<redacted>")
+            .finish()
+    }
+}
+
+/// The answer: the grant in its current state, and the directives that apply to it, empty when none does (closed).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GrantsReadOwnResponse {
+    pub grant: Grant,
+    pub directives: Vec<Directive>,
+}
+
+/// Gives up the grant the agent acts under (closed). `grant_id` must be the grant `access_token` was issued under.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GrantsRelinquish {
+    pub grant_id: String,
+    pub access_token: String,
+}
+
+impl fmt::Debug for GrantsRelinquish {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GrantsRelinquish")
+            .field("grant_id", &self.grant_id)
+            .field("access_token", &"<redacted>")
+            .finish()
+    }
+}
+
+/// The answer: empty, HCP's `204 No Content` (closed).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantsRelinquishResponse {}
+
 // ---- task-consent/granted 0.1 ------------------------------------------------------------------------------------
 
 /// The VTA's word that a consent was granted (closed). Checked and otherwise ignored by the agent.
@@ -545,6 +596,15 @@ mod tests {
         }))
         .unwrap();
         assert!(!format!("{r:?}").contains("hcp_at_secret"));
+        let own = GrantsReadOwn {
+            access_token: "hcp_at_secret".into(),
+        };
+        assert!(!format!("{own:?}").contains("hcp_at_secret"));
+        let gone = GrantsRelinquish {
+            grant_id: "urn:uuid:00000000-0000-4000-8000-000000000001".into(),
+            access_token: "hcp_at_secret".into(),
+        };
+        assert!(!format!("{gone:?}").contains("hcp_at_secret"));
     }
 
     #[test]

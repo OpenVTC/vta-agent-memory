@@ -230,6 +230,18 @@ impl Wallet {
         }
     }
 
+    /// Replaces a held grant's record with `grant` as the provider now reports it (hcp/grants/read-own), and its
+    /// directives with `directives`. Tokens and copies are kept. Returns whether the grant was held; nothing is
+    /// kept for a grant no longer held.
+    pub fn refresh(&mut self, grant: Grant, directives: Vec<Directive>) -> bool {
+        let Some(held) = self.held.get_mut(&grant.grant_id) else {
+            return false;
+        };
+        held.grant = grant;
+        held.directives = directives;
+        true
+    }
+
     /// Stops using a grant: drops its tokens and every copy disclosed under it (HCP 6.2.2, 7.6). Returns whether
     /// the agent held it.
     pub fn forget(&mut self, grant_id: &str) -> bool {

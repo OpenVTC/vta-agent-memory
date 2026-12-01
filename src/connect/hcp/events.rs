@@ -50,6 +50,9 @@ pub mod kinds {
     pub const RECONNECTED: &str = "reconnected";
     /// The socket could not be rebuilt (`why`).
     pub const OFFLINE: &str = "offline";
+    /// The agent gave its grant up (hcp/grants/relinquish, HCP V1) (`grantId`, `outcome`: `relinquished`, or
+    /// `already-ended` when the VTA had ended it first).
+    pub const RELINQUISHED: &str = "relinquished";
     /// The owner stopped (`why`).
     pub const STOPPED: &str = "stopped";
 }

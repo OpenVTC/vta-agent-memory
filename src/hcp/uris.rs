@@ -17,6 +17,20 @@ pub const ENTRIES_QUERY: &str = "https://trusttasks.org/spec/hcp/entries/query/0
 pub const ENTRIES_QUERY_RESPONSE: &str =
     "https://trusttasks.org/spec/hcp/entries/query/0.1#response";
 
+/// Reads the grant the agent acts under, with the directives that apply to it (hcp/grants/read-own 0.1; HCP V1).
+/// No VTI build serves it yet: its shapes are the registry bundle's (`tests/fixtures/hcp/bundles/SOURCE.json`).
+pub const GRANTS_READ_OWN: &str = "https://trusttasks.org/spec/hcp/grants/read-own/0.1";
+/// The VTA's answer: the grant and its directives.
+pub const GRANTS_READ_OWN_RESPONSE: &str =
+    "https://trusttasks.org/spec/hcp/grants/read-own/0.1#response";
+
+/// Gives up the grant the agent acts under (hcp/grants/relinquish 0.1; HCP V1). As for read-own, the shapes are the
+/// registry bundle's until VTI serves it.
+pub const GRANTS_RELINQUISH: &str = "https://trusttasks.org/spec/hcp/grants/relinquish/0.1";
+/// The VTA's answer: the empty object.
+pub const GRANTS_RELINQUISH_RESPONSE: &str =
+    "https://trusttasks.org/spec/hcp/grants/relinquish/0.1#response";
+
 /// The VTA's notice that a grant was revoked, pushed to the VID the grant was issued to (hcp/grants/revoked 0.1).
 pub const GRANTS_REVOKED: &str = "https://trusttasks.org/spec/hcp/grants/revoked/0.1";
 /// The agent's acknowledgement of that notice, on the notice's thread.
@@ -63,6 +77,8 @@ mod tests {
             (GRANTS_REQUEST, GRANTS_REQUEST_RESPONSE),
             (ENTRIES_QUERY, ENTRIES_QUERY_RESPONSE),
             (GRANTS_REVOKED, GRANTS_REVOKED_RESPONSE),
+            (GRANTS_READ_OWN, GRANTS_READ_OWN_RESPONSE),
+            (GRANTS_RELINQUISH, GRANTS_RELINQUISH_RESPONSE),
         ] {
             assert_eq!(response, format!("{request}#response"));
             assert_eq!(base(response), request);

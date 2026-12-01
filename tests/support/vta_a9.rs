@@ -17,6 +17,13 @@
 //!   purpose the grant does not cover is `permissionDenied` (§7); entries are capped at the lesser of `maxEntries`
 //!   (default 5) and 20, never padded, each with `useUntil` = min(now + 1 h, the grant's `expiresAt`) (§5).
 //!
+//! - HCP V1's `hcp/grants/read-own` and `hcp/grants/relinquish`, which no VTI build serves yet: answered in the
+//!   registry bundles' shapes (`tests/fixtures/hcp/bundles/`), with the transcript's own refusals, in the query's
+//!   order (unknown token, another VID's, then the owner's dead token). read-own answers the grant as issued, its
+//!   current status, and the directives; relinquish checks `grantId` is the token's grant (`permissionDenied`
+//!   otherwise), ends the grant, records a `grant.revoked` audit event naming the client, and sends no notice.
+//!   Each shape the fake assumes is listed in `tests/hcp_v1_shapes.rs`.
+//!
 //! - `hcp/grants/revoked` (the push engine, TS `sendNotice`): [`FakeVta::send_notice`] pushes one attempt of a
 //!   grant's notice, the transcript's §11 as a fresh document with `threadId` = the grant's `noticeId` (minted
 //!   once), to the VID the grant was issued to. It is delivered only by an acknowledgement: a `#response` on the
@@ -173,6 +180,10 @@ pub struct FakeGrant {
     pub purposes: Vec<String>,
     pub categories: Vec<String>,
     pub revoked: bool,
+    /// Whether the agent gave it up (hcp/grants/relinquish); `revoked` is then true too.
+    pub relinquished: bool,
+    /// The grant as the fake issued it (the grant answer's `grant`), for hcp/grants/read-own.
+    pub issued: Value,
     /// Every token minted under the grant, oldest first.
     pub tokens: Vec<String>,
     /// Each token's `tokenExpiresAt`, in the same order.
@@ -187,6 +198,8 @@ pub struct Exchange {
     pub request: TrustTaskDoc,
     pub reply_thread_id: Option<String>,
     pub reply_type: String,
+    /// The answer as sent.
+    pub reply_text: String,
 }
 
 #[derive(Default)]
@@ -220,6 +233,8 @@ struct State {
     directives: Vec<Value>,
     /// While set, grants issued from now on are persistent: `grantType` `persistent`, `expiresAt` null.
     persistent: bool,
+    /// While set, hcp/grants/read-own answers a live grant with this `status` instead of `active`.
+    read_own_status: Option<String>,
 }
 
 /// One revocation notice of the push engine: minted once per grant, attempted until acknowledged.
@@ -361,6 +376,12 @@ impl FakeVta {
             .cloned()
             .expect("a pair to that VID");
         end.close();
+    }
+
+    /// From now on, hcp/grants/read-own answers a live grant with `status` (a provider that answers an ended grant
+    /// rather than refusing its token).
+    pub fn set_read_own_status(&self, status: &str) {
+        self.lock().read_own_status = Some(status.to_string());
     }
 
     /// Keyring's revoke: every token under the grant stops working.
@@ -669,6 +690,7 @@ impl FakeVta {
             request,
             reply_thread_id: reply_thread,
             reply_type,
+            reply_text: reply_text.clone(),
         });
         reply_text
     }
@@ -677,6 +699,8 @@ impl FakeVta {
         match uris::base(&request.type_uri) {
             uris::GRANTS_REQUEST => self.grant_request(request),
             uris::ENTRIES_QUERY => self.query(request),
+            uris::GRANTS_READ_OWN => self.read_own(request),
+            uris::GRANTS_RELINQUISH => self.relinquish(request),
             other => panic!("the fake VTA does not serve {other}"),
         }
     }
@@ -739,6 +763,8 @@ impl FakeVta {
                         .filter_map(|c| c.as_str().map(str::to_string))
                         .collect(),
                     revoked: false,
+                    relinquished: false,
+                    issued: Value::Null,
                     tokens: Vec::new(),
                     token_expires: Vec::new(),
                 });
@@ -785,7 +811,96 @@ impl FakeVta {
             p["grant"]["expiresAt"] = json!(expires_at);
         }
         p["grant"]["access"] = request.payload["access"].clone();
-        self.reply(request, response)
+        let answer = self.reply(request, response);
+        if let Some(g) = self
+            .lock()
+            .grants
+            .iter_mut()
+            .find(|g| g.grant_id == grant_id)
+        {
+            g.issued = answer.payload["grant"].clone();
+        }
+        answer
+    }
+
+    /// The grant a V1 request's token is under, checked in the query's order: an unknown token is
+    /// `hcp:invalidToken` whoever sends it; another VID's is `permissionDenied`; the owner's revoked or expired
+    /// one is `hcp:invalidToken`. The refusal is the answer to send.
+    fn token_grant(&self, request: &TrustTaskDoc) -> Result<FakeGrant, Box<TrustTaskDoc>> {
+        let token = request.payload["accessToken"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let now = timestamp(self.clock.now());
+        let grant = self
+            .lock()
+            .grants
+            .iter()
+            .find(|g| g.tokens.contains(&token))
+            .cloned();
+        let Some(grant) = grant else {
+            return Err(Box::new(self.refuse(request, 13, Some(0))));
+        };
+        if request.issuer.as_deref() != Some(grant.client.as_str()) {
+            return Err(Box::new(self.refuse(request, 6, None)));
+        }
+        let token_expired = grant
+            .tokens
+            .iter()
+            .zip(&grant.token_expires)
+            .any(|(t, e)| *t == token && *e <= now);
+        if grant.revoked || grant.expires_at <= now || token_expired {
+            return Err(Box::new(self.refuse(request, 13, Some(0))));
+        }
+        Ok(grant)
+    }
+
+    /// hcp/grants/read-own 0.1 (HCP V1): the grant under which the token was issued, as issued, with the person's
+    /// directives. Assumed shape: the registry bundle's response, `{ grant, directives }`.
+    fn read_own(&self, request: &TrustTaskDoc) -> TrustTaskDoc {
+        let grant = match self.token_grant(request) {
+            Ok(g) => g,
+            Err(refusal) => return *refusal,
+        };
+        let (status, directives) = {
+            let s = self.lock();
+            (s.read_own_status.clone(), s.directives.clone())
+        };
+        let mut issued = grant.issued.clone();
+        issued["status"] = json!(status.unwrap_or_else(|| "active".to_string()));
+        self.envelope(
+            request,
+            uris::GRANTS_READ_OWN_RESPONSE,
+            json!({ "grant": issued, "directives": directives }),
+        )
+    }
+
+    /// hcp/grants/relinquish 0.1 (HCP V1): `grantId` must be the token's grant (else `permissionDenied`, the
+    /// transcript's §6 refusal); the grant ends at once, a `grant.revoked` audit event names the client as
+    /// initiator, and no notice is sent (HCP 5.2.7). Assumed answer: the empty object.
+    fn relinquish(&self, request: &TrustTaskDoc) -> TrustTaskDoc {
+        let grant = match self.token_grant(request) {
+            Ok(g) => g,
+            Err(refusal) => return *refusal,
+        };
+        if request.payload["grantId"].as_str() != Some(grant.grant_id.as_str()) {
+            return self.refuse(request, 6, None);
+        }
+        let now = timestamp(self.clock.now());
+        {
+            let mut s = self.lock();
+            if let Some(g) = s.grants.iter_mut().find(|g| g.grant_id == grant.grant_id) {
+                g.revoked = true;
+                g.relinquished = true;
+            }
+            s.audit.push(json!({
+                "type": "grant.revoked",
+                "grantId": grant.grant_id,
+                "initiator": grant.client,
+                "at": now,
+            }));
+        }
+        self.envelope(request, uris::GRANTS_RELINQUISH_RESPONSE, json!({}))
     }
 
     fn query(&self, request: &TrustTaskDoc) -> TrustTaskDoc {

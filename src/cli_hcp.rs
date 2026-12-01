@@ -5,6 +5,9 @@
 //!   questions read one per line on stdin, each answer one JSON line on stdout, until end of input, `quit`, or the
 //!   person revokes the grant. Revocation notices are handled the whole time.
 //! - **`hcp ask <question>…`** does the same with the questions given, then stops.
+//!   Two lines are commands, not questions (HCP V1; no VTI build serves them yet, see [`crate::hcp::own_grant`]):
+//!   [`GRANT_COMMAND`] prints the grant as the VTA holds it now, and [`RELINQUISH_COMMAND`] gives the grant up and
+//!   ends the session.
 //! - **`hcp status`** and **`hcp follow`** read files only and never connect, like `status` and `inbox --follow`.
 //!
 //! **One owner.** `connect` and `ask` take the HCP identity's owner lock before anything else
@@ -32,6 +35,7 @@ use crate::hcp::agent::{Agent, AgentError};
 use crate::hcp::correlate::ExchangeError;
 use crate::hcp::document::timestamp;
 use crate::hcp::grant::{GrantOutcome, Held};
+use crate::hcp::own_grant::{ReadOwnOutcome, RelinquishOutcome};
 use crate::hcp::query::{QueryInput, QueryOutcome};
 use crate::hcp::results::{ModelResult, guard};
 use crate::hcp::transport::HcpTransport;
@@ -448,6 +452,129 @@ pub fn answer_line(question: &str, result: &ModelResult) -> String {
     json!({ "question": question, "result": result }).to_string()
 }
 
+/// The line on stdin that prints the session's grant as the VTA holds it now (hcp/grants/read-own).
+pub const GRANT_COMMAND: &str = "/grant";
+/// The line on stdin that gives the session's grant up (hcp/grants/relinquish) and ends the session.
+pub const RELINQUISH_COMMAND: &str = "/relinquish";
+
+/// Runs `op` once more after renewing the token by resubmitting on `thread_id`, when the first answer was that
+/// every token had expired (as [`ask`] does for a query).
+async fn renewed<T, O, F, Fut>(
+    agent: &Agent<T>,
+    op: F,
+    expired: impl Fn(&O) -> Option<String>,
+) -> Result<O, AgentError>
+where
+    T: HcpTransport,
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<O, AgentError>>,
+{
+    let first = op().await?;
+    let Some(thread_id) = expired(&first) else {
+        return Ok(first);
+    };
+    match agent.resubmit(&thread_id).await {
+        Ok(GrantOutcome::Granted(_)) => op().await,
+        _ => Ok(first),
+    }
+}
+
+/// [`GRANT_COMMAND`]'s JSON line: the grant's terms as the VTA holds them now, and how many directives apply. Never
+/// a token, and never a directive's text (directives are applied in code, not shown).
+pub async fn grant_line<T: HcpTransport>(agent: &Agent<T>, grant_id: &str) -> String {
+    let outcome = renewed(
+        agent,
+        || agent.read_own_grant(grant_id),
+        |o| match o {
+            ReadOwnOutcome::TokenExpired { thread_id, .. } => Some(thread_id.clone()),
+            _ => None,
+        },
+    )
+    .await;
+    let line = match outcome {
+        Ok(ReadOwnOutcome::Grant { grant, directives }) => json!({ "grant": {
+            "grantId": grant.grant_id,
+            "status": grant.status,
+            "grantType": grant.grant_type,
+            "issuedAt": grant.issued_at,
+            "expiresAt": grant.expires_at,
+            "access": grant.access,
+        }, "directives": directives.len() }),
+        Ok(ReadOwnOutcome::Ended { grant_id, status }) => {
+            json!({ "grant": { "grantId": grant_id, "status": status } })
+        }
+        Ok(ReadOwnOutcome::Refused { code, message, .. }) => {
+            json!({ "grant": { "grantId": grant_id, "error": code, "message": message } })
+        }
+        Ok(ReadOwnOutcome::TokenExpired { .. }) => {
+            json!({ "grant": { "grantId": grant_id, "error": "tokenExpired" } })
+        }
+        Ok(ReadOwnOutcome::NoGrant { .. }) => {
+            json!({ "grant": { "grantId": grant_id, "error": "noGrant" } })
+        }
+        Err(e) => json!({ "grant": { "grantId": grant_id, "error": e.to_string() } }),
+    }
+    .to_string();
+    if agent.contains_token(&line) {
+        return json!({ "grant": { "grantId": grant_id, "error": "withheld" } }).to_string();
+    }
+    line
+}
+
+/// Gives the grant up for [`RELINQUISH_COMMAND`]: writes its JSON line, and on success the events line. Answers
+/// whether the grant is now over (relinquished, or already ended at the VTA).
+pub async fn relinquish_line<T: HcpTransport>(
+    agent: &Agent<T>,
+    grant_id: &str,
+    out: &mut (dyn Write + Send),
+    paths: &HcpPaths,
+) -> anyhow::Result<bool> {
+    let outcome = renewed(
+        agent,
+        || agent.relinquish(grant_id),
+        |o| match o {
+            RelinquishOutcome::TokenExpired { thread_id, .. } => Some(thread_id.clone()),
+            _ => None,
+        },
+    )
+    .await;
+    let ended = match &outcome {
+        Ok(RelinquishOutcome::Relinquished { .. }) => Some("relinquished"),
+        Ok(RelinquishOutcome::AlreadyEnded { .. }) => Some("already-ended"),
+        _ => None,
+    };
+    if let Some(how) = ended {
+        note(
+            paths,
+            kinds::RELINQUISHED,
+            json!({ "grantId": grant_id, "outcome": how }),
+        );
+        writeln!(
+            out,
+            "{}",
+            json!({ "stopped": "relinquished", "grantId": grant_id, "outcome": how })
+        )?;
+        out.flush()?;
+        return Ok(true);
+    }
+    let why = match outcome {
+        Ok(RelinquishOutcome::Refused { code, message, .. }) => {
+            json!({ "error": code, "message": message })
+        }
+        Ok(RelinquishOutcome::TokenExpired { .. }) => json!({ "error": "tokenExpired" }),
+        Ok(RelinquishOutcome::NoGrant { .. }) => json!({ "error": "noGrant" }),
+        Err(e) => json!({ "error": e.to_string() }),
+        Ok(_) => json!({}),
+    };
+    writeln!(
+        out,
+        "{}",
+        json!({ "relinquish": { "grantId": grant_id, "result": why } })
+    )?;
+    out.flush()?;
+    Ok(false)
+}
+
 /// Whether a line on stdin ends the session.
 pub fn is_quit(line: &str) -> bool {
     matches!(line.trim(), "quit" | "exit")
@@ -741,8 +868,9 @@ pub mod owner {
     }
 }
 
-/// Questions from `lines`, each answered on `out` as one JSON line, until end of input, `quit`, or the revocation of
-/// `grant_id` (seen on `revoked`). Answers why it stopped.
+/// Questions from `lines`, each answered on `out` as one JSON line, until end of input, `quit`, [`RELINQUISH_COMMAND`]
+/// (`"relinquished"`), or the revocation of `grant_id` (seen on `revoked`). [`GRANT_COMMAND`] prints the grant.
+/// Answers why it stopped.
 pub async fn answer_lines<T, L>(
     agent: &Agent<T>,
     grant_id: &str,
@@ -829,7 +957,14 @@ where
         if !question.is_empty() && agent.is_revoked(grant_id) {
             return revoked_before_the_ack(grant_id, out, &mut revoked).await;
         }
-        if !question.is_empty() {
+        if question == GRANT_COMMAND {
+            writeln!(out, "{}", grant_line(agent, grant_id).await)?;
+            out.flush()?;
+        } else if question == RELINQUISH_COMMAND {
+            if relinquish_line(agent, grant_id, out, paths).await? {
+                return Ok("relinquished");
+            }
+        } else if !question.is_empty() {
             let result = ask(agent, grant_id, question, purpose, paths).await;
             writeln!(out, "{}", answer_line(question, &result))?;
             out.flush()?;

@@ -24,6 +24,8 @@
 //! - [`match_number`]: the four digits the person compares on the phone.
 //! - [`wallet`]: the grants and tokens held, in memory only; views without tokens.
 //! - [`query`]: querying the person's context under a grant, each copy's `useUntil` capped.
+//! - [`own_grant`]: HCP V1's reads of the agent's own grant (hcp/grants/read-own) and its relinquishment
+//!   (hcp/grants/relinquish), in the registry bundles' shapes until VTI serves them.
 //! - [`notice`]: the revocation notice (checked, handled once, acknowledged every time; [`notice::NoticeLog`]) and
 //!   the advisory consent notice.
 //! - [`results`]: what a model sees of a query (directives applied in code, a last guard against any token), and
@@ -36,6 +38,7 @@ pub mod document;
 pub mod grant;
 pub mod match_number;
 pub mod notice;
+pub mod own_grant;
 pub mod query;
 pub mod reply;
 pub mod results;
