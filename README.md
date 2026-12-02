@@ -28,14 +28,28 @@ A Claude Code plugin with:
 
 ## Install
 
-Needs Rust 1.95+, and a VTA you are already logged into with
-[`pnm`](https://github.com/OpenVTC/verifiable-trust-infrastructure).
+Needs a VTA you are already logged into with
+[`pnm`](https://github.com/OpenVTC/verifiable-trust-infrastructure). Rust is not needed if a prebuilt binary exists
+for your machine.
 
 ```bash
 git clone https://github.com/OpenVTC/vta-agent-memory
 cd vta-agent-memory
-scripts/install.sh          # cargo install, into ~/.cargo/bin
+scripts/install.sh          # prebuilt binary into ~/.cargo/bin, or cargo if there is none
 ```
+
+Or, without a clone, the one-liner (it downloads the latest release's binary for your machine, checks it against the
+release's `SHA256SUMS`, and installs it to `~/.cargo/bin`; it never builds):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/OpenVTC/vta-agent-memory/main/scripts/install.sh | bash
+```
+
+Prebuilt binaries are published with each release for Linux (x86_64, aarch64) and macOS (arm64, x86_64). The Linux
+binary needs `libdbus-1` installed. A checksum mismatch stops the install and installs nothing. When there is no
+prebuilt binary (another platform, no such release, no network) `scripts/install.sh` from a clone falls back to
+building with cargo, which needs Rust 1.95+; `--from-source` skips the download, `--version vX.Y.Z` picks a release,
+`--dry-run` shows what it would do. Releases are built by `.github/workflows/release.yml` on a `v*` tag.
 
 Then add it to Claude Code. **Two steps** — `claude plugin install <name>`
 resolves from *configured marketplaces*, so on its own it reports
