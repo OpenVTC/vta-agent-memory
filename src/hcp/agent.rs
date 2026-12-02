@@ -98,6 +98,8 @@ pub enum AgentError {
     PersistentGrant,
     /// No grant request was opened on this thread.
     UnknownThread(String),
+    /// The VTA's discovery answer does not list the task, so nothing was sent ([`super::discovery`]).
+    NotServed { type_uri: String },
 }
 
 impl fmt::Display for AgentError {
@@ -113,6 +115,11 @@ impl fmt::Display for AgentError {
                 write!(f, "this agent never asks for a persistent grant")
             }
             AgentError::UnknownThread(t) => write!(f, "no grant request on thread {t}"),
+            AgentError::NotServed { type_uri } => write!(
+                f,
+                "the VTA does not list {type_uri} in trust-task-discovery, so it was not sent: this VTA may be \
+                 older than the task or built without HCP"
+            ),
         }
     }
 }
@@ -159,6 +166,10 @@ pub struct Agent<T> {
     pub(crate) seen_consents: Mutex<SeenConsents>,
     /// How many pushes [`Agent::serve`] has read and not yet finished handling (a notice's acknowledgement included).
     pub(crate) pushes_pending: tokio::sync::watch::Sender<usize>,
+    /// Whether an HCP task is checked against the VTA's discovery answer before it is sent (on by default).
+    pub(crate) discovery_gate: bool,
+    /// The `hcp/*` tasks the VTA's discovery answer listed, once it gave one.
+    pub(crate) served: Mutex<Option<HashSet<String>>>,
 }
 
 impl<T> fmt::Debug for Agent<T> {
@@ -196,6 +207,8 @@ impl<T: HcpTransport> Agent<T> {
             on_consent_granted: None,
             seen_consents: Mutex::default(),
             pushes_pending: tokio::sync::watch::Sender::new(0),
+            discovery_gate: true,
+            served: Mutex::default(),
         }
     }
 
@@ -286,6 +299,17 @@ impl<T: HcpTransport> Agent<T> {
     /// unsigned pipeline error passes them and is returned (see the module docs). No reply in time is
     /// [`ExchangeError::Timeout`].
     pub(crate) async fn exchange(
+        &self,
+        type_uri: &str,
+        payload: Value,
+        thread: Option<&str>,
+    ) -> Result<Received, AgentError> {
+        self.require_served(type_uri).await?;
+        self.exchange_ungated(type_uri, payload, thread).await
+    }
+
+    /// [`Agent::exchange`] without the discovery check (the discovery request itself, and the gate being off).
+    pub(crate) async fn exchange_ungated(
         &self,
         type_uri: &str,
         payload: Value,

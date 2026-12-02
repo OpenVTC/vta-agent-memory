@@ -240,6 +240,8 @@ pub mod failed_words {
     pub const BUSY: &str = "Another question is still being answered. Try again in a moment.";
     pub const REFUSED_REPLY: &str =
         "The answer from the person's context could not be checked, so it was not used.";
+    pub const NOT_SERVED: &str = "The person's VTA does not offer this. It may be too old, or built without \
+        context access. Nothing was sent.";
     pub const OTHER: &str = "The question could not be asked.";
 }
 
@@ -250,6 +252,7 @@ fn failed(agent_error: AgentError, purpose: &str) -> ModelResult {
         AgentError::Exchange(ExchangeError::Gone(_)) => failed_words::GONE,
         AgentError::Exchange(ExchangeError::Busy { .. }) => failed_words::BUSY,
         AgentError::Reply(_) => failed_words::REFUSED_REPLY,
+        AgentError::NotServed { .. } => failed_words::NOT_SERVED,
         _ => failed_words::OTHER,
     };
     ModelResult {
@@ -561,6 +564,15 @@ pub async fn relinquish_line<T: HcpTransport>(
         Ok(RelinquishOutcome::Refused { code, message, .. }) => {
             json!({ "error": code, "message": message })
         }
+        // Not a final refusal: nothing ended, the grant is kept, and `/relinquish` may be sent again.
+        Ok(RelinquishOutcome::Unavailable {
+            message,
+            retry_after,
+            ..
+        }) => json!({
+            "error": "unavailable", "retryable": true, "message": message, "retryAfter": retry_after,
+            "note": "The VTA could not take this just now. The grant is kept; try /relinquish again later.",
+        }),
         Ok(RelinquishOutcome::TokenExpired { .. }) => json!({ "error": "tokenExpired" }),
         Ok(RelinquishOutcome::NoGrant { .. }) => json!({ "error": "noGrant" }),
         Err(e) => json!({ "error": e.to_string() }),

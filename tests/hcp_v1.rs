@@ -317,3 +317,105 @@ async fn a_relinquishment_naming_another_grant_is_permission_denied_and_ends_not
     assert!(!s.vta.grants()[0].relinquished);
     assert!(s.vta.audit().is_empty());
 }
+
+#[tokio::test]
+async fn a_task_the_vta_does_not_list_is_refused_locally_and_nothing_is_sent() {
+    let s = setup();
+    let g = granted(&s).await;
+    // The list is asked for once, on the first HCP task, and kept: a VTA that narrows it later is not asked again.
+    s.vta
+        .serve_only(&[uris::GRANTS_REQUEST, uris::ENTRIES_QUERY]);
+    assert!(matches!(
+        s.agent.read_own_grant(&g.grant_id).await,
+        Ok(ReadOwnOutcome::Grant { .. })
+    ));
+    assert_eq!(s.vta.discovery_requests().len(), 1);
+
+    // A new agent meets the narrower list.
+    let s2 = setup();
+    s2.vta
+        .serve_only(&[uris::GRANTS_REQUEST, uris::ENTRIES_QUERY]);
+    let g2 = granted(&s2).await;
+    let outcome = s2.agent.read_own_grant(&g2.grant_id).await;
+    match outcome {
+        Err(AgentError::NotServed { type_uri }) => assert_eq!(type_uri, uris::GRANTS_READ_OWN),
+        other => panic!("expected NotServed, got {other:?}"),
+    }
+    let relinquished = s2.agent.relinquish(&g2.grant_id).await;
+    assert!(
+        matches!(relinquished, Err(AgentError::NotServed { .. })),
+        "{relinquished:?}"
+    );
+    assert!(s2.agent.grant(&g2.grant_id).is_some(), "the grant is kept");
+    let sent: Vec<_> = s2
+        .vta
+        .received()
+        .iter()
+        .map(|x| x.request.type_uri.clone())
+        .collect();
+    assert!(
+        sent.iter().all(|t| t == uris::GRANTS_REQUEST),
+        "nothing of the refused tasks went out: {sent:?}"
+    );
+    assert_eq!(
+        s2.vta.discovery_requests().len(),
+        1,
+        "asked once, then remembered"
+    );
+}
+
+#[tokio::test]
+async fn discovery_asks_for_the_hcp_tasks_and_every_request_threads_its_reply_on_its_own_id() {
+    let s = setup();
+    let g = granted(&s).await;
+    s.agent.read_own_grant(&g.grant_id).await.unwrap();
+    let asked = s.vta.discovery_requests();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].type_uri, uris::TRUST_TASK_DISCOVERY);
+    assert_eq!(asked[0].payload, json!({ "patterns": ["hcp/*"] }));
+    for x in s.vta.received() {
+        if x.request.thread_id.is_none() {
+            assert_eq!(
+                x.reply_thread_id.as_deref(),
+                Some(x.request.id.as_str()),
+                "{}",
+                x.request.type_uri
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_vta_that_denies_discovery_does_not_block_the_request() {
+    let s = setup();
+    s.vta.deny_discovery();
+    let g = granted(&s).await;
+    let outcome = s.agent.read_own_grant(&g.grant_id).await.unwrap();
+    assert!(
+        matches!(outcome, ReadOwnOutcome::Grant { .. }),
+        "{outcome:?}"
+    );
+    assert!(
+        s.vta.discovery_requests().len() >= 2,
+        "not remembered, so asked again"
+    );
+}
+
+#[tokio::test]
+async fn an_unavailable_relinquish_is_retryable_not_a_refusal_and_keeps_the_grant() {
+    let s = setup();
+    let g = granted(&s).await;
+    s.vta.set_relinquish_unavailable(true);
+    let outcome = s.agent.relinquish(&g.grant_id).await.unwrap();
+    assert!(
+        matches!(&outcome, RelinquishOutcome::Unavailable { grant_id, .. } if *grant_id == g.grant_id),
+        "{outcome:?}"
+    );
+    assert!(s.agent.grant(&g.grant_id).is_some());
+    s.vta.set_relinquish_unavailable(false);
+    let again = s.agent.relinquish(&g.grant_id).await.unwrap();
+    assert!(
+        matches!(again, RelinquishOutcome::Relinquished { .. }),
+        "{again:?}"
+    );
+}

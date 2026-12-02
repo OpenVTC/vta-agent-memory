@@ -56,6 +56,12 @@ pub const TASK_CONSENT_GRANTED: &str = "https://trusttasks.org/spec/task-consent
 /// A held request's next step: wait, then resubmit (trust-task-next-step 0.1).
 pub const TRUST_TASK_NEXT_STEP: &str = "https://trusttasks.org/spec/trust-task-next-step/0.1";
 
+/// Which tasks the VTA serves (trust-task-discovery 0.4). VTI admits it for an agent with no ACL entry.
+pub const TRUST_TASK_DISCOVERY: &str = "https://trusttasks.org/spec/trust-task-discovery/0.4";
+/// The VTA's answer: a `supportedTypes` list.
+pub const TRUST_TASK_DISCOVERY_RESPONSE: &str =
+    "https://trusttasks.org/spec/trust-task-discovery/0.4#response";
+
 /// A refusal (trust-task-error 0.6).
 pub const TRUST_TASK_ERROR: &str = "https://trusttasks.org/spec/trust-task-error/0.6";
 

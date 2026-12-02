@@ -224,6 +224,14 @@ struct State {
     holds: HashMap<String, Hold>,
     grants: Vec<FakeGrant>,
     received: Vec<Exchange>,
+    /// The `hcp/*` tasks discovery lists; every one the fake serves when unset.
+    served: Option<Vec<String>>,
+    /// While set, discovery answers `permissionDenied`, as a VTA older than VTI #2962 does.
+    discovery_denied: bool,
+    /// While set, hcp/grants/relinquish answers `unavailable` (retryable) and ends nothing.
+    relinquish_unavailable: bool,
+    /// The discovery requests received (they are not in `received`, nor do they use up an injection).
+    discoveries: Vec<TrustTaskDoc>,
     hint: Option<Value>,
     tokens_minted: u32,
     /// The person's entries: text and category, newest first.
@@ -521,6 +529,25 @@ impl FakeVta {
         self.lock().grants.clone()
     }
 
+    pub fn discovery_requests(&self) -> Vec<TrustTaskDoc> {
+        self.lock().discoveries.clone()
+    }
+
+    /// Discovery lists only these tasks (type URIs without a version fragment).
+    pub fn serve_only(&self, tasks: &[&str]) {
+        self.lock().served = Some(tasks.iter().map(|t| t.to_string()).collect());
+    }
+
+    /// Relinquishments are answered `unavailable` (retryable, VTI's throttle) from now on, or normally again.
+    pub fn set_relinquish_unavailable(&self, on: bool) {
+        self.lock().relinquish_unavailable = on;
+    }
+
+    /// Discovery answers `permissionDenied` from now on.
+    pub fn deny_discovery(&self) {
+        self.lock().discovery_denied = true;
+    }
+
     pub fn received(&self) -> Vec<Exchange> {
         self.lock().received.clone()
     }
@@ -723,7 +750,11 @@ impl FakeVta {
                     let thread = doc.thread_id.clone().unwrap_or_else(|| doc.id.clone());
                     let (injected, last) = {
                         let mut s = self.lock();
-                        let injected = s.inject.pop_front().unwrap_or_default();
+                        let injected = if uris::base(&doc.type_uri) == uris::TRUST_TASK_DISCOVERY {
+                            Vec::new()
+                        } else {
+                            s.inject.pop_front().unwrap_or_default()
+                        };
                         let last = s.last_reply.insert(thread.clone(), reply.clone());
                         (injected, last)
                     };
@@ -802,6 +833,9 @@ impl FakeVta {
                     .expect("the fake signs");
                 (signed.text, signed.doc.type_uri, signed.doc.thread_id)
             };
+        if uris::base(&request.type_uri) == uris::TRUST_TASK_DISCOVERY {
+            return reply_text;
+        }
         self.lock().received.push(Exchange {
             request_text: text.to_string(),
             request,
@@ -818,8 +852,42 @@ impl FakeVta {
             uris::ENTRIES_QUERY => self.query(request),
             uris::GRANTS_READ_OWN => self.read_own(request),
             uris::GRANTS_RELINQUISH => self.relinquish(request),
+            uris::TRUST_TASK_DISCOVERY => self.discovery(request),
             other => panic!("the fake VTA does not serve {other}"),
         }
+    }
+
+    /// The answer to trust-task-discovery 0.4: the `hcp/*` tasks served (VTI #2962 answers an agent with no ACL
+    /// entry with these), or `permissionDenied` as a VTA before that does.
+    fn discovery(&self, request: &TrustTaskDoc) -> TrustTaskDoc {
+        let (served, denied) = {
+            let mut s = self.lock();
+            s.discoveries.push(request.clone());
+            let all = [
+                uris::GRANTS_REQUEST,
+                uris::ENTRIES_QUERY,
+                uris::GRANTS_READ_OWN,
+                uris::GRANTS_RELINQUISH,
+            ];
+            (
+                s.served
+                    .clone()
+                    .unwrap_or_else(|| all.iter().map(|t| t.to_string()).collect()),
+                s.discovery_denied,
+            )
+        };
+        if denied {
+            return self.envelope(
+                request,
+                uris::TRUST_TASK_ERROR,
+                json!({ "code": "permissionDenied", "retryable": false, "message": "not allowed" }),
+            );
+        }
+        self.envelope(
+            request,
+            uris::TRUST_TASK_DISCOVERY_RESPONSE,
+            json!({ "supportedTypes": served, "frameworkVersion": "0.6.0" }),
+        )
     }
 
     fn grant_request(&self, request: &TrustTaskDoc) -> TrustTaskDoc {
@@ -1001,6 +1069,13 @@ impl FakeVta {
         };
         if request.payload["grantId"].as_str() != Some(grant.grant_id.as_str()) {
             return self.refuse(request, 6, None);
+        }
+        if self.lock().relinquish_unavailable {
+            return self.envelope(
+                request,
+                uris::TRUST_TASK_ERROR,
+                json!({ "code": "unavailable", "retryable": true, "message": "try again shortly" }),
+            );
         }
         let now = timestamp(self.clock.now());
         {

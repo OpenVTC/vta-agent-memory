@@ -33,6 +33,9 @@ use super::wire::{
 /// The only grant status under which the agent keeps using a grant.
 pub const ACTIVE: &str = "active";
 
+/// The framework code a provider answers a relinquishment with when it cannot take it now: try again later.
+pub const UNAVAILABLE: &str = "unavailable";
+
 /// How reading the agent's own grant ended. A refusal is an outcome, not an error.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ReadOwnOutcome {
@@ -66,6 +69,14 @@ pub enum RelinquishOutcome {
     /// The provider answered [`INVALID_TOKEN`]: the grant had already ended (revoked, expired, or relinquished by
     /// an earlier document whose answer was lost). The agent has forgotten it.
     AlreadyEnded { grant_id: String },
+    /// The provider answered `unavailable` (it throttles relinquishments, VTI hcp.md): nothing ended, the grant is
+    /// kept, and relinquishing again later is the way on. Not a final refusal.
+    Unavailable {
+        grant_id: String,
+        message: String,
+        /// When to try again, an instant, if the provider said.
+        retry_after: Option<String>,
+    },
     /// Any other refusal. The grant is kept.
     Refused {
         grant_id: String,
@@ -211,6 +222,13 @@ impl<T: HcpTransport> Agent<T> {
                     self.forget_grant(grant_id);
                     return Ok(RelinquishOutcome::AlreadyEnded {
                         grant_id: grant_id.to_string(),
+                    });
+                }
+                if e.code == UNAVAILABLE {
+                    return Ok(RelinquishOutcome::Unavailable {
+                        grant_id: grant_id.to_string(),
+                        message: e.message.unwrap_or_default(),
+                        retry_after: e.retry_after,
                     });
                 }
                 Ok(RelinquishOutcome::Refused {

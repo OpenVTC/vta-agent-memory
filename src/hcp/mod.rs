@@ -13,6 +13,7 @@
 //!
 //! - [`uris`]: the type URIs, as the transcript spells them.
 //! - [`wire`]: the documents and payloads as serde types; no I/O.
+//! - [`discovery`]: asking the VTA which `hcp/*` tasks it serves, and refusing locally one it does not list.
 //! - [`document`]: building a document, signing it for `authentication`, and verifying a received one's proof.
 //! - [`transport`]: the [`transport::HcpTransport`] trait the core is written against (a request returns its
 //!   reply, matched on the thread by vta-sdk 0.98, VTI #2906), and an in-memory pair that mirrors that matching.
@@ -35,6 +36,7 @@
 pub mod agent;
 pub mod clock;
 pub mod correlate;
+pub mod discovery;
 pub mod document;
 pub mod grant;
 pub mod match_number;

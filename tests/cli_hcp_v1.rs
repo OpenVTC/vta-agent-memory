@@ -166,3 +166,32 @@ async fn a_grant_already_ended_at_the_vta_ends_the_session_and_with_none_held_it
     assert_eq!(why, "end of input");
     assert_eq!(lines[0]["relinquish"]["result"]["error"], "noGrant");
 }
+
+#[tokio::test]
+async fn an_unavailable_relinquish_is_retryable_keeps_the_grant_and_the_session_and_can_be_sent_again()
+ {
+    let s = setup();
+    let grant = paired(&s).await;
+    s.vta.set_relinquish_unavailable(true);
+    let (why, lines, _) = session(
+        &s,
+        &grant,
+        &format!("{RELINQUISH_COMMAND}\n{RELINQUISH_COMMAND}\n"),
+    )
+    .await;
+    assert_eq!(why, "end of input", "the session goes on");
+    assert_eq!(lines.len(), 2);
+    for line in &lines {
+        assert_eq!(line["relinquish"]["result"]["error"], "unavailable");
+        assert_eq!(line["relinquish"]["result"]["retryable"], true);
+        assert!(line.get("stopped").is_none(), "not a final outcome: {line}");
+    }
+    assert!(s.agent.grant(&grant).is_some(), "the grant is kept");
+    assert!(!s.vta.grants()[0].relinquished);
+
+    // The VTA recovers: the same command now ends the grant.
+    s.vta.set_relinquish_unavailable(false);
+    let (why, lines, _) = session(&s, &grant, &format!("{RELINQUISH_COMMAND}\n")).await;
+    assert_eq!(why, "relinquished");
+    assert_eq!(lines[0]["outcome"], "relinquished");
+}
