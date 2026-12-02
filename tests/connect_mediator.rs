@@ -142,6 +142,16 @@ fn a_problem_report_is_classified_by_its_code() {
         // the `e.p.` prefix.
         ("e.p.delivery.refused", Some(SendRefusal::DeliveryRefused)),
         ("delivery.refused", Some(SendRefusal::DeliveryRefused)),
+        // The mediator's socket notices, as it writes them (`w.websocket.duplicate-channel`): a second socket for this
+        // DID, not a refusal of a send.
+        (
+            "w.websocket.duplicate-channel",
+            Some(SendRefusal::SocketReplaced),
+        ),
+        (
+            "w.websocket.duplicate-channel-refused",
+            Some(SendRefusal::SocketRefused),
+        ),
         // Any other code from the mediator is held, not ignored: whether it refused a send is not known.
         (
             "e.p.authorization.sender.mismatch",
@@ -211,6 +221,14 @@ fn the_cannot_send_line_is_the_plans_and_a_full_queue_is_worded_as_a_wait() {
     assert_ne!(unknown, CANNOT_SEND_LINE);
     assert!(!unknown.contains("administrator"), "{unknown}");
     assert!(SendRefusal::Unclassified("e.p.x".into()).is_temporary());
+    for dup in [SendRefusal::SocketReplaced, SendRefusal::SocketRefused] {
+        assert!(dup.is_temporary(), "{dup:?}");
+        assert!(
+            dup.line().contains("Claude Code"),
+            "{dup:?}: says what to do"
+        );
+        assert_ne!(dup.line(), unknown, "{dup:?}: not the unclassified line");
+    }
 }
 
 // --- the owner's loop -----------------------------------------------------------------------------------------------

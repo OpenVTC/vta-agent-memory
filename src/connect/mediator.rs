@@ -140,6 +140,15 @@ pub enum SendRefusal {
     /// account on that mediator. On another mediator that is the likely cause, not a measured one. Held like a full
     /// queue: nothing changes on this side.
     DeliveryRefused,
+    /// `websocket.duplicate-channel`: not a refusal of a send. The mediator allows one websocket per DID and tells the
+    /// socket it displaced that a newer one for the same DID replaced it (`handlers/websocket/reports.rs`,
+    /// `CloseReason::Replaced`). Something else on this machine, or another machine, connected as this agent: the
+    /// session-start memory hook and a second Claude Code session each connect as the agent (read from the code, not
+    /// measured). The session reconnects by itself; sends wait a moment so the two do not talk over each other.
+    SocketReplaced,
+    /// `websocket.duplicate-channel-refused`: the same, on a mediator that keeps the older socket and refuses the
+    /// newer one. This session is the newer one, and it is not connected until the other lets go.
+    SocketRefused,
     /// Any other problem report from the mediator, with its code (empty when it had none): held like a full queue,
     /// because whether it refused a send of ours is not known.
     Unclassified(String),
@@ -159,6 +168,18 @@ impl SendRefusal {
                  for that reason. Update the Keyring app on the phone to the current build, then try again later. The \
                  next message waits a moment before it goes."
             }
+            Self::SocketReplaced => {
+                "Another connection for this agent's identity took over the mediator socket (a second Claude Code \
+                 session, another vta-agent-memory process, or the same agent on another machine). This session \
+                 reconnects by itself and the next message waits a moment. If it keeps happening, close the other \
+                 session or process that uses this agent."
+            }
+            Self::SocketRefused => {
+                "The mediator already has a live connection for this agent's identity, so this session's connection \
+                 was refused and nothing is sent from here until the other lets go. Close the other Claude Code \
+                 session or vta-agent-memory process that uses this agent (it may be on another machine), then try \
+                 again."
+            }
             Self::Unclassified(_) => {
                 "Your mediator turned down something this agent sent, for a reason this plugin doesn't know. The next \
                  message waits a moment before it goes."
@@ -172,7 +193,11 @@ impl SendRefusal {
     pub fn is_temporary(&self) -> bool {
         matches!(
             self,
-            Self::QueueFull(_) | Self::DeliveryRefused | Self::Unclassified(_)
+            Self::QueueFull(_)
+                | Self::DeliveryRefused
+                | Self::SocketReplaced
+                | Self::SocketRefused
+                | Self::Unclassified(_)
         )
     }
 }
@@ -202,6 +227,14 @@ pub fn send_refusal(message: &Value, mediator_did: &str) -> Option<SendRefusal> 
         "delivery.refused" => {
             tracing::warn!(detail = %report_detail(message), "the mediator refused delivery of a send");
             SendRefusal::DeliveryRefused
+        }
+        "duplicate-channel" => {
+            tracing::warn!(detail = %report_detail(message), "another connection for this agent replaced this session's mediator socket");
+            SendRefusal::SocketReplaced
+        }
+        "duplicate-channel-refused" => {
+            tracing::warn!(detail = %report_detail(message), "the mediator refused this session's socket: another one for this agent is live");
+            SendRefusal::SocketRefused
         }
         _ => {
             // The terminal line cannot say why, so the log does: the code and the mediator's own comment.
