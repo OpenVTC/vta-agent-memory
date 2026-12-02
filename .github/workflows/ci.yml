@@ -306,6 +306,23 @@ jobs:
           done
           exit $fail
 
+  # `scripts/install.sh` downloads and installs a binary that runs at every session start, so its checksum handling is
+  # tested rather than trusted: a good download installs, a wrong checksum installs nothing, a missing release falls
+  # back to a source build. No network and no compile; the test serves a fake release over file:// with a stub cargo.
+  install-script:
+    name: install script
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: shellcheck
+        run: shellcheck scripts/install.sh scripts/install_test.sh bin/vta-agent-memory
+
+      - name: Install script tests
+        run: scripts/install_test.sh
+
   # The agent-connect plan's step 10b (7.15) and D16: the plugin is not released until a native reader of French and
   # of Brazilian Portuguese has approved the fixed reply's wording (§3.13), with their names and dates in
   # RELEASE-CHECKLIST.md. Runs only on a tag `v*` or a published release, and fails while either entry lacks a name or
