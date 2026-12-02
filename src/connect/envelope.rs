@@ -405,7 +405,7 @@ pub async fn chat_reply(
     payload.insert("profile".into(), json!("keyring.chat/1"));
     payload.insert(
         "eventId".into(),
-        json!(crate::connect::pairing::new_request_id()?),
+        json!(new_ulid(now.timestamp_millis().max(0) as u64)?),
     );
     payload.insert("type".into(), json!("message"));
     payload.insert(
@@ -415,6 +415,38 @@ pub async fn chat_reply(
     let id = new_envelope_id()?;
     let doc = sign(key, types::CHAT, &id, chat_did, now, payload).await?;
     Ok((id, doc))
+}
+
+/// A ULID for `keyring.chat/1`'s `eventId`: 26 upper-case Crockford base32 characters, a 48-bit millisecond timestamp
+/// then 80 random bits. Keyring orders a sender's events by this id, so ids from one process are strictly increasing:
+/// within the same (or an earlier) millisecond the previous random part is incremented instead of redrawn.
+pub fn new_ulid(ms: u64) -> anyhow::Result<String> {
+    use std::sync::Mutex;
+    static LAST: Mutex<(u64, u128)> = Mutex::new((0, 0));
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let (ms, rand) = if ms > last.0 {
+        let mut b = [0u8; 10];
+        getrandom::fill(&mut b).map_err(|e| {
+            anyhow::anyhow!("the system's random source failed, so no event id: {e}")
+        })?;
+        // Clear the top bit so the increment below cannot overflow the 80 bits.
+        b[0] &= 0x7f;
+        let r = b.iter().fold(0u128, |a, x| (a << 8) | u128::from(*x));
+        (ms & 0xffff_ffff_ffff, r)
+    } else {
+        (last.0, last.1 + 1)
+    };
+    *last = (ms, rand);
+    Ok(encode_ulid(ms, rand))
+}
+
+fn encode_ulid(ms: u64, rand: u128) -> String {
+    const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let v = (u128::from(ms) << 80) | (rand & ((1u128 << 80) - 1));
+    (0..26)
+        .rev()
+        .map(|i| ALPHABET[((v >> (i * 5)) & 31) as usize] as char)
+        .collect()
 }
 
 /// A random v4 UUID, lower-case. A failing OS random source fails the call: a reply id made of zeros would be refused
@@ -519,5 +551,53 @@ mod rule_controls {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod ulid_tests {
+    use super::*;
+
+    fn is_ulid(s: &str) -> bool {
+        s.len() == 26
+            && s.bytes()
+                .all(|c| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&c))
+    }
+
+    #[test]
+    fn known_vector_encodes_timestamp_and_zero_randomness() {
+        // The ULID spec's example timestamp, 1469918176385 ms, is 01ARYZ6S41 in the first ten characters.
+        assert_eq!(
+            encode_ulid(1_469_918_176_385, 0),
+            "01ARYZ6S410000000000000000"
+        );
+        assert_eq!(encode_ulid(0, 0), "00000000000000000000000000");
+        assert_eq!(
+            encode_ulid((1 << 48) - 1, (1 << 80) - 1),
+            "7ZZZZZZZZZZZZZZZZZZZZZZZZZ"
+        );
+    }
+
+    #[test]
+    fn ids_have_keyrings_shape_are_unique_and_sort_in_order() {
+        let base = 1_800_000_000_000u64;
+        let mut ids = Vec::new();
+        // Many in one millisecond, then later milliseconds, then a clock that steps back.
+        for _ in 0..500 {
+            ids.push(new_ulid(base).unwrap());
+        }
+        ids.push(new_ulid(base + 1).unwrap());
+        ids.push(new_ulid(base - 5).unwrap());
+        for id in &ids {
+            assert!(is_ulid(id), "{id}");
+        }
+        let mut sorted = ids.clone();
+        sorted.sort();
+        assert_eq!(
+            ids, sorted,
+            "ids from one process must sort in creation order"
+        );
+        sorted.dedup();
+        assert_eq!(sorted.len(), ids.len(), "ids must be unique");
     }
 }

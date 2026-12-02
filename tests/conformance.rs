@@ -430,6 +430,15 @@ async fn conformance(host: Host) {
         "{host:?}: chat out"
     );
     assert_eq!(body["id"], reply_id, "{host:?}: chat out");
+    // keyring.chat/1: eventId is a 26-character upper-case Crockford base32 ULID (Keyring's `bad-event-id` otherwise).
+    let event_id = body["payload"]["eventId"].as_str().unwrap();
+    assert!(
+        event_id.len() == 26
+            && event_id
+                .bytes()
+                .all(|c| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&c)),
+        "{host:?}: eventId {event_id:?} is not a ULID"
+    );
     let mut keyring_seen = SeenIds::in_memory(now - Duration::minutes(5));
     let at_keyring = envelope::verify(
         &body,
