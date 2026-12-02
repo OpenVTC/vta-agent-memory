@@ -429,6 +429,21 @@ async fn the_caps_and_the_types_not_taken_are_dropped_unread() {
             .unwrap(),
         Err(Dropped::NotJson)
     );
+    // A problem report (here from a mediator other than the session's) is named as one, with its code, and is not
+    // counted as an envelope that failed.
+    let report = json!({ "id": "p1", "type": "https://didcomm.org/report-problem/2.0/problem-report",
+        "from": "did:web:other-mediator.example", "body": { "code": "w.websocket.duplicate-channel", "comment": "x\ny" } });
+    match inbox
+        .accept(&report.to_string(), AGENT, Some(&k.did), now())
+        .await
+        .unwrap()
+    {
+        Err(Dropped::ProblemReport { from, detail }) => {
+            assert_eq!(from, "did:web:other-mediator.example");
+            assert_eq!(detail, "code=w.websocket.duplicate-channel comment=x y");
+        }
+        other => panic!("{other:?}"),
+    }
     let body32 = serde_json::from_str::<Value>(
         &message(&k, types::CHAT, 32, "2026-11-20T11:59:00Z", chat("hi")).await,
     )
