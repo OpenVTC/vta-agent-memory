@@ -73,7 +73,7 @@ use vta_sdk::specs::vta::memory::{
 
 use crate::authorship::{Authorship, Refused, Signer, verify};
 use crate::lifecycle::{self, Standing, Status};
-use crate::record::{Entry, Hit, MemoryKey, MemoryRecord, MemoryType, rank};
+use crate::record::{Entry, Hit, MemoryKey, MemoryRecord, MemoryType, best_first, rank};
 
 /// Items per `list/0.3` page.
 const PAGE: u64 = 500;
@@ -89,7 +89,12 @@ pub struct Store {
     purpose: String,
     /// The key saves are signed with. A store without one can read but not
     /// save: an unsigned save would be indistinguishable from a forged one.
-    signer: Option<Signer>,
+    /// Shared with the store of every other bound memory.
+    signer: Option<std::sync::Arc<Signer>>,
+    /// Every memory a paired agent is bound to (`Config::bound_contexts`), so
+    /// reads can span them and a write can name one. Empty for an agent bound
+    /// to `context_id` alone.
+    bound: Vec<String>,
 }
 
 /// What a listing found: the entries returned as memory, and the ones refused.
@@ -111,6 +116,27 @@ pub struct Recall {
     pub refused: Vec<Refused>,
 }
 
+/// What a read across every bound memory found.
+#[derive(Debug)]
+pub struct Spanned<T> {
+    /// Each readable memory's result, with its context id, in bound order.
+    pub found: Vec<(String, T)>,
+    /// Memories that could not be read, with why.
+    pub unavailable: Vec<(String, String)>,
+}
+
+/// What a recall across every bound memory found.
+#[derive(Debug, Default)]
+pub struct BoundRecall {
+    /// The ranked matches, each with the memory it came from, best first, at
+    /// most the limit asked for.
+    pub hits: Vec<(String, Hit)>,
+    /// Entries refused in any memory read.
+    pub refused: Vec<Refused>,
+    /// Memories that could not be read, with why.
+    pub unavailable: Vec<(String, String)>,
+}
+
 impl Store {
     /// Bind a connected client to a context, reading for [`DEFAULT_PURPOSE`].
     pub fn new(client: VtaClient, context_id: impl Into<String>) -> Self {
@@ -119,23 +145,133 @@ impl Store {
             context_id: context_id.into(),
             purpose: DEFAULT_PURPOSE.to_string(),
             signer: None,
+            bound: Vec::new(),
         }
     }
 
     /// Sign every save with `signer`.
     pub fn with_signer(mut self, signer: Signer) -> Self {
-        self.signer = Some(signer);
+        self.signer = Some(std::sync::Arc::new(signer));
         self
+    }
+
+    /// Bind to every memory in `bound` as well as `context_id`: reads span
+    /// them, and a write may name one ([`in_memory`](Self::in_memory)).
+    pub fn with_bound(mut self, bound: Vec<String>) -> Self {
+        self.bound = bound;
+        self
+    }
+
+    /// The memories reads span: `context_id` first, then the rest of the bound
+    /// set in its order.
+    pub fn memories(&self) -> Vec<&str> {
+        let mut out = vec![self.context_id.as_str()];
+        out.extend(
+            self.bound
+                .iter()
+                .map(String::as_str)
+                .filter(|c| *c != self.context_id),
+        );
+        out
+    }
+
+    /// The store for `memory`, one of [`memories`](Self::memories); `None` is
+    /// `context_id`, where every write goes unless one is named. A memory
+    /// outside the bound set is refused before anything reaches the VTA.
+    pub fn in_memory(&self, memory: Option<&str>) -> anyhow::Result<Store> {
+        let target = memory.unwrap_or(self.context_id.as_str());
+        if !self.memories().contains(&target) {
+            anyhow::bail!(
+                "memory `{target}` is not one this agent is bound to; it may name `{}`",
+                self.memories().join("`, `")
+            );
+        }
+        Ok(self.sibling(target))
+    }
+
+    /// The same client, signer and purpose, scoped to `context_id`. Signing
+    /// and verification bind to the context, so this is a store of its own
+    /// rather than a parameter on each call.
+    fn sibling(&self, context_id: &str) -> Store {
+        Store {
+            client: self.client.clone(),
+            context_id: context_id.to_string(),
+            purpose: self.purpose.clone(),
+            signer: self.signer.clone(),
+            bound: self.bound.clone(),
+        }
+    }
+
+    /// Run `read` in every bound memory, in [`memories`](Self::memories)
+    /// order. A memory that cannot be read is reported in `unavailable`
+    /// rather than sinking the others; when none can be read, the first
+    /// error is the result, so a single-memory store fails as it always has.
+    async fn across<T, F, Fut>(&self, read: F) -> anyhow::Result<Spanned<T>>
+    where
+        F: Fn(Store) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<T>>,
+    {
+        let mut out = Spanned {
+            found: Vec::new(),
+            unavailable: Vec::new(),
+        };
+        let mut first_error = None;
+        for memory in self.memories() {
+            match read(self.sibling(memory)).await {
+                Ok(t) => out.found.push((memory.to_string(), t)),
+                Err(e) => {
+                    out.unavailable.push((memory.to_string(), format!("{e:#}")));
+                    if first_error.is_none() {
+                        first_error = Some(e);
+                    }
+                }
+            }
+        }
+        match first_error {
+            Some(e) if out.found.is_empty() => Err(e),
+            _ => Ok(out),
+        }
+    }
+
+    /// [`list_of_type`](Self::list_of_type) in every bound memory.
+    pub async fn list_bound(&self, kind: Option<MemoryType>) -> anyhow::Result<Spanned<Listing>> {
+        self.across(|s| async move { s.list_of_type(kind).await })
+            .await
+    }
+
+    /// [`recall`](Self::recall) across every bound memory: each memory's hits
+    /// ranked on one scale, best first, at most `limit`.
+    pub async fn recall_bound(
+        &self,
+        query: &str,
+        kind: Option<MemoryType>,
+        limit: usize,
+    ) -> anyhow::Result<BoundRecall> {
+        let spanned = self
+            .across(|s| async move { s.recall(query, kind, usize::MAX).await })
+            .await?;
+        let mut out = BoundRecall {
+            unavailable: spanned.unavailable,
+            ..BoundRecall::default()
+        };
+        for (memory, recall) in spanned.found {
+            out.hits
+                .extend(recall.hits.into_iter().map(|h| (memory.clone(), h)));
+            out.refused.extend(recall.refused);
+        }
+        out.hits.sort_by(|a, b| best_first(&a.1, &b.1));
+        out.hits.truncate(limit);
+        Ok(out)
     }
 
     /// The key saves are signed with, if any.
     pub fn signer(&self) -> Option<&Signer> {
-        self.signer.as_ref()
+        self.signer.as_deref()
     }
 
     /// The DID this store signs as, to tell its own records apart.
     fn own_did(&self) -> Option<&str> {
-        self.signer.as_ref().map(Signer::did)
+        self.signer.as_deref().map(Signer::did)
     }
 
     /// Check one stored value found at `key`.

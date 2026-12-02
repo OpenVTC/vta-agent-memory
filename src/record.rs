@@ -780,14 +780,18 @@ pub fn rank(entries: Vec<Entry>, query: &str) -> Vec<Hit> {
         })
         .collect();
 
-    hits.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
-            .then_with(|| b.entry.weight().cmp(&a.entry.weight()))
-            .then_with(|| b.entry.record.updated_at.cmp(&a.entry.record.updated_at))
-            .then_with(|| a.entry.key.to_string().cmp(&b.entry.key.to_string()))
-    });
+    hits.sort_by(best_first);
     hits
+}
+
+/// The order [`rank`] returns hits in, so hits ranked apart (one memory each)
+/// merge on the same scale.
+pub fn best_first(a: &Hit, b: &Hit) -> std::cmp::Ordering {
+    b.score
+        .cmp(&a.score)
+        .then_with(|| b.entry.weight().cmp(&a.entry.weight()))
+        .then_with(|| b.entry.record.updated_at.cmp(&a.entry.record.updated_at))
+        .then_with(|| a.entry.key.to_string().cmp(&b.entry.key.to_string()))
 }
 
 #[cfg(test)]

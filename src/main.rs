@@ -488,7 +488,8 @@ async fn open(config_path: &std::path::Path) -> anyhow::Result<(Config, Store)> 
     };
     let store = Store::new(client, cfg.context_id.clone())
         .with_purpose(cfg.purpose())
-        .with_signer(signer);
+        .with_signer(signer)
+        .with_bound(cfg.bound_contexts.clone());
     Ok((cfg, store))
 }
 
@@ -817,13 +818,17 @@ async fn recall(
         let (cfg, store) = open(config_path).await?;
         let kind = parse_kind(kind.as_deref())?;
         let limit = limit.unwrap_or(cfg.recall_limit);
-        let result = store.recall(&query.unwrap_or_default(), kind, limit).await;
+        let memories = store.memories().join("`, `");
+        let result = store
+            .recall_bound(&query.unwrap_or_default(), kind, limit)
+            .await;
         let recall = finish(store, result).await?;
-        let entries: Vec<_> = recall.hits.iter().map(|h| &h.entry).collect();
+        unreadable(&recall.unavailable, hook_mode);
+        let entries: Vec<_> = recall.hits.iter().map(|(_, h)| &h.entry).collect();
         let empty = entries.is_empty() && recall.refused.is_empty();
         let cap = hook_mode.then_some(MAX_HOOK_CONTEXT_BYTES);
         Ok::<_, anyhow::Error>((
-            render_memories(&cfg.context_id, entries, &recall.refused, full, cap),
+            render_memories(&memories, entries, &recall.refused, full, cap),
             empty,
         ))
     }
@@ -856,22 +861,37 @@ async fn recall(
 }
 
 async fn list(config_path: &std::path::Path, kind: Option<String>) -> anyhow::Result<()> {
-    let (cfg, store) = open(config_path).await?;
+    let (_cfg, store) = open(config_path).await?;
     let kind = parse_kind(kind.as_deref())?;
-    let result = store.list_of_type(kind).await;
-    let mut listing = finish(store, result).await?;
-    listing.entries.sort_by_key(|e| e.key.to_string());
+    let memories = store.memories().join("`, `");
+    let result = store.list_bound(kind).await;
+    let spanned = finish(store, result).await?;
+    unreadable(&spanned.unavailable, false);
+    // In bound order, each memory in key order.
+    let (mut entries, mut refused) = (Vec::new(), Vec::new());
+    for (_, mut listing) in spanned.found {
+        listing.entries.sort_by_key(|e| e.key.to_string());
+        entries.extend(listing.entries);
+        refused.extend(listing.refused);
+    }
     println!(
         "{}",
-        render_memories(
-            &cfg.context_id,
-            listing.entries.iter().collect::<Vec<_>>(),
-            &listing.refused,
-            false,
-            None
-        )
+        render_memories(&memories, entries.iter().collect(), &refused, false, None)
     );
     Ok(())
+}
+
+/// Report bound memories a read could not reach while others answered: to the
+/// log on the hook path, which must not put errors in front of anyone, and to
+/// stderr for a person who ran the command.
+fn unreadable(unavailable: &[(String, String)], hook_mode: bool) {
+    for (memory, why) in unavailable {
+        if hook_mode {
+            tracing::warn!(memory = %memory, error = %why, "a bound memory could not be read");
+        } else {
+            eprintln!("memory `{memory}` could not be read: {why}");
+        }
+    }
 }
 
 async fn forget(config_path: &std::path::Path, key: &str) -> anyhow::Result<()> {

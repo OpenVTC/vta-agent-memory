@@ -54,7 +54,7 @@ async fn sealed(
 fn names(found: &[Found]) -> Vec<String> {
     found
         .iter()
-        .map(|f| f.summary("home")["name"].as_str().unwrap().to_string())
+        .map(|f| f.summary()["name"].as_str().unwrap().to_string())
         .collect()
 }
 
@@ -120,7 +120,7 @@ async fn recall_spans_personal_memory_and_rooms_with_provenance_on_each() {
         ]
     );
 
-    let room = got.found[0].summary("home");
+    let room = got.found[0].summary();
     assert_eq!(
         room["source"],
         json!({ "kind": "room", "roomId": DEALS, "label": "deals" })
@@ -135,7 +135,7 @@ async fn recall_spans_personal_memory_and_rooms_with_provenance_on_each() {
         "recall returns summaries, not bodies"
     );
 
-    let mine = got.found[1].summary("home");
+    let mine = got.found[1].summary();
     assert_eq!(
         mine["source"],
         json!({ "kind": "personal", "contextId": "home" })
@@ -143,7 +143,7 @@ async fn recall_spans_personal_memory_and_rooms_with_provenance_on_each() {
     assert_eq!(mine["author"]["thisAgent"], true);
     assert_eq!(mine["basis"], "inferred");
 
-    let wiki = got.found[2].summary("home");
+    let wiki = got.found[2].summary();
     assert_eq!(wiki["author"]["status"], "hostReported");
     assert_eq!(wiki["author"]["did"], "did:key:z6MkWikiEditor");
 
@@ -229,7 +229,7 @@ async fn a_room_record_whose_signature_fails_is_excluded() {
     let keys: Vec<_> = got
         .found
         .iter()
-        .map(|f| f.summary("home")["key"].clone())
+        .map(|f| f.summary()["key"].clone())
         .collect();
     assert_eq!(keys, [json!("d1")]);
 
@@ -399,7 +399,7 @@ async fn sources_and_type_narrow_what_is_read() {
     .await
     .unwrap();
     assert_eq!(typed.found.len(), 1);
-    assert!(matches!(typed.found[0], Found::Memory(_)));
+    assert!(matches!(typed.found[0], Found::Memory(..)));
 
     let both = rooms::recall(&store, &all, "tabs", None, 10, &resolver())
         .await

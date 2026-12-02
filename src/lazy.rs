@@ -112,6 +112,7 @@ impl LazyStore {
         let connected = {
             let cfg = self.usable_config().await?.clone();
             let context_id = cfg.context_id.clone();
+            let bound = cfg.bound_contexts.clone();
             let purpose = cfg.purpose();
 
             // The connect future is **not `Send`**: the session rung goes
@@ -148,7 +149,8 @@ impl LazyStore {
             std::sync::Arc::new(
                 Store::new(client, context_id)
                     .with_purpose(purpose)
-                    .with_signer(signer),
+                    .with_signer(signer)
+                    .with_bound(bound),
             )
         };
         *slot = Some(connected.clone());

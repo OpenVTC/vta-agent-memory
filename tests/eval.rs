@@ -555,7 +555,7 @@ impl Run {
             .found
             .iter()
             .map(|f| {
-                let mut v = f.summary(CONTEXT);
+                let mut v = f.summary();
                 if let Found::Room { record, .. } = f {
                     v["key"] = room_name(&record.room_id, &record.key).into();
                 }

@@ -560,36 +560,40 @@ pub async fn resolver_for(sources: &Sources) -> vta_sdk::trust_task_proof::Trust
 /// One recall result, from wherever it came.
 #[derive(Debug, Clone)]
 pub enum Found {
-    Memory(Box<crate::record::Hit>),
-    Room { record: Box<RoomRecord>, score: u32 },
+    /// A personal memory, with the context id of the bound memory it came from.
+    Memory(Box<crate::record::Hit>, String),
+    Room {
+        record: Box<RoomRecord>,
+        score: u32,
+    },
 }
 
 impl Found {
     fn score(&self) -> u32 {
         match self {
-            Found::Memory(h) => h.score,
+            Found::Memory(h, _) => h.score,
             Found::Room { score, .. } => *score,
         }
     }
 
     fn weight(&self) -> u32 {
         match self {
-            Found::Memory(h) => h.entry.weight(),
+            Found::Memory(h, _) => h.entry.weight(),
             Found::Room { record, .. } => record.weight(),
         }
     }
 
     fn updated_at(&self) -> &str {
         match self {
-            Found::Memory(h) => &h.entry.record.updated_at,
+            Found::Memory(h, _) => &h.entry.record.updated_at,
             Found::Room { record, .. } => &record.updated_at,
         }
     }
 
     /// The summary recall returns, naming its source.
-    pub fn summary(&self, context_id: &str) -> Value {
+    pub fn summary(&self) -> Value {
         match self {
-            Found::Memory(h) => {
+            Found::Memory(h, context_id) => {
                 let mut v = h.entry.summary();
                 v["source"] = json!({ "kind": "personal", "contextId": context_id });
                 v
@@ -609,13 +613,17 @@ pub struct Recalled {
     /// Rooms that could not be read at all, with why. Recall carries on
     /// without them: one unreachable host must not take personal memory down.
     pub unavailable: Vec<(String, String)>,
+    /// Bound memories that could not be read, with why, while others could.
+    pub unavailable_memories: Vec<(String, String)>,
 }
 
 /// Recall `query` across `sources`, ranked on one scale.
 ///
 /// A `kind` narrows personal memory to one type and leaves rooms out, since
 /// room records are not typed. A room that cannot be read is reported in
-/// `unavailable`; a personal-memory failure is an error, as it always was.
+/// `unavailable`; a bound memory that cannot be read while others can is in
+/// `unavailable_memories`, and personal memory failing entirely is an error, as
+/// it always was.
 pub async fn recall(
     store: &crate::store::Store,
     sources: &Sources,
@@ -628,14 +636,15 @@ pub async fn recall(
     let mut found = Vec::new();
     if sources.personal {
         // Every hit, not `limit`: the limit applies after the merge.
-        let personal = store.recall(query, kind, usize::MAX).await?;
+        let personal = store.recall_bound(query, kind, usize::MAX).await?;
         found.extend(
             personal
                 .hits
                 .into_iter()
-                .map(|h| Found::Memory(Box::new(h))),
+                .map(|(memory, h)| Found::Memory(Box::new(h), memory)),
         );
         out.refused.extend(personal.refused);
+        out.unavailable_memories = personal.unavailable;
     }
     if kind.is_none() {
         let terms = crate::record::query_terms(query);
