@@ -1,9 +1,8 @@
-//! `pair` refuses a VTA it cannot sign in to as a dedicated agent **before** minting anything. A dedicated agent
-//! authenticates over DIDComm, so a VTA whose DID document advertises no mediator (an embedded VTA with only a local
-//! REST interface, VTI #2854) is refused as `setup` refuses it: no temporary key in the session store, no pairing
-//! record, no link shown.
+//! `pair` (D63) refuses to start without a terminal the person can see, **before** anything is minted: no
+//! temporary key in the session store, no pairing record, no link, no mediator contact (bam-4 finding 5 item 7). The
+//! VTA is no longer known at the start (the phone names it), so the old "VTA with no mediator" refusal moved to after
+//! the number matched; what stays here is the check of a mediator given by hand.
 
-use std::io::Write;
 use std::process::{Command, Stdio};
 
 /// A `did:key` VTA: its DID document is derived from the DID itself, so it resolves offline, and it advertises no
@@ -11,43 +10,25 @@ use std::process::{Command, Stdio};
 const KEY_VTA: &str = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
 
 #[test]
-fn a_vta_with_no_mediator_is_refused_before_anything_is_minted() {
+fn without_a_terminal_or_a_notice_file_pair_refuses_before_anything_is_minted() {
     let home = tempfile::tempdir().unwrap();
     let config = home.path().join("cfg").join("config.json");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_vta-agent-memory"))
-        .args([
-            "--config",
-            config.to_str().unwrap(),
-            "pair",
-            "--vta-did",
-            KEY_VTA,
-        ])
+    let out = Command::new(env!("CARGO_BIN_EXE_vta-agent-memory"))
+        .args(["--config", config.to_str().unwrap(), "pair"])
         // The session store and every per-user folder are under this empty home.
         .env("HOME", home.path())
         .env("XDG_CONFIG_HOME", home.path().join(".config"))
         .env_remove("VTA_AGENT_MEMORY_CONFIG")
-        .stdin(Stdio::piped())
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .output()
         .unwrap();
-    // The confirmation `pair` asks for when no VTA is configured.
-    writeln!(child.stdin.take().unwrap(), "{KEY_VTA}").unwrap();
-    let out = child.wait_with_output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-
-    assert!(
-        !out.status.success(),
-        "pair succeeded against a VTA with no mediator:\n{stdout}\n{stderr}"
-    );
-    assert!(
-        stderr.contains("mediator") || stderr.contains("DIDComm"),
-        "the refusal should say what is missing:\n{stderr}"
-    );
-    // Nothing was made: no link printed, no pairing record, and nothing anywhere under the empty home.
+    assert!(!out.status.success(), "{stdout}\n{stderr}");
+    assert!(stderr.contains("needs a terminal you can see"), "{stderr}");
     assert!(!stdout.contains("link.trustoverip.org"), "{stdout}");
-    assert!(!config.with_file_name("pending-pairing.json").exists());
     let made: Vec<_> = walk(home.path());
     assert!(made.is_empty(), "files were written: {made:?}");
 }

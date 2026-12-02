@@ -255,7 +255,7 @@ fn the_pairing_notice_is_the_owners_alone_and_says_each_state() {
         &path,
         &PairingNotice::Waiting {
             link: "https://keyring.example/pair#x".into(),
-            vta_did: "did:webvh:QmVta:vta.example.org".into(),
+            vta_did: Some("did:webvh:QmVta:vta.example.org".into()),
             temp_did: "did:key:z6MkTemp".into(),
             valid_for_secs: 300,
         },
@@ -263,6 +263,7 @@ fn the_pairing_notice_is_the_owners_alone_and_says_each_state() {
     .unwrap();
     let waiting = read(&path);
     assert_eq!(waiting["state"], "waiting");
+    assert_eq!(waiting["vtaDid"], "did:webvh:QmVta:vta.example.org");
     assert_eq!(waiting["link"], "https://keyring.example/pair#x");
     assert_eq!(waiting["validForSecs"], 300);
     #[cfg(unix)]
@@ -271,6 +272,29 @@ fn the_pairing_notice_is_the_owners_alone_and_says_each_state() {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o077, 0, "readable by others: {mode:o}");
     }
+    // A first pairing does not know the VTA yet: no member, not a null.
+    write_pairing_notice(
+        &path,
+        &PairingNotice::Waiting {
+            link: "https://keyring.example/pair#x".into(),
+            vta_did: None,
+            temp_did: "did:key:z6MkTemp".into(),
+            valid_for_secs: 300,
+        },
+    )
+    .unwrap();
+    assert!(read(&path).get("vtaDid").is_none());
+    write_pairing_notice(
+        &path,
+        &PairingNotice::MatchNumber {
+            number: "004 217".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        read(&path),
+        json!({ "state": "number", "number": "004 217" })
+    );
     write_pairing_notice(
         &path,
         &PairingNotice::Approved {

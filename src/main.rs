@@ -146,8 +146,9 @@ enum Command {
     /// QR code for the phone to scan, then wait for your approval there. Only
     /// your own VTA is contacted: the configured one, or the one you type.
     Pair {
-        /// Your VTA's DID. Needed only when this machine has no config yet;
-        /// you are asked to type it again to confirm.
+        /// Assert your VTA's DID. Optional: your phone names the VTA, and this
+        /// only makes the pairing refuse any other. With a configured VTA, it
+        /// may not differ from it.
         #[arg(long, value_name = "DID")]
         vta_did: Option<String>,
         /// A memory capability to ask for (`memory-read`, `memory-write`),
@@ -173,11 +174,15 @@ enum Command {
         /// The name this agent registers under, which your phone shows.
         #[arg(long, default_value = "vta-agent-memory")]
         name: String,
-        /// The DID that granted this agent's access (the administrator key on your phone). No VTA answer names it
-        /// yet, and Keyring's introduction is accepted only from it, so for now it is declared here; a lab run
-        /// records it as declared by hand.
+        /// Assert the DID of the administrator key on your phone. Optional:
+        /// your phone names it, and this only makes the pairing refuse any
+        /// other.
         #[arg(long, value_name = "DID")]
         granter_did: Option<String>,
+        /// The mediator the pairing messages go through: a registry id or a
+        /// host. The default is Keyring's own.
+        #[arg(long, value_name = "ID_OR_HOST", default_value = "wm")]
+        pair_mediator: String,
         /// Replace a pairing still under way.
         #[arg(long)]
         force: bool,
@@ -417,6 +422,7 @@ async fn main() -> anyhow::Result<()> {
             light_terminal,
             name,
             granter_did,
+            pair_mediator,
             force,
             notice_file,
         } => {
@@ -431,6 +437,7 @@ async fn main() -> anyhow::Result<()> {
                 light_terminal,
                 name,
                 granter_did,
+                pair_mediator,
                 force,
                 notice_file,
             })
@@ -1608,6 +1615,7 @@ struct PairCommand {
     light_terminal: bool,
     name: String,
     granter_did: Option<String>,
+    pair_mediator: String,
     force: bool,
     notice_file: Option<PathBuf>,
 }
@@ -1619,72 +1627,186 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// `pair`: start a pairing, show its link, and wait for the owner's grant at the pinned VTA.
+/// Where `pair` shows what only the owner may see: a number goes to the controlling terminal and the notice file,
+/// never to standard output (a host's tool captures that).
+struct PairSurface {
+    tty: bool,
+    notice_file: Option<PathBuf>,
+}
+
+impl PairSurface {
+    fn show(&self, line: &vta_agent_memory::connect::pair_protocol::terminal::Line) {
+        use vta_agent_memory::connect::pair_protocol::terminal::write_to_tty;
+        use vta_agent_memory::daemon::{PairingNotice, write_pairing_notice};
+        if !line.secret {
+            println!("{}", line.text);
+            return;
+        }
+        if self.tty {
+            write_to_tty(&line.text).ok();
+        }
+        if let Some(path) = &self.notice_file {
+            // "Type this number on your phone: 004 217": the number is the text after the colon.
+            let number = line
+                .text
+                .rsplit_once(": ")
+                .map_or(line.text.as_str(), |(_, n)| n)
+                .to_string();
+            write_pairing_notice(path, &PairingNotice::MatchNumber { number }).ok();
+        }
+    }
+}
+
+/// `pair` (D63): sign in on the mediator, show the code, let the phone scan it and type the number this terminal
+/// shows, learn the VTA and granter from the phone, and wait for the grant at that VTA.
 async fn pair(c: PairCommand) -> anyhow::Result<()> {
+    use std::io::IsTerminal;
     use vta_agent_memory::connect::keys::{PendingPairing, RequestedScope};
     use vta_agent_memory::connect::pair;
+    use vta_agent_memory::connect::pair_mailbox::{self, Ended, TempKey};
+    use vta_agent_memory::connect::pair_protocol::agent::AgentHalf;
+    use vta_agent_memory::connect::pair_protocol::names::name_of;
+    use vta_agent_memory::connect::pair_protocol::{pin, terminal};
+    use vta_agent_memory::daemon::{PairingNotice, write_pairing_notice};
 
-    let configured = pair::configured_vta(&c.config_path)?;
-    let confirmed = match (&configured, &c.vta_did) {
-        (None, Some(_)) => {
-            eprint!("Type your VTA's DID again to confirm: ");
-            let mut line = String::new();
-            std::io::stdin().read_line(&mut line)?;
-            Some(line)
-        }
-        _ => None,
+    // Before anything is minted or shown: a terminal the person can see, or a notice file they read on the host.
+    let surface = terminal::Surface {
+        stdout_is_terminal: std::io::stdout().is_terminal(),
+        controlling_terminal: terminal::controlling_terminal(),
+        notice_file: c.notice_file.is_some(),
     };
-    let vta_did = pair::pinned_vta(
-        configured.as_deref(),
-        c.vta_did.as_deref(),
-        confirmed.as_deref(),
+    terminal::require_terminal(surface).map_err(|line| anyhow::anyhow!(line))?;
+    let shown_to = PairSurface {
+        tty: surface.controlling_terminal,
+        notice_file: c.notice_file.clone(),
+    };
+
+    // The pin: what is on disk, with the asserts that may fill a gap but not contradict it. Checked before a key is
+    // minted, so a mistyped DID fails here.
+    let check_did = |what: &str, given: &Option<String>| -> anyhow::Result<Option<String>> {
+        match given.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
+            Some(d) => {
+                anyhow::ensure!(
+                    d.starts_with("did:") && !d.chars().any(char::is_whitespace),
+                    "`{d}` is not a DID, so nothing was started. Check --{what}."
+                );
+                Ok(Some(d.to_string()))
+            }
+            None => Ok(None),
+        }
+    };
+    let plan = pin::resolve(
+        pin::recorded(&c.config_path)?,
+        pin::Asserts {
+            vta_did: check_did("vta-did", &c.vta_did)?,
+            granter_did: check_did("granter-did", &c.granter_did)?,
+        },
+        c.force,
     )?;
-    // Beside the VTA's checks, before anything is minted: a mistyped granter fails here, not after the pairing.
-    let granter_did =
-        vta_agent_memory::connect::owner::parse_granter_did(c.granter_did.as_deref())?;
+    if let Some(old) = &plan.replacing {
+        let held = |d: &Option<String>| d.as_deref().map(name_of).unwrap_or_else(|| "none".into());
+        println!(
+            "--force replaces this machine's pin: VTA {} and granter {} are forgotten once this pairing is granted.",
+            held(&old.vta_did),
+            held(&old.granter_did)
+        );
+        println!(
+            "The new pin is {}.\n",
+            match (&plan.pin.vta_did, &plan.pin.granter_did) {
+                (None, None) => "whatever your phone names".to_string(),
+                (v, g) => format!("VTA {} and granter {}", held(v), held(g)),
+            }
+        );
+    }
     let requested =
         (!c.capabilities.is_empty() || !c.purposes.is_empty()).then_some(RequestedScope {
-            capabilities: c.capabilities,
-            purposes: c.purposes,
+            capabilities: c.capabilities.clone(),
+            purposes: c.purposes.clone(),
         });
-    // Before anything is minted: a dedicated agent signs in over DIDComm, so a VTA whose DID document advertises no
-    // mediator (an embedded VTA with only a local REST interface, VTI #2854) is refused here, as `setup` refuses it,
-    // rather than after a temporary key and a pairing link were made for nothing.
-    let (mediator_did, url) =
-        setup::discover_didcomm_endpoint(&vta_did, c.mediator_did.clone(), c.url.clone()).await?;
-    let started = pair::begin(
-        pair::PairArgs {
-            vta_did,
-            requested,
-            lifetime_secs: c.lifetime,
-            config_path: c.config_path.clone(),
-            force: c.force,
-        },
-        unix_now(),
-        vta_agent_memory::enrol::sessions_dir()?,
+
+    // R4: K_t signs in on the mediator and opens both forwarded flags before there is a link to show.
+    let mediator_did = pair_mailbox::mediator_did_for(&c.pair_mediator)?;
+    let key = TempKey::mint()?;
+    let account = key.account(&mediator_did).await?;
+    let opened = pair_mailbox::open_account(&account).await;
+    account.shutdown().await;
+    opened?;
+    let mailbox = pair_mailbox::MailboxSession(key.connect(&mediator_did).await?);
+
+    let args = pair::OpenArgs {
+        requested: requested.clone(),
+        lifetime_secs: c.lifetime,
+        config_path: c.config_path.clone(),
+        force: c.force,
+        mediator: c.pair_mediator.clone(),
+        name: Some(c.name.clone()),
+    };
+    let holder = key.holder()?;
+    let started = match pair::begin_open(&args, key, unix_now()) {
+        Ok(s) => s,
+        Err(e) => {
+            mailbox.0.shutdown().await;
+            return Err(e);
+        }
+    };
+    let expires_at = chrono::DateTime::<chrono::Utc>::from_timestamp(started.deadline as i64, 0)
+        .unwrap_or_else(chrono::Utc::now);
+    let mut half = AgentHalf::new(
+        holder,
+        &started.request_id,
+        &c.pair_mediator,
+        expires_at,
+        plan.pin.clone(),
     )?;
-    let pending = started.pending;
+
     println!("Scan this with Keyring on your phone, or open the link there:\n");
     println!("{}", pair::terminal_qr(&started.link, !c.light_terminal)?);
     println!("  {}\n", started.link);
-    println!("  vta         {}", pending.pinned_vta_did);
-    println!("  temp DID    {}", pending.ephemeral_did);
+    println!("  temp DID    {}", started.key.did());
     println!(
-        "\nWaiting for your approval on the phone. The link works for {} s.",
+        "\nWaiting for your phone. The code works for {} s.",
         c.lifetime
     );
     if let Some(path) = &c.notice_file {
-        use vta_agent_memory::daemon::{PairingNotice, write_pairing_notice};
         write_pairing_notice(
             path,
             &PairingNotice::Waiting {
                 link: started.link.clone(),
-                vta_did: pending.pinned_vta_did.clone(),
-                temp_did: pending.ephemeral_did.clone(),
+                vta_did: plan.pin.vta_did.clone(),
+                temp_did: started.key.did().to_string(),
                 valid_for_secs: c.lifetime,
             },
         )?;
     }
+
+    let ended = pair_mailbox::serve(
+        &mailbox,
+        &mediator_did,
+        &mut half,
+        &plan.pin,
+        chrono::Utc::now,
+        &mut |line| shown_to.show(line),
+        pair_mailbox::LINGER,
+    )
+    .await;
+    // The mediator allows one socket per DID, and K_t signs in at the VTA next.
+    mailbox.0.shutdown().await;
+    let (vta_did, granter_did) = match ended? {
+        Ended::Proceed {
+            vta_did,
+            granter_did,
+            ..
+        } => (vta_did, granter_did),
+        Ended::Refused(_) => anyhow::bail!("Nothing was connected."),
+        Ended::TimedOut => anyhow::bail!("This code expired. Run `pair` again."),
+    };
+
+    // The phone named the VTA and granter, and the pin agreed. Only now is K_t kept for the VTA.
+    let (mediator_hint, url) =
+        setup::discover_didcomm_endpoint(&vta_did, c.mediator_did.clone(), c.url.clone()).await?;
+    let sessions_dir = vta_agent_memory::enrol::sessions_dir()?;
+    let pending = started.park(&vta_did, requested, &c.config_path, sessions_dir)?;
+    println!("\nWaiting for your approval on the phone.");
 
     let onboarding = vti_secrets::onboarding::IntegrationOnboarding::with_default_backend(
         vta_agent_memory::enrol::SERVICE_NAME,
@@ -1696,7 +1818,7 @@ async fn pair(c: PairCommand) -> anyhow::Result<()> {
         unix_now,
         || async {
             onboarding
-                .connect(url.as_deref(), Some(mediator_did.as_str()))
+                .connect(url.as_deref(), Some(mediator_hint.as_str()))
                 .await
                 .map_err(|e| anyhow::anyhow!("{e}"))
         },
@@ -1726,7 +1848,6 @@ async fn pair(c: PairCommand) -> anyhow::Result<()> {
     );
     println!("(the temporary DID above no longer authenticates).");
     if let Some(path) = &c.notice_file {
-        use vta_agent_memory::daemon::{PairingNotice, write_pairing_notice};
         write_pairing_notice(
             path,
             &PairingNotice::Approved {
@@ -1735,9 +1856,10 @@ async fn pair(c: PairCommand) -> anyhow::Result<()> {
         )?;
     }
 
-    // As K_a now: register, read what the grant reaches, prove each memory, and only then write the configuration.
+    // As K_a now: the VTA's own record of who made this entry must be the granter the phone named (R5); then
+    // register, read what the grant reaches, prove each memory, and only then write the configuration.
     let client = onboarding
-        .connect(url.as_deref(), Some(mediator_did.as_str()))
+        .connect(url.as_deref(), Some(mediator_hint.as_str()))
         .await
         .map_err(|e| anyhow::anyhow!("signing in as the paired agent failed: {e}"))?;
     let previous = Config::load(&c.config_path).ok();
@@ -1747,6 +1869,8 @@ async fn pair(c: PairCommand) -> anyhow::Result<()> {
         .unwrap_or_else(|| vta_agent_memory::store::DEFAULT_PURPOSE.to_string());
     let enrolled = async {
         use vta_agent_memory::connect::agent_enrol;
+        let created_by = agent_enrol::created_by(&client, &session.client_did).await?;
+        agent_enrol::check_granter(&created_by, &granter_did)?;
         let registered = agent_enrol::register_as_ai_agent(&client, &c.name).await?;
         let granted = agent_enrol::granted(&client).await?;
         let found = agent_enrol::probe(&client, &granted.contexts, &purpose).await?;
@@ -1766,13 +1890,13 @@ async fn pair(c: PairCommand) -> anyhow::Result<()> {
         0,
     )
     .unwrap_or_else(chrono::Utc::now);
-    if let Some(granter) = vta_agent_memory::connect::owner::start_after_pairing(
-        &c.config_path,
-        shown,
-        granter_did.as_deref(),
-    )? {
-        println!("  granter     {} (declared by hand)", granter.did);
-    }
+    // The phone's granter, confirmed by the VTA's `createdBy`, is the pin's granter half.
+    vta_agent_memory::connect::owner::start_after_pairing(&c.config_path, shown, None)?;
+    vta_agent_memory::connect::owner::record_paired_granter(&c.config_path, &granter_did)?;
+    println!(
+        "  granter     {} (named by your phone, confirmed by the VTA)",
+        name_of(&granter_did)
+    );
     println!(
         "\nThis agent is {} with your VTA as an AI agent.",
         match registered {

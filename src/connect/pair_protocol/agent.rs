@@ -213,6 +213,11 @@ impl AgentHalf {
         &self.did
     }
 
+    /// The code's own deadline: after it a claim or a number is `expired` (R7).
+    pub fn expires_at(&self) -> DateTime<Utc> {
+        self.expires_at
+    }
+
     /// The moment the agent stops waiting for the grant (R3).
     pub fn grace_ends_at(&self) -> DateTime<Utc> {
         self.expires_at + secs(GRACE)
