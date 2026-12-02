@@ -66,6 +66,47 @@ whichever real binary `cargo install` produced. That is what makes a
 marketplace install work, where the plugin directory is a fresh clone with no
 build artifacts in it. Override the lookup with `$VTA_AGENT_MEMORY_BIN`.
 
+### Chat push needs this flag
+
+Messages from Keyring reach the Claude Code session as pushed events only when Claude Code is started with the
+development-channels flag, naming this plugin:
+
+```bash
+claude --dangerously-load-development-channels plugin:vta-agent-memory@vta-agent-memory
+```
+
+The value is `plugin:<plugin>@<marketplace>`, the same name as the `claude plugin install` line above (checked against
+Claude Code 2.1.334, whose `--help` does not list the flag but whose binary accepts it). Without it Claude Code logs
+`Channel notifications skipped ... not in --channels list for this session` (in its own name for the server,
+`plugin:vta-agent-memory:vta-memory`), nothing is pushed, and messages are only seen when the model calls the `inbox`
+tool or you run `vta-agent-memory inbox`. Memory tools and `reply` are unaffected.
+
+It is a *development* channel because Claude Code only lets a plugin push into a session if the plugin is on its
+approved channels list, and this one is not (Claude Code's own message: "not on the approved channels allowlist (use
+--dangerously-load-development-channels for local dev)"). The flag is the per-session override for a
+plugin you chose to run. An organisation can approve the plugin instead (the `allowedChannelPlugins` and
+`channelsEnabled` settings in managed settings); no other approval route is known here.
+
+### One serve per agent: install at project scope
+
+Installed at user scope, every Claude Code session on the machine starts its own `serve` as the same agent. Only one
+can own the agent's chat, so the first holds it and every later one goes to standby: its memory tools work, but it
+starts no chat and prints `another serve already holds this agent's chat (started <time>, pid N); this one will not
+run chat.` `vta-agent-memory status` shows the holder as `chatHeldBy`. A holder that dies releases the chat at once;
+the next `serve` to start takes it.
+
+To have chat in exactly the session you want, install the plugin at project scope in one folder instead of user scope:
+
+```bash
+cd ~/path/to/the-one-folder
+claude plugin marketplace add OpenVTC/vta-agent-memory
+claude plugin install vta-agent-memory@vta-agent-memory --scope project
+claude --dangerously-load-development-channels plugin:vta-agent-memory@vta-agent-memory
+```
+
+If you already installed at user scope, remove that first: `claude plugin uninstall vta-agent-memory@vta-agent-memory
+--scope user`.
+
 ### Enrol this machine
 
 Two phases, because **the machine holding your memories should not also hold an
@@ -328,6 +369,7 @@ vta-agent-memory setup [--vta <did:… | pnm-name>] [--context <id>] [--use-sess
 vta-agent-memory serve                       # MCP over stdio (the default)
 vta-agent-memory serve --room                # the room-only session's server: room_inbox and room_reply only
 vta-agent-memory serve --no-channel          # for an MCP host other than Claude Code: nothing pushed; poll `inbox`, answer with `reply`
+vta-agent-memory status                      # what this machine's agent-connect state is, and which serve holds the chat (`chatHeldBy`)
 vta-agent-memory daemon [--turn-timeout S] -- <turn command> [args]   # headless: each message from Keyring is one turn
 vta-agent-memory daemon --provider NAME [--model M]   # headless, with a model CLI as the turn: claude, codex, ollama, llm
 vta-agent-memory pair --notice-file FILE     # also write the pairing link and its outcome to FILE (owner-only), for a headless host

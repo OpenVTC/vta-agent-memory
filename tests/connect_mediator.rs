@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use vta_agent_memory::connect::mediator::{
     CANNOT_SEND_LINE, InboundSink, MediatorPort, Outbox, PROBLEM_REPORT, QUEUE_FULL_WAIT,
-    QueueScope, REFUSAL_RECHECK, RefusalSink, SendError, SendRefusal, Stopped, run_owner,
-    send_refusal,
+    QueueScope, REFUSAL_RECHECK, RefusalSink, SendError, SendRefusal, Stopped, report_detail,
+    run_owner, send_refusal,
 };
 use vta_sdk::error::VtaError;
 
@@ -138,6 +138,10 @@ fn a_problem_report_is_classified_by_its_code() {
             "e.p.limits.queue.recipient",
             Some(SendRefusal::QueueFull(QueueScope::Recipient)),
         ),
+        // The wallet mailbox's code for "the next hop has no account on this mediator" (HTTP 403), with and without
+        // the `e.p.` prefix.
+        ("e.p.delivery.refused", Some(SendRefusal::DeliveryRefused)),
+        ("delivery.refused", Some(SendRefusal::DeliveryRefused)),
         // Any other code from the mediator is held, not ignored: whether it refused a send is not known.
         (
             "e.p.authorization.sender.mismatch",
@@ -597,4 +601,47 @@ fn what_the_sink_refills_from_elsewhere_goes_out_with_no_message_received() {
     let sent = port.sent.borrow();
     assert_eq!(sent.len(), 1, "sent once, though nothing was received");
     assert_eq!(sent[0].1, "keyring/agent/mention-report/1.0");
+}
+
+#[test]
+fn a_refused_delivery_is_told_in_the_plugins_own_words_and_held() {
+    let line = SendRefusal::DeliveryRefused.line();
+    assert!(
+        line.contains("Keyring isn't accepting relayed messages yet"),
+        "{line}"
+    );
+    assert!(line.contains("current build"), "{line}");
+    assert!(line.contains("has no account there"), "{line}");
+    assert!(line.contains("try again later"), "{line}");
+    assert!(!line.contains("administrator"), "{line}");
+    assert!(!line.contains("reason this plugin doesn't know"), "{line}");
+    assert!(SendRefusal::DeliveryRefused.is_temporary());
+    let mut outbox = Outbox::new();
+    let t0 = Instant::now();
+    outbox.note(SendRefusal::DeliveryRefused, t0);
+    assert!(matches!(
+        outbox.ready(t0 + Duration::from_secs(1)),
+        Err(SendError::WaitUntil(_))
+    ));
+    assert!(outbox.ready(t0 + QUEUE_FULL_WAIT).is_ok());
+}
+
+#[test]
+fn an_unclassified_report_keeps_its_code_and_comment_for_the_log() {
+    let m = json!({ "type": PROBLEM_REPORT, "from": MEDIATOR,
+        "body": { "code": "e.p.something.new", "comment": "no\nroute\tfor x" } });
+    assert_eq!(
+        report_detail(&m),
+        "code=e.p.something.new comment=no route for x"
+    );
+    // Still unclassified, still carrying the code.
+    assert_eq!(
+        send_refusal(&m, MEDIATOR),
+        Some(SendRefusal::Unclassified("e.p.something.new".into()))
+    );
+    // Missing fields show as empty; a long comment is cut.
+    let bare = json!({ "body": {} });
+    assert_eq!(report_detail(&bare), "code= comment=");
+    let long = json!({ "body": { "code": "c", "comment": "x".repeat(500) } });
+    assert_eq!(report_detail(&long).len(), "code=c comment=".len() + 200);
 }

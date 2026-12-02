@@ -621,7 +621,35 @@ async fn serve(config_path: &std::path::Path, channel: bool) -> anyhow::Result<(
         "serving MCP over stdio; the VTA is contacted on the first memory call"
     );
 
-    let paired = paired_session(config_path);
+    let mut paired = paired_session(config_path);
+    // One `serve` at a time holds the agent's chat. A later one (another Claude Code session on this machine) goes to
+    // standby: the memory tools below still work, but it starts no owner, rooms or channel, and says why.
+    let _chat_lock = if paired.is_some() {
+        match vta_agent_memory::connect::holder::claim(
+            &vta_agent_memory::connect::holder::path_beside(config_path),
+            std::process::id(),
+            chrono::Utc::now(),
+        ) {
+            Ok(vta_agent_memory::connect::holder::Claim::Held(lock)) => Some(lock),
+            Ok(vta_agent_memory::connect::holder::Claim::Taken(holder)) => {
+                let line = holder.map_or_else(
+                    || "another serve already holds this agent's chat; this one will not run chat. Memory tools still work here.".to_string(),
+                    |h| h.message(),
+                );
+                eprintln!("vta-agent-memory: {line}");
+                tracing::warn!("{line}");
+                paired = None;
+                None
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "could not check whether another serve holds this agent's chat; chat is off in this session");
+                paired = None;
+                None
+            }
+        }
+    } else {
+        None
+    };
     // One outbox for the owner and `reply`: a refusal the owner hears stops `reply` too.
     let outbox = Arc::new(std::sync::Mutex::new(
         vta_agent_memory::connect::mediator::Outbox::new(),
