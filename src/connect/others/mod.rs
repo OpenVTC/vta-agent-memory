@@ -68,7 +68,8 @@ pub async fn answer(
     }
     let mut body: Map<String, Value> = Map::new();
     body.insert("body".into(), json!(reply::fixed_reply(locale)));
-    body.insert("inReplyTo".into(), json!(mention.key));
+    // A record reference `{ key }`, the only form Keyring reads (rooms/real/wire.ts).
+    body.insert("inReplyTo".into(), json!({ "key": mention.key }));
     let written = super::room_write::write(
         config_path,
         vta,

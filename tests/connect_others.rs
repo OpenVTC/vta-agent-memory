@@ -258,7 +258,7 @@ async fn the_fixed_reply_goes_to_the_rooms_host_in_reply_to_the_mention_with_no_
     assert_eq!(payload["key"], fixed_reply_key(ROOM, "m1"));
     assert_eq!(
         payload["cleartext"],
-        json!({ "body": EN, "inReplyTo": "m1" })
+        json!({ "body": EN, "inReplyTo": { "key": "m1" } })
     );
     let body = payload["cleartext"].to_string();
     assert!(!body.contains('@') && payload["cleartext"].get("mentions").is_none());
