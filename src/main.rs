@@ -683,12 +683,12 @@ async fn serve(config_path: &std::path::Path, channel: bool) -> anyhow::Result<(
     });
 
     // A paired agent's one mediator session: owned here, in the background, so `serve` starts whatever the VTA does.
-    let owner = paired.map(|session_key| {
+    let owner = paired.map(|_| {
         let lazy = lazy.clone();
         let config_path = config_path.to_path_buf();
         let outbox = outbox.clone();
         tokio::spawn(async move {
-            if let Err(e) = run_connect_owner(&lazy, &config_path, &session_key, outbox).await {
+            if let Err(e) = run_connect_owner(&lazy, &config_path, outbox).await {
                 tracing::warn!(error = %e, "the agent's mediator session stopped");
             }
         })
@@ -728,11 +728,11 @@ async fn daemon(
     input: vta_agent_memory::daemon::TurnInput,
 ) -> anyhow::Result<()> {
     use vta_agent_memory::daemon::{CommandHost, WATCH_EVERY, deliver_pending};
-    let session_key = paired_session(config_path).ok_or_else(|| {
-        anyhow::anyhow!(
+    if paired_session(config_path).is_none() {
+        anyhow::bail!(
             "this agent is not paired with a Keyring yet: run `vta-agent-memory pair` first"
-        )
-    })?;
+        );
+    }
     tracing::info!(
         config = %config_path.display(),
         command = %turn.program.display(),
@@ -747,7 +747,7 @@ async fn daemon(
         let config_path = config_path.to_path_buf();
         let outbox = outbox.clone();
         tokio::spawn(async move {
-            if let Err(e) = run_connect_owner(&lazy, &config_path, &session_key, outbox).await {
+            if let Err(e) = run_connect_owner(&lazy, &config_path, outbox).await {
                 tracing::warn!(error = %e, "the agent's mediator session stopped");
             }
         })
@@ -912,41 +912,54 @@ fn paired_session(config_path: &std::path::Path) -> Option<String> {
         .filter(|k| k.starts_with("connect:"))
 }
 
-/// Run the owner over the client `lazy` connects, until the session fails or `serve` ends.
+/// Run the owner over the client `lazy` connects, until `serve` ends. The pairing is read when the owner opens and
+/// again whenever it changes on disk (a new `pair`): the owner is then reopened on the new pairing, on a fresh
+/// connection, instead of carrying on with the one `serve` started with.
 async fn run_connect_owner(
     lazy: &vta_agent_memory::lazy::LazyStore,
     config_path: &std::path::Path,
-    session_key: &str,
     outbox: Arc<std::sync::Mutex<vta_agent_memory::connect::mediator::Outbox>>,
 ) -> anyhow::Result<()> {
     use vta_agent_memory::connect::owner;
-    let cfg = lazy.config().await?;
-    let session = vta_sdk::session::SessionStore::new(
-        &cfg.identity.service_name,
-        cfg.identity.sessions_dir.clone(),
-    )
-    .loaded_session(session_key)
-    .ok_or_else(|| anyhow::anyhow!("no session `{session_key}` in the session store"))?;
-    // `K_a`'s key, so the owner answers Keyring's VDC grant with a signed acceptance.
-    let agent_key = vta_sdk::trust_task_sign::HolderKey::from_did_key(
-        &session.client_did,
-        &session.private_key_multibase,
-    )
-    .map_err(|e| anyhow::anyhow!("this agent's key cannot sign: {e}"))?;
-    let mut inbound = owner::Owner::open(
-        config_path,
-        session.client_did,
-        cfg.identity.vta_did.clone(),
-        chrono::Utc::now(),
-    )?
-    .with_agent_key(agent_key);
-    let mut refusals = owner::Refusals(outbox);
-    let mut source = ServeSession {
-        lazy,
-        vta_did: cfg.identity.vta_did.clone(),
-    };
-    owner::run_reconnecting(&mut source, &mut inbound, &mut refusals, || false).await;
-    Ok(())
+    loop {
+        let pairing = owner::pairing_fingerprint(config_path);
+        let cfg = lazy.config().await?;
+        let session_key = cfg.identity.session_key.clone();
+        let session = vta_sdk::session::SessionStore::new(
+            &cfg.identity.service_name,
+            cfg.identity.sessions_dir.clone(),
+        )
+        .loaded_session(&session_key)
+        .ok_or_else(|| anyhow::anyhow!("no session `{session_key}` in the session store"))?;
+        // `K_a`'s key, so the owner answers Keyring's VDC grant with a signed acceptance.
+        let agent_key = vta_sdk::trust_task_sign::HolderKey::from_did_key(
+            &session.client_did,
+            &session.private_key_multibase,
+        )
+        .map_err(|e| anyhow::anyhow!("this agent's key cannot sign: {e}"))?;
+        let mut inbound = owner::Owner::open(
+            config_path,
+            session.client_did,
+            cfg.identity.vta_did.clone(),
+            chrono::Utc::now(),
+        )?
+        .with_agent_key(agent_key);
+        let mut refusals = owner::Refusals(outbox.clone());
+        let mut source = ServeSession {
+            lazy,
+            vta_did: cfg.identity.vta_did.clone(),
+        };
+        // Checked before each receive (every `POLL_SECS`), so a new pairing is taken up within about 20 s.
+        let changed = || owner::pairing_fingerprint(config_path) != pairing;
+        owner::run_reconnecting(&mut source, &mut inbound, &mut refusals, changed).await;
+        if owner::pairing_fingerprint(config_path) == pairing {
+            return Ok(());
+        }
+        tracing::info!(
+            "the pairing changed on disk; the agent's mediator session reopens on the new one"
+        );
+        lazy.reload().await;
+    }
 }
 
 /// The real [`SessionSource`](vta_agent_memory::connect::owner::SessionSource) for `serve`: the lazy store's session,

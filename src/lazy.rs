@@ -15,7 +15,7 @@
 //! - **The config is loaded on demand**, so `setup` can be run *during* a
 //!   session and the next tool call picks it up. No restart.
 //! - **The connection is made on demand**, and — because
-//!   [`OnceCell::get_or_try_init`] does not cache errors — a failure is
+//!   a `OnceCell`-style load does not cache errors — a failure is
 //!   retried on the next call rather than latched for the life of the session.
 //!   A VTA that comes back stops being a problem without anyone intervening.
 //! - **Failures reach the model as tool errors**, which it can relay: "your
@@ -26,15 +26,14 @@
 //! handshake. That is the right place for it — a session that never touches
 //! memory now never opens a mediator socket at all.
 
-use tokio::sync::OnceCell;
-
 use crate::config::Config;
 use crate::store::Store;
 
 /// A store that connects the first time it is actually needed.
 pub struct LazyStore {
     config_path: std::path::PathBuf,
-    config: OnceCell<Config>,
+    /// The loaded config, kept until [`reload`](Self::reload) drops it so a changed pairing is read again.
+    config: std::sync::RwLock<Option<std::sync::Arc<Config>>>,
     /// The connected store, replaceable: a dead mediator session is rebuilt by [`reset`](Self::reset), and the next
     /// use connects afresh. Handed out as `Arc`s, so a call in flight keeps the store it started with.
     store: tokio::sync::RwLock<Option<std::sync::Arc<Store>>>,
@@ -51,7 +50,7 @@ impl LazyStore {
     pub fn new(config_path: impl Into<std::path::PathBuf>) -> Self {
         Self {
             config_path: config_path.into(),
-            config: OnceCell::new(),
+            config: std::sync::RwLock::new(None),
             store: tokio::sync::RwLock::new(None),
             allow_operator_login: crate::config::operator_login_allowed_by_env(),
         }
@@ -63,7 +62,7 @@ impl LazyStore {
     pub(crate) fn connected(store: Store) -> Self {
         Self {
             config_path: std::path::PathBuf::new(),
-            config: OnceCell::new(),
+            config: std::sync::RwLock::new(None),
             store: tokio::sync::RwLock::new(Some(std::sync::Arc::new(store))),
             allow_operator_login: false,
         }
@@ -79,7 +78,7 @@ impl LazyStore {
 
     /// The loaded config, provided its identity is one this process may
     /// connect as. Checked before any connection is attempted.
-    async fn usable_config(&self) -> anyhow::Result<&Config> {
+    async fn usable_config(&self) -> anyhow::Result<std::sync::Arc<Config>> {
         let cfg = self.config().await?;
         cfg.identity.ensure_permitted(self.allow_operator_login)?;
         Ok(cfg)
@@ -90,10 +89,26 @@ impl LazyStore {
     /// Kept separate from [`store`](Self::store) so diagnostics can answer
     /// "which VTA and which context?" while the VTA itself is unreachable.
     /// That is precisely when someone asks.
-    pub async fn config(&self) -> anyhow::Result<&Config> {
-        self.config
-            .get_or_try_init(|| async { Config::load(&self.config_path) })
-            .await
+    pub async fn config(&self) -> anyhow::Result<std::sync::Arc<Config>> {
+        if let Some(cfg) = self
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            return Ok(cfg.clone());
+        }
+        // Errors are not kept: a config that could not be read is read again on the next call.
+        let cfg = std::sync::Arc::new(Config::load(&self.config_path)?);
+        *self.config.write().unwrap_or_else(|e| e.into_inner()) = Some(cfg.clone());
+        Ok(cfg)
+    }
+
+    /// Forget the loaded config and the connection, so the next use reads the file again and connects afresh. For a
+    /// pairing that changed on disk while `serve` ran.
+    pub async fn reload(&self) {
+        *self.config.write().unwrap_or_else(|e| e.into_inner()) = None;
+        self.reset().await;
     }
 
     /// The connected store, connecting on first use.
@@ -110,7 +125,7 @@ impl LazyStore {
             return Ok(store.clone());
         }
         let connected = {
-            let cfg = self.usable_config().await?.clone();
+            let cfg = (*self.usable_config().await?).clone();
             let context_id = cfg.context_id.clone();
             let bound = cfg.bound_contexts.clone();
             let purpose = cfg.purpose();
@@ -281,6 +296,32 @@ mod tests {
         assert!(!lazy.is_connected(), "a failed attempt must not be cached");
         assert!(lazy.store().await.is_err(), "and it is tried again");
         assert!(!lazy.is_connected());
+    }
+
+    #[tokio::test]
+    async fn reload_reads_a_config_that_changed_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let write = |context: &str| {
+            std::fs::write(
+                &path,
+                format!(
+                    r#"{{"version":1,"contextId":"{context}","identity":{{"serviceName":"s","sessionKey":"connect:v","sessionsDir":"/tmp","vtaDid":"did:key:zV"}}}}"#
+                ),
+            )
+            .unwrap();
+        };
+        write("one");
+        let lazy = LazyStore::new(&path);
+        assert_eq!(lazy.config().await.unwrap().context_id, "one");
+        write("two");
+        assert_eq!(
+            lazy.config().await.unwrap().context_id,
+            "one",
+            "kept until reloaded"
+        );
+        lazy.reload().await;
+        assert_eq!(lazy.config().await.unwrap().context_id, "two");
     }
 
     #[tokio::test]

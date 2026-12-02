@@ -55,6 +55,22 @@ pub fn introduction_path(config_path: &Path) -> PathBuf {
     config_path.with_file_name("connect-introduction.json")
 }
 
+/// What identifies the pairing `serve` is running on: the config and the granter and introduction files beside it, as
+/// their bytes. A new pairing rewrites them, so a changed value means the running owner is for a pairing that is gone.
+/// A file that is not there counts as empty.
+pub fn pairing_fingerprint(config_path: &Path) -> Vec<u8> {
+    let mut out = Vec::new();
+    for path in [
+        config_path.to_path_buf(),
+        granter_path(config_path),
+        introduction_path(config_path),
+    ] {
+        out.extend(std::fs::read(&path).unwrap_or_default());
+        out.push(0);
+    }
+    out
+}
+
 /// The messages the owner has queued and not yet seen sent, kept so a restart sends them.
 ///
 /// **At least once, up to the mediator.** A message leaves the file only when the session reports it sent
@@ -882,5 +898,34 @@ pub async fn run_reconnecting<S: SessionSource>(
         wait = next_backoff(wait, source.now().saturating_duration_since(started));
         tracing::warn!(%why, wait_secs = wait.as_secs(), "the agent's mediator session is down; reconnecting");
         source.sleep(wait).await;
+    }
+}
+
+#[cfg(test)]
+mod pairing_fingerprint_tests {
+    use super::*;
+
+    #[test]
+    fn changes_with_the_introduction_or_granter_and_not_otherwise() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.json");
+        std::fs::write(&cfg, "{}").unwrap();
+        let before = pairing_fingerprint(&cfg);
+        assert_eq!(
+            before,
+            pairing_fingerprint(&cfg),
+            "stable while nothing changes"
+        );
+        std::fs::write(introduction_path(&cfg), "{\"chatDid\":\"did:example:a\"}").unwrap();
+        let first = pairing_fingerprint(&cfg);
+        assert_ne!(before, first, "a new introduction is a new pairing");
+        std::fs::write(introduction_path(&cfg), "{\"chatDid\":\"did:example:b\"}").unwrap();
+        assert_ne!(
+            first,
+            pairing_fingerprint(&cfg),
+            "a re-pair to another chat identity"
+        );
+        std::fs::write(granter_path(&cfg), "{}").unwrap();
+        assert_ne!(first, pairing_fingerprint(&cfg));
     }
 }
