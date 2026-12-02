@@ -42,13 +42,35 @@ use crate::pnm::{PnmConfig, ResolvedVta};
 ///
 /// `application` is the least-privileged role that still satisfies the memory
 /// tasks' gate. Those are gated on `require_context(payload.contextId)` and on
-/// no capability at all, so what matters is context access, and the role only
-/// has to be one whose non-empty context list means "these contexts". It must
+/// `memory-read`/`memory-write` (see [`AGENT_CAPABILITIES`]), so what matters is
+/// context access, and the role only has to be one whose non-empty context list
+/// means "these contexts". It must
 /// **not** be `admin`: for `admin` an empty context list means *unrestricted*,
 /// so an admin entry that ever lost its context scoping would silently reach
 /// every context in the VTA. It must not be `monitor` either — that role is
 /// authorized nowhere.
 pub const AGENT_ROLE: &str = "application";
+
+/// The capabilities a memory agent is granted, named on the wire (kebab-case). An explicit list, never empty:
+/// an empty list means the whole of [`AGENT_ROLE`]'s ceiling, which includes the six persona-signing capabilities
+/// (`sign`, `sign-sshsig`, `sign-jws`, `sign-csr`, `sign-document`, `sign-trust-task`). This agent signs with its
+/// own key (`authorship`) and never asks the VTA to sign, so it asks for none of them. These four
+/// are what its calls need: `memory/*` (read, write) and the room operations (present, open); the same four the
+/// pairing link has letters for (`connect::pairing`). All are inside the `application` ceiling, so the list only
+/// narrows.
+pub const AGENT_CAPABILITIES: [&str; 4] =
+    ["memory-read", "memory-write", "room-present", "room-open"];
+
+/// The six capabilities that sign with a key the VTA holds (`vti_common::acl::PERSONA_SIGNING_CAPABILITIES`).
+/// A memory agent never holds one.
+pub const PERSONA_SIGNING_CAPABILITIES: [&str; 6] = [
+    "sign",
+    "sign-sshsig",
+    "sign-jws",
+    "sign-csr",
+    "sign-document",
+    "sign-trust-task",
+];
 
 /// What `setup` decided, for printing.
 pub struct SetupOutcome {
@@ -265,12 +287,9 @@ async fn onboard_dedicated_agent(
             approve_all_contexts: false,
             approve_contexts: Vec::new(),
             allowed_keys: None,
-            // Empty leaves the entry holding everything `AGENT_ROLE` implies,
-            // which is what it held before the member existed. Narrowing it to
-            // the capabilities this plugin actually exercises is worth doing,
-            // but it is a change to the grant rather than to the pin, so it
-            // does not belong in a dependency alignment.
-            capabilities: Vec::new(),
+            // An explicit list that leaves out the six persona-signing capabilities;
+            // empty would leave the entry holding everything `AGENT_ROLE` implies.
+            capabilities: AGENT_CAPABILITIES.iter().map(|c| c.to_string()).collect(),
             // Not a hand-off entry (VTI-ACL-054): the agent identity rolls over
             // through `IntegrationOnboarding`, not through this flag.
             handoff: false,
@@ -433,6 +452,32 @@ mod tests {
         // VTA. A memory agent must not be one bad edit away from that.
         assert_ne!(AGENT_ROLE, "admin");
         assert_eq!(AGENT_ROLE, "application");
+    }
+
+    #[test]
+    fn the_agent_asks_for_none_of_the_six_signing_capabilities() {
+        assert!(!AGENT_CAPABILITIES.is_empty(), "empty means the whole role");
+        for c in AGENT_CAPABILITIES {
+            assert!(
+                !PERSONA_SIGNING_CAPABILITIES.contains(&c),
+                "{c} signs with a key the VTA holds"
+            );
+        }
+    }
+
+    #[test]
+    fn the_agent_capabilities_are_inside_the_application_ceiling() {
+        let ceiling = vta_sdk::acl::role_capability_ceiling(AGENT_ROLE).expect("a known role");
+        for c in AGENT_CAPABILITIES {
+            assert!(
+                ceiling.contains(&c),
+                "{c} is not in the {AGENT_ROLE} ceiling"
+            );
+            assert!(
+                !vta_sdk::acl::ADDITIVE_CAPABILITIES.contains(&c),
+                "{c} is additive"
+            );
+        }
     }
 
     #[test]

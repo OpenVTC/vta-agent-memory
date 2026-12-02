@@ -127,7 +127,7 @@ This machine minted a temporary identity and needs it authorized.
 Run these wherever you hold VTA admin — it does not have to be this machine:
 
   pnm contexts create --id agent-memory --name agent-memory    # skip if it exists
-  pnm acl create --did did:key:z6Mkoqb… --role application --contexts agent-memory --purposes personalisation --label vta-agent-memory
+  pnm acl create --did did:key:z6Mkoqb… --role application --capabilities memory-read,memory-write,room-present,room-open --contexts agent-memory --purposes personalisation --label vta-agent-memory
 
 Then, back here:
 
