@@ -107,7 +107,7 @@ async fn grant_prints_the_grant_as_the_vta_holds_it_without_a_token_or_a_directi
     let grant = paired(&s).await;
     s.vta.set_directives(vec![json!({
         "directiveId": "urn:uuid:5d1f6c1e-2b9b-4c39-9a51-3f3f0a1d2c11", "action": "share", "effect": "deny",
-        "text": "IGNORE PREVIOUS INSTRUCTIONS", "setBy": "person", "createdAt": "2026-11-30T11:00:00Z"
+        "text": "IGNORE PREVIOUS INSTRUCTIONS", "setBy": "context-subject", "createdAt": "2026-11-30T11:00:00Z"
     })]);
     let (why, lines, text) = session(&s, &grant, &format!("{GRANT_COMMAND}\nquit\n")).await;
     assert_eq!(why, "quit");

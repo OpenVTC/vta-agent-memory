@@ -774,8 +774,8 @@ async fn an_answers_on_permit_kept_for_a_revoked_grant_is_forgotten_by_the_next_
     assert!(s.agent.is_revoked(&grant));
     // A query answer that raced the notice keeps its permit after the notice's forget.
     let d: vta_agent_memory::hcp::wire::Directive = serde_json::from_value(json!({
-        "directiveId": "urn:uuid:answers", "action": ANSWERS_OTHERS_ACTION, "effect": "permit",
-        "text": "You may answer other people in rooms you've been added to.", "setBy": "person",
+        "directiveId": "urn:uuid:a0a0a0a0-0000-4000-8000-0000000000a1", "action": ANSWERS_OTHERS_ACTION, "effect": "permit",
+        "text": "You may answer other people in rooms you've been added to.", "setBy": "context-subject",
         "createdAt": "2026-11-30T11:00:00Z"
     }))
     .unwrap();
@@ -794,4 +794,108 @@ async fn an_answers_on_permit_kept_for_a_revoked_grant_is_forgotten_by_the_next_
         !decide_at(&s.paths.answers, true, start()),
         "the permit went with its grant"
     );
+}
+
+/// Keyring's "Answers on" body for hcp/directives/set (`hcpAnswersPayload({ operatorId, on })`): the action, `permit`
+/// or `deny`, the text, and the grant's operator (this agent's VID on a VTA with no `client_operator`); no categories.
+fn keyring_answers(operator_id: &str, on: bool) -> Value {
+    use vta_agent_memory::connect::hcp::answers::ANSWERS_OTHERS_ACTION;
+    json!({
+        "action": ANSWERS_OTHERS_ACTION,
+        "effect": if on { "permit" } else { "deny" },
+        "text": if on {
+            "You may answer other people in rooms you've been added to."
+        } else {
+            "Do not answer other people in rooms."
+        },
+        "operators": [operator_id],
+    })
+}
+
+/// "Answers on" (B8) end to end, as VTI #2956 delivers it: Keyring sets the directive, the agent's next query carries
+/// it, and the room hook's input (`answers_others_from` ← `decide_at`) follows. Off is final.
+#[tokio::test]
+async fn answers_on_set_by_keyring_reaches_the_room_hook_through_the_next_query() {
+    use vta_agent_memory::connect::hcp::answers::decide_at;
+    use vta_agent_memory::connect::settings::answers_others_from;
+    let s = setup();
+    let (paired, _) = pair(&s, Qr::None).await;
+    let grant = grant_id(&paired);
+    let vid = s.agent.vid().to_string();
+    let question = "Where do I like to sit?";
+
+    s.vta.set_directive(keyring_answers(&vid, true)).unwrap();
+    assert!(
+        !decide_at(&s.paths.answers, false, start()),
+        "not seen before a query"
+    );
+    cli_hcp::ask(&s.agent, &grant, question, PURPOSE, &s.paths).await;
+    assert!(
+        decide_at(&s.paths.answers, false, start()),
+        "On, with the base switch off"
+    );
+
+    s.clock.advance(Duration::from_secs(1));
+    s.vta.set_directive(keyring_answers(&vid, false)).unwrap();
+    cli_hcp::ask(&s.agent, &grant, question, PURPOSE, &s.paths).await;
+    assert!(
+        !decide_at(&s.paths.answers, true, start()),
+        "Off, with the base switch on"
+    );
+    assert!(!answers_others_from(&s.paths.answers, true));
+
+    // A later permit (Keyring never sends one after Off, but the VTA would deliver both) changes nothing.
+    s.clock.advance(Duration::from_secs(1));
+    s.vta.set_directive(keyring_answers(&vid, true)).unwrap();
+    cli_hcp::ask(&s.agent, &grant, question, PURPOSE, &s.paths).await;
+    assert!(!decide_at(&s.paths.answers, true, start()), "Off is final");
+    assert!(!answers_others_from(&s.paths.answers, true));
+}
+
+/// A directive naming another operator is not delivered to this agent, so it changes nothing.
+#[tokio::test]
+async fn answers_on_for_another_operator_changes_nothing() {
+    use vta_agent_memory::connect::hcp::answers::decide_at;
+    let s = setup();
+    let (paired, _) = pair(&s, Qr::None).await;
+    let grant = grant_id(&paired);
+    let (other, _, _) = generate_did_key().unwrap();
+    s.vta.set_directive(keyring_answers(&other, false)).unwrap();
+    cli_hcp::ask(
+        &s.agent,
+        &grant,
+        "Where do I like to sit?",
+        PURPOSE,
+        &s.paths,
+    )
+    .await;
+    assert!(
+        decide_at(&s.paths.answers, true, start()),
+        "the base switch still decides"
+    );
+    assert!(!decide_at(&s.paths.answers, false, start()));
+    assert!(!s.paths.answers.exists(), "nothing kept");
+}
+
+/// "Answers on" names no categories, so even a query that discloses no entry carries it.
+#[tokio::test]
+async fn answers_on_arrives_with_a_query_that_discloses_nothing() {
+    use vta_agent_memory::connect::hcp::answers::decide_at;
+    let s = setup();
+    let (paired, _) = pair(&s, Qr::None).await;
+    let grant = grant_id(&paired);
+    s.vta.set_entries(&[]);
+    s.vta
+        .set_directive(keyring_answers(s.agent.vid(), true))
+        .unwrap();
+    let shown = cli_hcp::ask(
+        &s.agent,
+        &grant,
+        "Where do I like to sit?",
+        PURPOSE,
+        &s.paths,
+    )
+    .await;
+    assert!(shown.entries.is_empty(), "{shown:?}");
+    assert!(decide_at(&s.paths.answers, false, start()));
 }

@@ -189,7 +189,11 @@ pub fn record(
     Ok(())
 }
 
-/// [`record`] for a query's outcome: only an answer with entries carries directives.
+/// [`record`] for a query's outcome. Every successful `entries/query` answer ([`QueryOutcome::Entries`]) carries the
+/// directives that apply to this client (VTI #2956), including an answer that disclosed no entry: that one carries
+/// only the directives naming no categories, which is what "Answers on" is. Refusals, an expired token and no grant
+/// carry none, so they change nothing. The order of the directives does not matter here: the VTA sends them oldest
+/// first, but ties within a second fall to random ids, and [`read`] lets any `deny` prevail wherever it stands.
 pub fn record_outcome(
     path: &Path,
     outcome: &QueryOutcome,
@@ -229,8 +233,9 @@ mod tests {
 
     fn directive(action: &str, effect: &str) -> Directive {
         serde_json::from_value(json!({
-            "directiveId": "urn:uuid:d", "action": action, "effect": effect,
-            "text": "You may answer other people in rooms you've been added to.", "setBy": "person",
+            "directiveId": "urn:uuid:0d0d0d0d-0000-4000-8000-000000000001", "action": action,
+            "effect": effect, "text": "You may answer other people in rooms you've been added to.",
+            "setBy": "context-subject",
             "createdAt": "2026-11-30T11:00:00Z"
         }))
         .unwrap()
@@ -266,6 +271,51 @@ mod tests {
             Reading::None,
             "another IRI is not ours"
         );
+    }
+
+    /// The VTA sends directives oldest first, but within one second the order falls to random ids (VTI #2956), so
+    /// the reading must not depend on it.
+    #[test]
+    fn reading_does_not_depend_on_order() {
+        assert_eq!(read(&[answers("deny"), answers("permit")]), Reading::Deny);
+        assert_eq!(read(&[answers("permit"), answers("deny")]), Reading::Deny);
+        assert_eq!(
+            read(&[answers("permit"), answers("permit")]),
+            Reading::Permit
+        );
+        assert_eq!(
+            read(&[answers("ask-first"), answers("permit")]),
+            read(&[answers("permit"), answers("ask-first")])
+        );
+        let share = directive("share", "permit");
+        assert_eq!(
+            read(&[share.clone(), answers("permit")]),
+            read(&[answers("permit"), share])
+        );
+    }
+
+    #[test]
+    fn recording_does_not_depend_on_order() {
+        for directives in [
+            [answers("deny"), answers("permit")],
+            [answers("permit"), answers("deny")],
+        ] {
+            let (_d, path) = file();
+            record(&path, &directives, "g1", Some(at(END))).unwrap();
+            assert!(
+                !decide_at(&path, true, at(NOW)),
+                "deny prevails: {directives:?}"
+            );
+        }
+        let (_d, path) = file();
+        record(
+            &path,
+            &[answers("permit"), answers("permit")],
+            "g1",
+            Some(at(END)),
+        )
+        .unwrap();
+        assert!(decide_at(&path, false, at(NOW)));
     }
 
     #[test]
@@ -420,7 +470,10 @@ mod tests {
         let (_d, path) = file();
         record(&path, &[answers("permit")], "g1", Some(at(END))).unwrap();
         let raw = std::fs::read_to_string(&path).unwrap();
-        assert!(!raw.contains("answer other people") && !raw.contains("urn:uuid:d"));
+        assert!(
+            !raw.contains("answer other people")
+                && !raw.contains("urn:uuid:0d0d0d0d-0000-4000-8000-000000000001")
+        );
         assert!(!raw.contains("directive"), "{raw}");
     }
 }

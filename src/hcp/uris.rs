@@ -41,6 +41,14 @@ pub const GRANTS_REVOKED_RESPONSE: &str =
 /// §10 can be read.
 pub const GRANTS_REVOKE: &str = "https://trusttasks.org/spec/hcp/grants/revoke/0.1";
 
+/// Sets a standing directive on the person's context (hcp/directives/set 0.1; A7, VTI #2956). Keyring sends it as
+/// the governance client; the agent never does, and only meets the result in the `directives` of its answers. Named
+/// so the fake VTA and the drift test can use it.
+pub const DIRECTIVES_SET: &str = "https://trusttasks.org/spec/hcp/directives/set/0.1";
+/// The VTA's answer: the directive as held, with its `directiveId`, `setBy` and `createdAt`.
+pub const DIRECTIVES_SET_RESPONSE: &str =
+    "https://trusttasks.org/spec/hcp/directives/set/0.1#response";
+
 /// The VTA's word that a consent was granted (task-consent/granted 0.1). The agent checks it and does nothing more:
 /// the grant itself comes only as the answer to a resubmitted request.
 pub const TASK_CONSENT_GRANTED: &str = "https://trusttasks.org/spec/task-consent/granted/0.1";
@@ -79,6 +87,7 @@ mod tests {
             (GRANTS_REVOKED, GRANTS_REVOKED_RESPONSE),
             (GRANTS_READ_OWN, GRANTS_READ_OWN_RESPONSE),
             (GRANTS_RELINQUISH, GRANTS_RELINQUISH_RESPONSE),
+            (DIRECTIVES_SET, DIRECTIVES_SET_RESPONSE),
         ] {
             assert_eq!(response, format!("{request}#response"));
             assert_eq!(base(response), request);

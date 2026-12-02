@@ -306,6 +306,7 @@ fn schema_for(type_uri: &str) -> Option<Value> {
         uris::ENTRIES_QUERY => bundle("hcp/entries/query/0.1.bundle.json", response),
         uris::GRANTS_REVOKE => bundle("hcp/grants/revoke/0.1.bundle.json", response),
         uris::GRANTS_REVOKED => bundle("hcp/grants/revoked/0.1.bundle.json", response),
+        uris::DIRECTIVES_SET => bundle("hcp/directives/set/0.1.bundle.json", response),
         uris::TASK_CONSENT_GRANTED => bundle("task-consent/granted/0.1.bundle.json", response),
         uris::TRUST_TASK_NEXT_STEP => bundle("trust-task-next-step/0.1.bundle.json", response),
         uris::TRUST_TASK_ERROR => read_json(&root.join("trust-task-error/0.6.payload.schema.json")),

@@ -29,6 +29,20 @@
 //!   once), to the VID the grant was issued to. It is delivered only by an acknowledgement: a `#response` on the
 //!   notice's thread, from that VID, to the VTA. On delivery the fake records §17's `revocation.notified` event.
 //!
+//! - The person's directives (A7, VTI #2956: `hcp/directives/set` 0.1, vta-hcp `directives.rs`): set with
+//!   [`FakeVta::set_directive`] as Keyring's governance `directives/set` would be (modelled as a method, not served
+//!   on the wire: the agent never sends it), each held with a minted `urn:uuid:` `directiveId`, `setBy`
+//!   `"context-subject"` and `createdAt` the clock in seconds, absent `categories`/`operators` left absent. Every
+//!   `entries/query` answer carries the ones that apply to the client ([`FakeVta::directives_for`]): `operators`
+//!   absent, or one matching the client's operator (VTI's `operator_matches`: a DNS domain matches the operator's
+//!   host and its subdomains, anything else exactly); `categories` absent, or one of the categories disclosed in
+//!   that answer; oldest first by (`createdAt`, `directiveId`). The client's operator is the agent's own VID, as on
+//!   a VTA with no `[hcp] client_operator` (the transcript's), or [`FakeVta::set_client_operator`]'s. A client with
+//!   no registration gets only the directives naming no operators; every client that holds a token is registered
+//!   (at approval), so only [`FakeVta::directives_for`] with `None` shows that case. read-own (V1, unconfirmed)
+//!   applies the same rule with every category counted as disclosed. [`FakeVta::set_directives`] replaces the held
+//!   list as given, for shapes the VTA would not mint.
+//!
 //! Test modes, beyond the transcript:
 //! - [`FakeVta::set_token_seconds`]: tokens that expire before their grant (`tokenExpiresAt` = the lesser of now +
 //!   that and the grant's end); the fake then answers an expired token `hcp:invalidToken`.
@@ -232,8 +246,10 @@ struct State {
     inject: VecDeque<Vec<Inject>>,
     /// The last answer sent on each thread, as sent.
     last_reply: HashMap<String, String>,
-    /// The person's directives, returned with every query's answer.
+    /// The person's directives as held, in the order set; each answer filters and sorts them.
     directives: Vec<Value>,
+    /// The VTA's `[hcp] client_operator`: every client's operator id when set; the client's own VID when not.
+    client_operator: Option<String>,
     /// While set, grants issued from now on are persistent: `grantType` `persistent`, `expiresAt` null.
     persistent: bool,
     /// While set, hcp/grants/read-own answers a live grant with this `status` instead of `active`.
@@ -322,9 +338,100 @@ impl FakeVta {
 
     // ---- The person, and what the test reads ---------------------------------------------------------------------
 
-    /// The person's directives, returned with every query's answer from now on.
+    /// Replaces the held directives with `directives` as given (no id, `setBy` or `createdAt` filled in), for shapes
+    /// the VTA would not mint. Each answer still filters and sorts them as [`FakeVta::directives_for`] does.
     pub fn set_directives(&self, directives: Vec<Value>) {
         self.lock().directives = directives;
+    }
+
+    /// `hcp/directives/set` 0.1 as the VTA handles Keyring's governance request (VTI #2956), modelled as a method:
+    /// `body` is the request payload. A body carrying an `accessToken` is refused (`permissionDenied`: a Context
+    /// Client's token on a governance task), as is an empty `operators` or `categories` (the schema's `minItems`);
+    /// nothing is held then. Otherwise the directive is held with a minted `directiveId`, `setBy`
+    /// `"context-subject"` and `createdAt` now (seconds), absent members left absent, and the answer payload
+    /// `{ directive }` is returned.
+    pub fn set_directive(&self, body: Value) -> Result<Value, String> {
+        if body.get("accessToken").is_some() {
+            return Err("permissionDenied".into());
+        }
+        for key in ["operators", "categories"] {
+            if body
+                .get(key)
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+            {
+                return Err(format!("invalid payload: an empty `{key}`"));
+            }
+        }
+        let mut directive = json!({
+            "directiveId": document::new_id().expect("an id"),
+            "action": body["action"],
+            "effect": body["effect"],
+            "text": body["text"],
+        });
+        for key in ["categories", "operators"] {
+            if let Some(v) = body.get(key) {
+                directive[key] = v.clone();
+            }
+        }
+        directive["setBy"] = json!("context-subject");
+        directive["createdAt"] = json!(timestamp(self.clock.now()));
+        self.lock().directives.push(directive.clone());
+        Ok(json!({ "directive": directive }))
+    }
+
+    /// Sets the VTA's `[hcp] client_operator` (`None`: not configured, so each client's operator is its own VID).
+    pub fn set_client_operator(&self, id: Option<&str>) {
+        self.lock().client_operator = id.map(str::to_string);
+    }
+
+    /// The operator id the VTA records for `client` at registration.
+    fn operator_of(&self, client: &str) -> String {
+        self.lock()
+            .client_operator
+            .clone()
+            .unwrap_or_else(|| client.to_string())
+    }
+
+    /// The held directives that apply to a client of `operator_id` (`None`: a client with no registration) given
+    /// the categories `disclosed` (`None`: every category), oldest first by (`createdAt`, `directiveId`); VTI
+    /// vta-hcp `directives::for_client` and `store::all_directives`.
+    pub fn directives_for(
+        &self,
+        operator_id: Option<&str>,
+        disclosed: Option<&[String]>,
+    ) -> Vec<Value> {
+        let mut out: Vec<Value> = self
+            .lock()
+            .directives
+            .iter()
+            .filter(|d| {
+                let operators = match d.get("operators").and_then(Value::as_array) {
+                    None => true,
+                    Some(ops) => operator_id.is_some_and(|id| {
+                        ops.iter()
+                            .filter_map(Value::as_str)
+                            .any(|o| operator_matches(o, id))
+                    }),
+                };
+                let categories = match (d.get("categories").and_then(Value::as_array), disclosed) {
+                    (None, _) | (Some(_), None) => true,
+                    (Some(cats), Some(disclosed)) => cats
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|c| disclosed.iter().any(|x| x == c)),
+                };
+                operators && categories
+            })
+            .cloned()
+            .collect();
+        let key = |d: &Value, k: &str| d[k].as_str().unwrap_or_default().to_string();
+        out.sort_by(|a, b| {
+            key(a, "createdAt")
+                .cmp(&key(b, "createdAt"))
+                .then_with(|| key(a, "directiveId").cmp(&key(b, "directiveId")))
+        });
+        out
     }
 
     pub fn approve(&self, thread_id: &str) {
@@ -866,16 +973,15 @@ impl FakeVta {
     }
 
     /// hcp/grants/read-own 0.1 (HCP V1): the grant under which the token was issued, as issued, with the person's
-    /// directives. Assumed shape: the registry bundle's response, `{ grant, directives }`.
+    /// directives that apply to the client. Assumed shape: the registry bundle's response, `{ grant, directives }`;
+    /// assumed rule (unconfirmed until VTI serves V1): the query's filter by operator, with every category counted.
     fn read_own(&self, request: &TrustTaskDoc) -> TrustTaskDoc {
         let grant = match self.token_grant(request) {
             Ok(g) => g,
             Err(refusal) => return *refusal,
         };
-        let (status, directives) = {
-            let s = self.lock();
-            (s.read_own_status.clone(), s.directives.clone())
-        };
+        let status = self.lock().read_own_status.clone();
+        let directives = self.directives_for(Some(&self.operator_of(&grant.client)), None);
         let mut issued = grant.issued.clone();
         issued["status"] = json!(status.unwrap_or_else(|| "active".to_string()));
         self.envelope(
@@ -988,9 +1094,20 @@ impl FakeVta {
                 .last_use_until
                 .insert(grant.grant_id.clone(), use_until.clone());
         }
+        let disclosed: Vec<String> = list
+            .iter()
+            .flat_map(|e| {
+                e["classification"]["categories"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .filter_map(|c| c.as_str().map(str::to_string))
+            .collect();
         let payload = &mut response["payload"];
         payload["entries"] = json!(list);
-        payload["directives"] = json!(self.lock().directives.clone());
+        payload["directives"] =
+            json!(self.directives_for(Some(&self.operator_of(&grant.client)), Some(&disclosed)));
         payload["categoriesSearched"] = json!(asked);
         response["payload"]["retrievalId"] = json!(document::new_id().expect("an id"));
         response["payload"]["respondedAt"] = json!(timestamp(now));
@@ -1091,6 +1208,48 @@ fn access_list<'a>(payload: &'a Value, key: &'a str) -> impl Iterator<Item = &'a
         .into_iter()
         .flatten()
         .flat_map(move |a| a[key].as_array().into_iter().flatten())
+}
+
+/// The host a Client Operator id names (a `did:web` or `did:webvh` domain, an `http(s)` URL's host); VTI vta-hcp
+/// `directives::operator_host`.
+fn operator_host(id: &str) -> Option<String> {
+    let host = if let Some(rest) = id.strip_prefix("did:web:") {
+        rest.split(':').next()?.to_owned()
+    } else if let Some(rest) = id.strip_prefix("did:webvh:") {
+        rest.split(':').nth(1)?.to_owned()
+    } else {
+        let rest = id
+            .strip_prefix("https://")
+            .or_else(|| id.strip_prefix("http://"))?;
+        let authority = rest.split(['/', '?', '#']).next()?;
+        let authority = authority.rsplit('@').next()?;
+        authority.split(':').next()?.to_owned()
+    };
+    let host = host
+        .split("%3A")
+        .next()
+        .unwrap_or(&host)
+        .to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
+/// Whether `value` is written as a DNS domain (dotted labels, no colon); VTI `directives::is_dns_domain`.
+fn is_dns_domain(value: &str) -> bool {
+    value.contains('.')
+        && !value.contains(':')
+        && value.split('.').all(|label| {
+            !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+}
+
+/// Whether one `operators` value matches the operator id; VTI `directives::operator_matches`.
+pub fn operator_matches(value: &str, operator_id: &str) -> bool {
+    if is_dns_domain(value) {
+        let domain = value.to_ascii_lowercase();
+        return operator_host(operator_id)
+            .is_some_and(|h| h == domain || h.ends_with(&format!(".{domain}")));
+    }
+    value == operator_id
 }
 
 fn lapsed(hold: &Hold, now: chrono::DateTime<chrono::Utc>) -> bool {

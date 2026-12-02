@@ -181,7 +181,7 @@ async fn every_v1_document_exchanged_with_the_fake_validates_and_round_trips() {
     let s = setup();
     s.vta.set_directives(vec![json!({
         "directiveId": "urn:uuid:5d1f6c1e-2b9b-4c39-9a51-3f3f0a1d2c11", "action": "share", "effect": "deny",
-        "text": "Never share my seat preference", "setBy": "person", "createdAt": "2026-11-30T11:00:00Z"
+        "text": "Never share my seat preference", "setBy": "context-subject", "createdAt": "2026-11-30T11:00:00Z"
     })]);
     let g = granted(&s).await;
     let token = token_of(&s, &g.grant_id);

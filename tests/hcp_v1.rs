@@ -27,7 +27,7 @@ use vta_a9::{Inject, PURPOSE};
 fn directive(effect: &str) -> Value {
     json!({
         "directiveId": "urn:uuid:5d1f6c1e-2b9b-4c39-9a51-3f3f0a1d2c11", "action": "share", "effect": effect,
-        "text": "Never share my seat preference", "setBy": "person", "createdAt": "2026-11-30T11:00:00Z"
+        "text": "Never share my seat preference", "setBy": "context-subject", "createdAt": "2026-11-30T11:00:00Z"
     })
 }
 
