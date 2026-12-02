@@ -261,6 +261,22 @@ actually read. If they have never set it up:
 vta-agent-memory setup --vta <their-pnm-slug>
 ```
 
+## Pairing with the user's Keyring app
+
+Pairing is the user's own act, on their phone; you only start it. Run `vta-agent-memory pair` in a terminal the user
+can see (the `/pair` command does this). It prints a QR code and a link, and shows a six-digit number **on the
+terminal only**. The user scans the code with Keyring and types that number on their phone. Do not ask for a DID: the
+phone names the VTA and the administrator. Never run `pair` where the user cannot see the screen, and never repeat
+the number or the link to anyone.
+
+- On a host with no visible terminal, the user runs `pair --notice-file <path>` themselves and reads the link and
+  number from that file.
+- An already-paired machine keeps its VTA and administrator. Use `pair --force` only if the user agrees to replace
+  them; it still needs the number.
+- `--pair-mediator <id-or-host>` picks the mediator the pairing messages use (default: Keyring's own).
+- If it says the code expired, the number was wrong, or the VTA or administrator differs from the pin, say so
+  plainly and offer to run it again. Do not work around a refusal.
+
 ## Messages from the user's Keyring app
 
 If this agent is paired with the user's Keyring app (`vta-agent-memory status` says `"paired": true`), the user can

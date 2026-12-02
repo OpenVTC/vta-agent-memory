@@ -106,10 +106,18 @@ pub fn granted_from(answer: &Value) -> anyhow::Result<Granted> {
 /// subject, not who created it), so the plugin reads the entry back with `acl/show` for its own subject once it is
 /// `K_a`. An entry with no `createdBy` is refused, never read as "no granter": the check below needs a value.
 pub async fn created_by(client: &VtaClient, subject: &str) -> anyhow::Result<String> {
-    let entry = client
-        .get_acl(subject)
-        .await
-        .context("reading this agent's own entry back from the VTA")?;
+    let entry = client.get_acl(subject).await.map_err(|e| {
+        let said = format!("{e:#}");
+        if said.contains("admin or initiator role required") {
+            // Seen on a real VTA (2026-12-02): `acl/show` is for managers, and the agent's entry is
+            // an `application`. The grant exists; the granter cannot be confirmed, so nothing is kept.
+            anyhow::anyhow!(
+                "the VTA does not let this agent read its own entry (`acl/show` needs an administrator), so who made                  the grant cannot be confirmed and nothing was kept. The entry the VTA made still exists: remove it                  in Keyring or at the VTA. ({said})"
+            )
+        } else {
+            anyhow::anyhow!("reading this agent's own entry back from the VTA: {said}")
+        }
+    })?;
     anyhow::ensure!(
         entry.did == subject,
         "the VTA answered with the entry of {}, not this agent's ({subject})",

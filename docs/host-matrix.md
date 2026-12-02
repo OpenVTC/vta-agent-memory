@@ -30,6 +30,31 @@ chat is sent back to Keyring.
 step 7.19 assumed. An in-process SDK binding, if the maintainers choose one, would be another `HostContract`
 implementation behind a feature, and would get its own rows here.
 
+## Pairing on each host
+
+`vta-agent-memory pair` works like signing in on a new device. It prints a QR code and a link, then a six-digit
+number on a terminal the person can see. They scan the code with Keyring and type that number on the phone. The
+phone names the VTA and the administrator key that grants access, so the person is never asked for a DID. The
+number is shown only on the controlling terminal (`/dev/tty`) or in a notice file, never on standard output, so a
+host that captures the tool's output cannot read it.
+
+| Host | How `pair` runs |
+|---|---|
+| Claude Code, or any host whose user can see a terminal | `/pair` (or `vta-agent-memory pair`) in that terminal. |
+| A host with no visible terminal (a headless daemon, a CI-style runner, a tool that captures all output) | The person runs `vta-agent-memory pair --notice-file <path>` themselves. The link, then the number, are written to that file, readable by them alone. Without a terminal or a notice file, `pair` refuses before anything is made. |
+| A machine that is already paired | A new pairing must name the same VTA and administrator. `pair --force` replaces that pin (it still needs the number and prints what it replaces) and also starts over a pairing still under way. |
+
+- `--pair-mediator <id-or-host>` chooses the mediator the pairing messages go through (default `wm`, Keyring's own).
+  It is the pairing step only: the VTA and its own mediator come from the phone and the VTA's DID document.
+- `--vta-did` and `--granter-did` are optional asserts that make `pair` refuse any other VTA or administrator.
+  They never replace the phone's answer.
+- After the grant, the VTA's own record of who made the entry (`createdBy`, read back as the paired agent) must
+  equal the administrator the phone named, or nothing is kept.
+  **Known gap (real-VTA check, 2026-12-02):** the VTA refuses that read (`acl/show` needs an
+  administrator), so against that VTA `pair` signs in and swaps keys but stops there with nothing kept. The loopback
+  tests could not show this. It waits on a VTA that serves the granter to the entry itself (VTI-Q49) or an SDK that
+  returns the swap answer.
+
 ## Offline (CI)
 
 Each row runs the whole suite in CI on every push, on macOS, with `--all-features`.
