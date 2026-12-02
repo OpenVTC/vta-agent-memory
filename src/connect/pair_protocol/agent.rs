@@ -34,6 +34,9 @@ use crate::connect::envelope::base_type;
 pub struct Secret(String);
 
 impl Secret {
+    pub fn new(value: String) -> Self {
+        Self(value)
+    }
     pub fn reveal(&self) -> &str {
         &self.0
     }

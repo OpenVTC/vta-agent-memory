@@ -21,7 +21,9 @@ pub mod agent;
 pub mod names;
 pub mod number;
 pub mod phone;
+pub mod pin;
 pub mod registry;
+pub mod terminal;
 pub mod wire;
 
 use std::time::Duration;

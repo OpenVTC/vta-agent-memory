@@ -12,8 +12,8 @@ use vta_sdk::error::VtaError;
 
 use vta_agent_memory::config::Config;
 use vta_agent_memory::connect::agent_enrol::{
-    AGENT_ROLE, Granted, Registered, agent_config, granted, granted_from, probe,
-    register_as_ai_agent,
+    AGENT_ROLE, Granted, Registered, agent_config, check_granter, created_by, granted,
+    granted_from, granter_matches, probe, register_as_ai_agent,
 };
 use vta_agent_memory::connect::keys::PendingPairing;
 
@@ -30,6 +30,8 @@ struct FakeVta {
     register_refusal: Mutex<Option<fn() -> VtaError>>,
     /// Memories this agent cannot read.
     unreadable: Mutex<Vec<String>>,
+    /// What acl/show answers for `createdBy`; `None` leaves the member out.
+    created_by: Mutex<Option<String>>,
 }
 
 impl FakeVta {
@@ -58,6 +60,17 @@ impl LoopbackSink for FakeVta {
                 "scopes": self.scopes.lock().unwrap().clone(),
                 "capabilities": ["memory-read", "memory-write"],
             }));
+        }
+        if type_uri.ends_with("/acl/show/0.3") {
+            let mut entry = json!({
+                "subject": payload["subject"].clone(), "role": "application",
+                "act": { "scope": "contexts", "contexts": ["memories"] },
+                "capabilities": { "scope": "ceiling" }, "keys": { "scope": "none" },
+            });
+            if let Some(by) = self.created_by.lock().unwrap().clone() {
+                entry["createdBy"] = json!(by);
+            }
+            return Ok(json!({ "entry": entry }));
         }
         if type_uri.contains("/device/register/") {
             if let Some(refuse) = *self.register_refusal.lock().unwrap() {
@@ -346,4 +359,45 @@ fn control_a_config_from_init_or_setup_still_loads_without_bound_contexts() {
             .contains("boundContexts")
     );
     assert!(Config::load(&path).unwrap().bound_contexts.is_empty());
+}
+
+// --- createdBy (Q6): the granter is read back from the VTA after the swap -----------------------------------------
+
+#[test]
+fn the_entrys_created_by_comes_back_and_a_missing_one_is_refused() {
+    let vta = FakeVta::with("application", &["ctx:memories"]);
+    *vta.created_by.lock().unwrap() = Some("did:web:phone.example#key-1".into());
+    let c = client(&vta);
+    let by = block_on(created_by(&c, K_A)).unwrap();
+    assert_eq!(by, "did:web:phone.example#key-1");
+    let sent = vta.sent();
+    assert!(
+        sent.iter()
+            .any(|(t, p)| t.ends_with("/acl/show/0.3") && p["subject"] == K_A),
+        "{sent:?}"
+    );
+
+    *vta.created_by.lock().unwrap() = None;
+    let err = block_on(created_by(&c, K_A)).unwrap_err();
+    assert!(
+        err.to_string().contains("does not say who made it"),
+        "{err}"
+    );
+}
+
+#[test]
+fn r5_the_granter_is_equal_after_stripping_a_fragment_and_nothing_else() {
+    let g = "did:web:phone.example";
+    assert!(granter_matches("did:web:phone.example#key-1", g));
+    assert!(granter_matches(g, g));
+    assert!(!granter_matches("did:web:phone.example:other", g));
+    assert!(!granter_matches("did:web:PHONE.example", g));
+    assert!(!granter_matches("did:key:z6MkA#z6MkA", "did:key:z6MkB"));
+    assert!(
+        check_granter("did:web:other.example", g)
+            .unwrap_err()
+            .to_string()
+            .contains("another administrator")
+    );
+    assert!(check_granter(g, g).is_ok());
 }
