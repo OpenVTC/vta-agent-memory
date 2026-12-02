@@ -269,7 +269,7 @@ async fn a_queued_reply_is_written_to_its_room_in_reply_to_the_mention_once() {
     assert_eq!(posts[0].1["payload"]["roomId"], ROOM);
     assert_eq!(
         posts[0].1["payload"]["cleartext"],
-        json!({ "body": "Here is the summary.", "inReplyTo": "m1" })
+        json!({ "body": "Here is the summary.", "inReplyTo": { "key": "m1" } })
     );
     // The next drain writes nothing again.
     let again = drain(&config, &FakeVta, &h, &agent.key, now())
@@ -598,7 +598,10 @@ async fn a_queued_reply_to_another_members_mention_is_not_written_once_the_setti
     );
     let posts = h.posts.borrow().clone();
     assert_eq!(posts.len(), 1);
-    assert_eq!(posts[0].1["payload"]["cleartext"]["inReplyTo"], "m1");
+    assert_eq!(
+        posts[0].1["payload"]["cleartext"]["inReplyTo"],
+        json!({ "key": "m1" })
+    );
     // It is not tried again, even if the setting comes back on.
     answers_others(&config, true);
     let again = drain(&config, &FakeVta, &h, &agent.key, now())
@@ -626,7 +629,7 @@ async fn with_the_setting_on_a_reply_to_another_members_mention_is_written_to_th
     assert_eq!(posts[0].1["payload"]["roomId"], ROOM);
     assert_eq!(
         posts[0].1["payload"]["cleartext"],
-        json!({ "body": "Hello.", "inReplyTo": "s1" })
+        json!({ "body": "Hello.", "inReplyTo": { "key": "s1" } })
     );
 }
 
@@ -778,7 +781,7 @@ async fn nothing_another_member_wrote_is_shown_outside_the_fence() {
     assert_eq!(d.written, vec![1]);
     assert_eq!(
         h.posts.borrow()[0].1["payload"]["cleartext"]["inReplyTo"],
-        WRITERS_KEY
+        json!({ "key": WRITERS_KEY })
     );
     // Control: the owner's own line keeps its id, which names its own record.
     let (_dir, config) = offered_room("did:key:z6MkHost");

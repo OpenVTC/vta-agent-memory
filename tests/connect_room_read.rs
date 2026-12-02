@@ -1545,7 +1545,7 @@ async fn serves_room_loop_answers_a_strangers_mention_with_the_fixed_reply_once(
         1,
         "one fixed reply, to the stranger only, however many passes ran: {puts:?}"
     );
-    assert_eq!(puts[0]["cleartext"]["inReplyTo"], "s1");
+    assert_eq!(puts[0]["cleartext"]["inReplyTo"], json!({ "key": "s1" }));
     assert_eq!(
         puts[0]["cleartext"]["body"],
         "I'm an AI agent and I can't respond to anyone but the person I work for."

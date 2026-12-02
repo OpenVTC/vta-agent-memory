@@ -311,7 +311,8 @@ pub async fn drain(
         }
         let mut body: Map<String, Value> = Map::new();
         body.insert("body".into(), json!(reply.text));
-        body.insert("inReplyTo".into(), json!(reply.in_reply_to));
+        // Keyring reads `inReplyTo` only as a record reference, `{ key, version? }` (rooms/real/wire.ts); a bare string is dropped.
+        body.insert("inReplyTo".into(), json!({ "key": reply.in_reply_to }));
         // The same reply gets the same key on every try, so a write sent before a crash and sent again is one record.
         let record_key = reply_key(&reply.mention);
         match super::room_write::write(
