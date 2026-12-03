@@ -90,6 +90,9 @@ url = "2"
 affinidi-did-resolver-cache-sdk = { version = "0.10", default-features = false }
 # The mediator account of D63's pairing (R4): `messaging/account/update` and `account/get` for `K_t`, which `vta-sdk`
 # 0.99 does not expose (its hub attach is crate-private). Already in the graph (vta-sdk's), at this version.
+# The mediator's `/.well-known/did.jsonl`, to address its did:webvh (`connect/pair_mailbox.rs`). Already in the graph
+# (the SDKs'), at this version.
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 affinidi-tdk = { version = "0.53", default-features = false, features = ["messaging"] }
 # A mention is matched by Keyring's own pattern (`\p{L}`, `\p{M}`, `\p{N}`, Unicode simple case folding), so the
 # plugin and the app agree on every text. Already in the graph, at this version.

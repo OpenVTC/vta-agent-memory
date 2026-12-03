@@ -1725,7 +1725,7 @@ async fn pair(c: PairCommand) -> anyhow::Result<()> {
         });
 
     // R4: K_t signs in on the mediator and opens both forwarded flags before there is a link to show.
-    let mediator_did = pair_mailbox::mediator_did_for(&c.pair_mediator)?;
+    let mediator_did = pair_mailbox::mediator_did_for(&c.pair_mediator).await?;
     let key = TempKey::mint()?;
     let account = key.account(&mediator_did).await?;
     let opened = pair_mailbox::open_account(&account).await;

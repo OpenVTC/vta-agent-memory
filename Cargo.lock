@@ -5561,6 +5561,7 @@ dependencies = [
  "proptest",
  "qrcode",
  "regex",
+ "reqwest",
  "rmcp",
  "rqrr",
  "schemars 1.2.3",

@@ -73,9 +73,51 @@ pub async fn open_account(port: &impl AccountPort) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The mediator's DID for a link's `_m` (a registry id or a host): `did:web:<host>` (R10, R11).
-pub fn mediator_did_for(mediator: &str) -> anyhow::Result<String> {
-    let host = registry::resolve(mediator).map_err(|e| anyhow!("the pairing mediator: {e:?}"))?;
+/// The mediator's host for a link's `_m` (a registry id or a host).
+pub fn mediator_host_for(mediator: &str) -> anyhow::Result<String> {
+    registry::resolve(mediator).map_err(|e| anyhow!("the pairing mediator: {e:?}"))
+}
+
+/// The DID a mediator host answers to, from its published did:webvh log (`/.well-known/did.jsonl`): the `state.id` of
+/// the log's last entry, if it is a `did:webvh:<scid>:<host>`. Mediators serve their `did.json` rewritten to
+/// `did:web:<host>` for did:web resolvers, but hold their secrets under the did:webvh key ids, so a sign-in addressed
+/// to the did:web form fails with "No local secret matches any JWE recipient" (the mediator finds no secret for the
+/// `did:web:<host>#key-1` it was sent). `None` for a log that names no such DID.
+pub fn webvh_did_from_log(host: &str, log: &str) -> Option<String> {
+    let last = log.lines().rev().find(|l| !l.trim().is_empty())?;
+    let entry: Value = serde_json::from_str(last).ok()?;
+    let id = entry.pointer("/state/id")?.as_str()?;
+    let rest = id.strip_prefix("did:webvh:")?;
+    let (scid, on) = rest.split_once(':')?;
+    // The host, with no path: this DID is the mediator's own, not a DID served below it.
+    (!scid.is_empty() && on == host).then(|| id.to_string())
+}
+
+/// The mediator's DID for a link's `_m` (a registry id or a host): the host's did:webvh read from its
+/// `/.well-known/did.jsonl` ([`webvh_did_from_log`]), else `did:web:<host>` (R10, R11) with a warning, for a mediator
+/// that publishes no did:webvh log.
+pub async fn mediator_did_for(mediator: &str) -> anyhow::Result<String> {
+    let host = mediator_host_for(mediator)?;
+    let url = format!("https://{host}/.well-known/did.jsonl");
+    let fetched = async {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()?;
+        let response = client.get(&url).send().await?.error_for_status()?;
+        anyhow::Ok(response.text().await?)
+    }
+    .await;
+    match fetched {
+        Ok(log) => {
+            if let Some(did) = webvh_did_from_log(&host, &log) {
+                return Ok(did);
+            }
+            tracing::warn!(%host, "the mediator's did.jsonl names no did:webvh for it; using did:web");
+        }
+        Err(e) => {
+            tracing::warn!(%host, error = %e, "the mediator's did.jsonl could not be read; using did:web")
+        }
+    }
     Ok(format!("did:web:{host}"))
 }
 

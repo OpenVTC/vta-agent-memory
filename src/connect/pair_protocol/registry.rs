@@ -73,11 +73,19 @@ pub fn resolve(value: &str) -> Result<String, MediatorError> {
         .ok_or_else(|| MediatorError::UnknownId(value.to_string()))
 }
 
-/// The host a claim's `replyMediator` names: a host, or `did:web:<host>` (R11).
+/// The host a claim's `replyMediator` names: a host, `did:web:<host>`, or the mediator's own
+/// `did:webvh:<scid>:<host>` (R11; the form the phone writes when its mailbox is addressed by that DID).
 pub fn reply_host(reply_mediator: &str) -> Option<&str> {
-    let host = reply_mediator
-        .strip_prefix("did:web:")
-        .unwrap_or(reply_mediator);
+    let host = if let Some(rest) = reply_mediator.strip_prefix("did:webvh:") {
+        match rest.split_once(':') {
+            Some((scid, host)) if !scid.is_empty() && !scid.contains(':') => host,
+            _ => return None,
+        }
+    } else {
+        reply_mediator
+            .strip_prefix("did:web:")
+            .unwrap_or(reply_mediator)
+    };
     is_host(host).then_some(host)
 }
 
@@ -153,5 +161,21 @@ mod tests {
         );
         assert!(!reply_mediator_is(&format!("did:web:{host}:path"), host));
         assert!(!reply_mediator_is(&format!("{host}:443"), host));
+    }
+
+    #[test]
+    fn a_reply_mediator_may_be_the_mediators_did_webvh_for_the_same_host_only() {
+        let host = "mediator-v2.asml.berkmancenter.org";
+        assert!(reply_mediator_is(&format!("did:webvh:QmScid:{host}"), host));
+        assert!(!reply_mediator_is(
+            "did:webvh:QmScid:other.example.org",
+            host
+        ));
+        assert!(!reply_mediator_is(&format!("did:webvh::{host}"), host));
+        assert!(!reply_mediator_is(
+            &format!("did:webvh:QmScid:{host}:path"),
+            host
+        ));
+        assert!(!reply_mediator_is("did:webvh:QmScid", host));
     }
 }

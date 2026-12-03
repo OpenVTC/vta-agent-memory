@@ -12,7 +12,8 @@ use vta_agent_memory::connect::mediator::{
     CANNOT_SEND_LINE, MediatorPort, PROBLEM_REPORT, SendRefusal, send_refusal,
 };
 use vta_agent_memory::connect::pair_mailbox::{
-    AccountFlags, AccountPort, Ended, TempKey, flags_of, mediator_did_for, open_account, serve,
+    AccountFlags, AccountPort, Ended, TempKey, flags_of, mediator_did_for, mediator_host_for,
+    open_account, serve, webvh_did_from_log,
 };
 use vta_agent_memory::connect::pair_protocol::agent::{AgentHalf, Event, Pin};
 use vta_agent_memory::connect::pair_protocol::phone::{PhoneHalf, Received, ScannedLink, Stage};
@@ -145,16 +146,56 @@ fn kind(doc: &Value) -> String {
 }
 
 #[test]
-fn the_mediator_did_comes_from_the_links_mediator() {
+fn the_mediator_host_comes_from_the_links_mediator() {
     assert_eq!(
-        mediator_did_for("wm").unwrap(),
-        "did:web:mediator-v2.asml.berkmancenter.org"
+        mediator_host_for("wm").unwrap(),
+        "mediator-v2.asml.berkmancenter.org"
     );
+    assert_eq!(mediator_host_for("m.example.org").unwrap(), "m.example.org");
+    assert!(mediator_host_for("zz").is_err());
+}
+
+#[tokio::test]
+async fn an_unknown_mediator_id_fails_before_any_network_use() {
+    assert!(mediator_did_for("zz").await.is_err());
+}
+
+const WEBVH: &str =
+    "did:webvh:QmbMWS4A1wnvD1ceY9kEzYV1J2zJ1jFzix1wpgyjfFPq2P:mediator-v2.asml.berkmancenter.org";
+const HOST: &str = "mediator-v2.asml.berkmancenter.org";
+
+fn log_entry(id: &str) -> String {
+    json!({ "versionId": "1-x", "state": { "id": id } }).to_string()
+}
+
+#[test]
+fn the_mediators_did_is_the_did_webvh_of_the_last_log_entry() {
+    let log = format!(
+        "{}\n{}\n\n",
+        log_entry("did:webvh:Qmold:mediator-v2.asml.berkmancenter.org"),
+        log_entry(WEBVH)
+    );
+    assert_eq!(webvh_did_from_log(HOST, &log).as_deref(), Some(WEBVH));
     assert_eq!(
-        mediator_did_for("m.example.org").unwrap(),
-        "did:web:m.example.org"
+        webvh_did_from_log(HOST, &log_entry(WEBVH)).as_deref(),
+        Some(WEBVH)
     );
-    assert!(mediator_did_for("zz").is_err());
+}
+
+#[test]
+fn a_log_that_does_not_name_this_hosts_did_webvh_is_not_used() {
+    // Another host, a path below the host, a did:web, no state, not JSON, empty.
+    for bad in [
+        log_entry("did:webvh:Qm:other.example.org"),
+        log_entry(&format!("{WEBVH}:path")),
+        log_entry("did:web:mediator-v2.asml.berkmancenter.org"),
+        log_entry("did:webvh::mediator-v2.asml.berkmancenter.org"),
+        json!({ "versionId": "1" }).to_string(),
+        "not json".to_string(),
+        String::new(),
+    ] {
+        assert_eq!(webvh_did_from_log(HOST, &bad), None, "{bad}");
+    }
 }
 
 #[test]
