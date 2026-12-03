@@ -370,16 +370,15 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!(error = %e, "no OS keyring available; `pnm` session reuse will not work");
     }
 
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
-
     let cli = Cli::parse();
     let config_path = match &cli.config {
         Some(p) => p.clone(),
         None => Config::default_path()?,
     };
+    // stderr as `RUST_LOG` says, and the log file beside the config, so who connected as the agent can be read
+    // afterwards (`vta_agent_memory::logging`).
+    vta_agent_memory::logging::init(Some(&config_path));
+    tracing::info!(config = %config_path.display(), "started");
 
     match cli.command.unwrap_or(Command::Serve {
         room: false,

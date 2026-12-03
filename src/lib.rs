@@ -21,6 +21,7 @@ pub mod enrol;
 pub mod fence;
 pub mod lazy;
 pub mod lifecycle;
+pub mod logging;
 pub mod pnm;
 pub mod provenance;
 pub mod provider;
