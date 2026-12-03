@@ -286,6 +286,9 @@ pub trait InboundSink {
     /// keeps its queue across a restart still holds it, so a message reaches the mediator at least once. A refusal
     /// the mediator sends later is not matched to a message ([`SendRefusal`]), so it does not bring one back.
     fn sent(&mut self, _sent: &Outgoing) {}
+    /// The agent's mediator session came up (`serve`'s reconnect loop, after each connect that worked). The owner
+    /// asks for a heartbeat ([`super::owner::HeartbeatReason::SessionUp`]); nothing by default.
+    fn session_up(&mut self) {}
 }
 
 /// A message the owner sends on its own: to one recipient, of one type, with a signed body.

@@ -1524,3 +1524,511 @@ async fn a_room_withdrawal_from_chat_did_removes_the_room_and_nobody_elses_does(
     ));
     assert_eq!(offered(&config).len(), 1);
 }
+
+// --- the heartbeat (Keyring 283.18+ sends nothing until it has heard from the agent) ------------------------------
+
+use vta_agent_memory::connect::mediator::InboundSink;
+use vta_agent_memory::connect::owner::{HEARTBEAT_EVERY, HEARTBEAT_MIN_GAP, HeartbeatReason};
+
+struct HbFixture {
+    _dir: tempfile::TempDir,
+    owner: Owner,
+    chat_did: String,
+    agent_did: String,
+    /// The introduction, wrapped as Keyring's carrier sends it.
+    intro: String,
+    intro_issued_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+}
+
+/// A paired agent that holds its key and runs the session (`with_heartbeat`), not yet introduced; `intro` introduces it
+/// to a chat identity this test holds.
+async fn hb_fixture() -> HbFixture {
+    let v = vdc_vectors();
+    let agent = vdc_agent_key(&v);
+    let agent_did = v["agentDid"].as_str().unwrap().to_string();
+    let (granter_did, granter_private) = common::did_key();
+    let granter = HolderKey::from_did_key(&granter_did, &granter_private).unwrap();
+    let (chat_did, _) = common::did_key();
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    SeenIds::open(
+        vta_agent_memory::connect::seen::path_beside(&config),
+        DateTime::UNIX_EPOCH,
+    )
+    .unwrap();
+    save_granter(
+        &config,
+        &Granter {
+            did: granter_did,
+            source: GranterSource::DeclaredByHand,
+        },
+    )
+    .unwrap();
+    let vta = intro()["valid"][0]["receiver"]["vtaDid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let doc = introduction_doc(
+        &granter,
+        &agent_did,
+        &vta,
+        &chat_did,
+        v["ownerPersonaDid"].as_str().unwrap(),
+        "urn:uuid:00000000-0000-4000-8000-000000000a01",
+        "2026-11-20T11:00:30Z",
+    )
+    .await;
+    let owner = Owner::open(&config, &agent_did, &vta, DateTime::UNIX_EPOCH)
+        .unwrap()
+        .with_agent_key(agent)
+        .with_heartbeat();
+    HbFixture {
+        _dir: dir,
+        owner,
+        chat_did,
+        agent_did,
+        intro: wrap(&doc),
+        intro_issued_at: at("2026-11-20T11:00:30Z"),
+        now: at("2026-11-20T11:01:00Z"),
+    }
+}
+
+async fn introduced_hb_fixture() -> HbFixture {
+    let mut f = hb_fixture().await;
+    assert!(matches!(
+        f.owner.handle(&f.intro.clone(), f.now).await.unwrap(),
+        Handled::Introduced(_)
+    ));
+    f
+}
+
+fn heartbeats(out: &[vta_agent_memory::connect::mediator::Outgoing]) -> usize {
+    out.iter()
+        .filter(|o| o.msg_type == types::HEARTBEAT)
+        .count()
+}
+
+#[tokio::test]
+async fn no_heartbeat_before_an_introduction_and_one_at_once_after_it() {
+    let mut f = hb_fixture().await;
+    f.owner.session_up();
+    assert_eq!(f.owner.heartbeat_due(f.now), None, "not introduced: none");
+    assert_eq!(f.owner.queue_heartbeat_if_due(f.now).await.unwrap(), None);
+    f.owner.refill().await;
+    assert!(f.owner.take_outgoing().is_empty(), "nothing queued");
+    // The introduction arrives: the heartbeat follows at once.
+    assert!(matches!(
+        f.owner.handle(&f.intro.clone(), f.now).await.unwrap(),
+        Handled::Introduced(_)
+    ));
+    assert_eq!(
+        f.owner.queue_heartbeat_if_due(f.now).await.unwrap(),
+        Some(HeartbeatReason::Introduced)
+    );
+    let out = f.owner.take_outgoing();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].msg_type, types::HEARTBEAT);
+    assert_eq!(
+        out[0].recipient, f.chat_did,
+        "to the introduced chatDid only"
+    );
+}
+
+#[tokio::test]
+async fn the_heartbeat_is_the_document_keyring_reads() {
+    use vta_agent_memory::connect::envelope::{Expect, verify};
+    let mut f = introduced_hb_fixture().await;
+    f.owner.queue_heartbeat_if_due(f.now).await.unwrap();
+    let out = f.owner.take_outgoing();
+    let doc = &out[0].body;
+    // Keyring's side: an envelope from the agent (`issuer` = agentDid) to its chat identity, every rule on.
+    let dir = tempfile::tempdir().unwrap();
+    let mut seen = SeenIds::open(dir.path().join("seen.json"), DateTime::UNIX_EPOCH).unwrap();
+    let accepted = verify(
+        doc,
+        &Expect {
+            receiver: &f.chat_did,
+            issuer: &f.agent_did,
+            now: f.now,
+        },
+        &mut seen,
+    )
+    .await
+    .unwrap()
+    .expect("Keyring's rules pass");
+    assert_eq!(accepted.kind, "keyring/agent/heartbeat/1.0");
+    assert_eq!(doc["type"], "keyring/agent/heartbeat/1.0");
+    assert_eq!(doc["id"], json!(accepted.id));
+    assert!(accepted.id.starts_with("urn:uuid:"));
+    // The payload Keyring needs (`at`) and its version; `at` is the issuedAt, in whole seconds.
+    assert_eq!(doc["payload"]["version"], "1.0");
+    assert_eq!(doc["payload"]["at"], doc["issuedAt"]);
+    let issued = doc["issuedAt"].as_str().unwrap();
+    assert!(issued.ends_with('Z') && !issued.contains('.'), "{issued}");
+    // Not before the introduction's issuedAt plus a second (Keyring compares with when it first sent it).
+    assert!(accepted.issued_at >= f.intro_issued_at + Duration::seconds(1));
+    assert!(accepted.issued_at <= f.now + Duration::seconds(60));
+    // The same members as Keyring's own heartbeat vector (`vectors/control-messages.json`, "heartbeat").
+    let mut members: Vec<&str> = doc
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    members.sort_unstable();
+    assert_eq!(
+        members,
+        [
+            "id",
+            "issuedAt",
+            "issuer",
+            "payload",
+            "proof",
+            "recipient",
+            "type"
+        ]
+    );
+    let mut payload: Vec<&str> = doc["payload"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    payload.sort_unstable();
+    assert_eq!(payload, ["at", "version"]);
+    assert_eq!(doc["proof"]["proofPurpose"], "assertionMethod");
+    assert_eq!(doc["proof"]["cryptosuite"], "eddsa-jcs-2022");
+}
+
+#[tokio::test]
+async fn a_heartbeat_issued_in_the_introductions_second_is_moved_a_second_on() {
+    use vta_agent_memory::connect::owner::heartbeat_issued_at;
+    let f = introduced_hb_fixture().await;
+    let i = f.owner.introduced().unwrap().clone();
+    assert_eq!(
+        heartbeat_issued_at(&i, i.issued_at),
+        i.issued_at + Duration::seconds(1)
+    );
+    assert_eq!(heartbeat_issued_at(&i, f.now), f.now, "later: now");
+    // A phone clock far ahead: never more than 60 s ahead of the agent's now.
+    let early = i.issued_at - Duration::minutes(10);
+    assert_eq!(
+        heartbeat_issued_at(&i, early),
+        early + Duration::seconds(60)
+    );
+}
+
+#[tokio::test]
+async fn an_introduction_sent_again_asks_for_a_heartbeat_held_by_the_gap() {
+    let mut f = introduced_hb_fixture().await;
+    f.owner.queue_heartbeat_if_due(f.now).await.unwrap();
+    let first = f.owner.take_outgoing();
+    f.owner.sent(&first[0]);
+    // Keyring sends the same introduction again (it has not heard from the agent).
+    let t = f.now + Duration::seconds(30);
+    assert!(matches!(
+        f.owner.handle(&f.intro.clone(), t).await.unwrap(),
+        Handled::IntroductionRefused(why) if why == "repeated"
+    ));
+    assert_eq!(
+        f.owner.queue_heartbeat_if_due(t).await.unwrap(),
+        None,
+        "within the gap"
+    );
+    assert!(f.owner.take_outgoing().is_empty());
+    let later = f.now + HEARTBEAT_MIN_GAP;
+    assert_eq!(
+        f.owner.queue_heartbeat_if_due(later).await.unwrap(),
+        Some(HeartbeatReason::IntroductionRepeated)
+    );
+    assert_eq!(heartbeats(&f.owner.take_outgoing()), 1);
+}
+
+#[tokio::test]
+async fn a_session_that_comes_up_asks_for_one_and_the_beat_repeats_every_ten_minutes() {
+    let mut f = introduced_hb_fixture().await;
+    f.owner.queue_heartbeat_if_due(f.now).await.unwrap();
+    f.owner.take_outgoing();
+    assert_eq!(f.owner.heartbeat_due(f.now + Duration::seconds(59)), None);
+    // The session drops and comes up again, several times in a minute: one heartbeat.
+    for s in [5, 15, 25] {
+        f.owner.session_up();
+        assert_eq!(
+            f.owner
+                .queue_heartbeat_if_due(f.now + Duration::seconds(s))
+                .await
+                .unwrap(),
+            None
+        );
+    }
+    let t1 = f.now + HEARTBEAT_MIN_GAP;
+    assert_eq!(
+        f.owner.queue_heartbeat_if_due(t1).await.unwrap(),
+        Some(HeartbeatReason::SessionUp)
+    );
+    assert_eq!(heartbeats(&f.owner.take_outgoing()), 1);
+    // Then nothing until ten minutes have passed, and then the beat.
+    for m in [1, 5, 9] {
+        let t = t1 + Duration::minutes(m);
+        assert_eq!(
+            f.owner.queue_heartbeat_if_due(t).await.unwrap(),
+            None,
+            "{m} min"
+        );
+    }
+    assert_eq!(
+        f.owner
+            .queue_heartbeat_if_due(t1 + HEARTBEAT_EVERY)
+            .await
+            .unwrap(),
+        Some(HeartbeatReason::Periodic)
+    );
+    assert_eq!(heartbeats(&f.owner.take_outgoing()), 1);
+    // A clock that went back does not stop the beat.
+    assert_eq!(
+        f.owner.heartbeat_due(t1 - Duration::hours(1)),
+        Some(HeartbeatReason::Periodic)
+    );
+}
+
+#[tokio::test]
+async fn at_most_one_heartbeat_is_queued_and_it_is_kept_across_a_restart_until_sent() {
+    let mut f = introduced_hb_fixture().await;
+    f.owner.queue_heartbeat_if_due(f.now).await.unwrap();
+    // Not sent (the mediator holds the agent's sends, say): the next one replaces it.
+    let t = f.now + HEARTBEAT_EVERY;
+    f.owner.queue_heartbeat_if_due(t).await.unwrap();
+    let t = t + HEARTBEAT_EVERY;
+    f.owner.queue_heartbeat_if_due(t).await.unwrap();
+    let config = f._dir.path().join("config.json");
+    let vta = intro()["valid"][0]["receiver"]["vtaDid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let out = f.owner.take_outgoing();
+    assert_eq!(out.len(), 1, "one, the newest");
+    assert_eq!(
+        out[0].body["issuedAt"],
+        json!(vta_agent_memory::connect::envelope::wire_timestamp(t))
+    );
+    // Kept on disk like the acceptance, until the session reports it sent.
+    let agent_did = f.agent_did.clone();
+    drop(f.owner);
+    let mut again = Owner::open(&config, &agent_did, &vta, DateTime::UNIX_EPOCH).unwrap();
+    let kept = again.take_outgoing();
+    assert_eq!(kept, out);
+    again.sent(&kept[0]);
+    drop(again);
+    let mut third = Owner::open(&config, &agent_did, &vta, DateTime::UNIX_EPOCH).unwrap();
+    assert!(third.take_outgoing().is_empty());
+}
+
+#[tokio::test]
+async fn an_owner_that_does_not_run_the_session_sends_no_heartbeat() {
+    let v = vdc_vectors();
+    let mut f = vdc_owner(v["ownerPersonaDid"].as_str().unwrap()).await;
+    f.owner.session_up();
+    assert_eq!(f.owner.heartbeat_due(f.now), None);
+    assert_eq!(
+        f.owner
+            .queue_heartbeat_if_due(f.now + Duration::hours(1))
+            .await
+            .unwrap(),
+        None
+    );
+    f.owner.refill().await;
+    assert!(f.owner.take_outgoing().is_empty());
+}
+
+// The owner's loop with a fake session: the heartbeat goes out through the session, once per session that comes up,
+// and its log line says so without the document.
+
+/// A shared buffer the log is written to.
+#[derive(Clone, Default)]
+struct LogBuf(Arc<Mutex<Vec<u8>>>);
+impl std::io::Write for LogBuf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+thread_local! {
+    static CAPTURE: std::cell::RefCell<Option<LogBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Where the log goes: this thread's capture, if it has one, else nowhere.
+struct ToCapture;
+impl std::io::Write for ToCapture {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        CAPTURE.with(|c| {
+            if let Some(buf) = c.borrow_mut().as_mut() {
+                buf.write(b)
+            } else {
+                Ok(b.len())
+            }
+        })
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Capture this thread's log from here on. One global subscriber for the whole test binary (a per-thread default
+/// meets callsites other tests' threads have already cached as uninterested), writing to the thread's own buffer.
+fn capture_log() -> LogBuf {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(|| ToCapture)
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+    });
+    let buf = LogBuf::default();
+    CAPTURE.with(|c| *c.borrow_mut() = Some(buf.clone()));
+    buf
+}
+
+struct HbPort {
+    receives: std::cell::RefCell<usize>,
+    sent: Arc<Mutex<Vec<(String, String, Value)>>>,
+}
+impl vta_agent_memory::connect::mediator::MediatorPort for HbPort {
+    async fn receive(&self, _: u64) -> Result<Option<String>, vta_sdk::error::VtaError> {
+        let mut n = self.receives.borrow_mut();
+        *n += 1;
+        // Two quiet polls, then the session drops.
+        if *n <= 2 {
+            Ok(None)
+        } else {
+            Err(vta_sdk::error::VtaError::DidcommTransport(
+                "socket closed".into(),
+            ))
+        }
+    }
+    async fn send(
+        &self,
+        to: &str,
+        kind: &str,
+        body: Value,
+    ) -> Result<(), vta_sdk::error::VtaError> {
+        self.sent
+            .lock()
+            .unwrap()
+            .push((to.into(), kind.into(), body));
+        Ok(())
+    }
+}
+
+struct HbSource {
+    connects: usize,
+    sent: Arc<Mutex<Vec<(String, String, Value)>>>,
+}
+impl vta_agent_memory::connect::owner::SessionSource for HbSource {
+    type Port = HbPort;
+    async fn connect(&mut self) -> anyhow::Result<(HbPort, String)> {
+        self.connects += 1;
+        // The second connect fails: no session comes up, so it asks for nothing.
+        if self.connects == 2 {
+            anyhow::bail!("the VTA did not answer");
+        }
+        Ok((
+            HbPort {
+                receives: std::cell::RefCell::new(0),
+                sent: self.sent.clone(),
+            },
+            "did:webvh:QmMediator:mailbox.example.org".into(),
+        ))
+    }
+    async fn reset(&mut self) {}
+    async fn sleep(&mut self, _: std::time::Duration) {}
+    fn now(&self) -> std::time::Instant {
+        std::time::Instant::now()
+    }
+}
+
+#[tokio::test]
+async fn the_owner_loop_sends_a_heartbeat_through_the_session_and_logs_it_without_the_document() {
+    use vta_agent_memory::connect::owner::run_reconnecting;
+    let log = capture_log();
+
+    let mut f = introduced_hb_fixture().await;
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let mut source = HbSource {
+        connects: 0,
+        sent: sent.clone(),
+    };
+    let mut refusals = Refusals(Arc::new(Mutex::new(Outbox::new())));
+    let counter = Arc::new(Mutex::new(0usize));
+    let c = counter.clone();
+    // `stop` is asked once before each connect and once before each receive: 4 for a session (three receives), 1
+    // for a failed connect. The 10th ask is the one before a fourth connect.
+    let stop = move || {
+        let mut n = c.lock().unwrap();
+        *n += 1;
+        *n >= 10
+    };
+    run_reconnecting(&mut source, &mut f.owner, &mut refusals, stop).await;
+    let sent = sent.lock().unwrap();
+    // Session 1: the heartbeat after the introduction (the session-up within its gap is the same one). Session 3
+    // comes up within the minute too, so the gap holds it: one heartbeat in all, to chatDid only.
+    assert_eq!(source.connects, 3);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].0, f.chat_did);
+    assert_eq!(sent[0].1, types::HEARTBEAT);
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("heartbeat sent to the owner"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    assert!(lines[0].contains("INFO"), "{}", lines[0]);
+    let body = &sent[0].2;
+    // No secrets and no document in the log: not the proof, not the payload, not the chat identity.
+    for secret in [
+        body["proof"]["proofValue"].as_str().unwrap(),
+        "\"payload\"",
+        "proofValue",
+    ] {
+        assert!(!text.contains(secret), "the log carries {secret}");
+    }
+    assert!(!lines[0].contains(&f.chat_did), "{}", lines[0]);
+    // Nothing of the queue is left: reported sent.
+    assert!(f.owner.take_outgoing().is_empty());
+}
+
+/// `serve`'s reconnect loop tells the sink of each session that comes up, and of no failed connect.
+#[tokio::test]
+async fn the_reconnect_loop_tells_the_owner_of_each_session_that_comes_up() {
+    #[derive(Default)]
+    struct Ups(usize);
+    impl InboundSink for Ups {
+        async fn accept(&mut self, _: &str) {}
+        fn session_up(&mut self) {
+            self.0 += 1;
+        }
+    }
+    use vta_agent_memory::connect::owner::run_reconnecting;
+    let mut source = HbSource {
+        connects: 0,
+        sent: Arc::new(Mutex::new(Vec::new())),
+    };
+    let mut ups = Ups::default();
+    let mut refusals = Refusals(Arc::new(Mutex::new(Outbox::new())));
+    let counter = Arc::new(Mutex::new(0usize));
+    let c = counter.clone();
+    run_reconnecting(&mut source, &mut ups, &mut refusals, move || {
+        let mut n = c.lock().unwrap();
+        *n += 1;
+        *n >= 10
+    })
+    .await;
+    assert_eq!(source.connects, 3);
+    assert_eq!(ups.0, 2, "connects 1 and 3 came up; 2 failed");
+}

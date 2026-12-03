@@ -997,7 +997,10 @@ async fn run_connect_owner(
             cfg.identity.vta_did.clone(),
             chrono::Utc::now(),
         )?
-        .with_agent_key(agent_key);
+        .with_agent_key(agent_key)
+        // This process runs the agent's session (`serve` holding the chat, or `daemon`): it alone tells Keyring the
+        // agent is there.
+        .with_heartbeat();
         let mut refusals = owner::Refusals(outbox.clone());
         let mut source = ServeSession {
             lazy,
