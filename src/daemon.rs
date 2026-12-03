@@ -119,6 +119,8 @@ pub fn reply_text(stdout: &[u8]) -> Option<String> {
 pub struct CommandHost {
     turn: TurnCommand,
     input: TurnInput,
+    /// Variables the turn command runs with, beyond the daemon's own environment.
+    env: Vec<(String, String)>,
     replies: Mutex<Vec<String>>,
 }
 
@@ -133,8 +135,15 @@ impl CommandHost {
         Self {
             turn,
             input,
+            env: Vec::new(),
             replies: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The same host, its turn command run with `env` set as well.
+    pub fn with_env(mut self, env: Vec<(String, String)>) -> Self {
+        self.env = env;
+        self
     }
 
     /// The answers to the owner's chat that turns produced since the last call, in order, for the core to send.
@@ -149,6 +158,7 @@ impl CommandHost {
     fn run(&self, line: String) -> Result<Vec<u8>, HostError> {
         let mut child = Command::new(&self.turn.program)
             .args(&self.turn.args)
+            .envs(self.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())

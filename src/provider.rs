@@ -32,6 +32,9 @@ pub struct Provider {
     pub needs_model: bool,
     /// The arguments after the model.
     pub trailing: &'static [&'static str],
+    /// How a turn is given the memory tools and nothing else: the arguments before the path of an MCP configuration,
+    /// which must make the CLI use that configuration alone. `None` for a CLI with no such flag.
+    pub strict_mcp: Option<&'static [&'static str]>,
     /// What it is, for `--help` and the error that lists the names.
     pub about: &'static str,
 }
@@ -45,6 +48,12 @@ pub const PROVIDERS: &[Provider] = &[
         model_flag: Some("--model"),
         needs_model: false,
         trailing: &[],
+        // `--allowedTools`: print mode has no one to approve a tool call, so the memory server's are allowed.
+        strict_mcp: Some(&[
+            "--strict-mcp-config",
+            "--allowedTools=mcp__vta-memory",
+            "--mcp-config",
+        ]),
         about: "Claude Code in print mode (`claude -p`)",
     },
     Provider {
@@ -54,6 +63,7 @@ pub const PROVIDERS: &[Provider] = &[
         model_flag: Some("-m"),
         needs_model: false,
         trailing: &["-"],
+        strict_mcp: None,
         about: "OpenAI Codex CLI, non-interactive (`codex exec -`, the prompt from stdin)",
     },
     Provider {
@@ -63,6 +73,7 @@ pub const PROVIDERS: &[Provider] = &[
         model_flag: None,
         needs_model: true,
         trailing: &[],
+        strict_mcp: None,
         about: "a local model through Ollama (`ollama run MODEL`)",
     },
     Provider {
@@ -72,6 +83,7 @@ pub const PROVIDERS: &[Provider] = &[
         model_flag: Some("-m"),
         needs_model: false,
         trailing: &[],
+        strict_mcp: None,
         about: "the `llm` CLI, any model its plugins reach (`llm -m MODEL`)",
     },
 ];
@@ -98,6 +110,46 @@ impl Provider {
         }
         argv.extend(self.trailing.iter().map(|a| a.to_string()));
         Ok(argv)
+    }
+
+    /// The arguments the CLI is run with when the turn is given the memory tools: [`Self::argv`] with the strict MCP
+    /// flags and `mcp_config` before the model. An error for a CLI that has no strict MCP flag.
+    pub fn argv_with_memory(
+        &self,
+        model: Option<&str>,
+        mcp_config: &std::path::Path,
+    ) -> anyhow::Result<Vec<String>> {
+        let Some(flags) = self.strict_mcp else {
+            anyhow::bail!(
+                "the `{}` provider has no strict MCP flag, so its turn cannot be given the memory tools without a \
+                 second owner of the agent's mediator session",
+                self.name
+            );
+        };
+        let base = self.argv(model)?;
+        let at = self.args.len();
+        let mut argv: Vec<String> = base[..at].to_vec();
+        argv.extend(flags.iter().map(|a| a.to_string()));
+        argv.push(mcp_config.display().to_string());
+        argv.extend(base[at..].iter().cloned());
+        Ok(argv)
+    }
+
+    /// [`Self::turn_command`], with the memory tools ([`Self::argv_with_memory`]).
+    pub fn turn_command_with_memory(
+        &self,
+        model: Option<&str>,
+        timeout: Duration,
+        mcp_config: &std::path::Path,
+    ) -> anyhow::Result<(TurnCommand, TurnInput)> {
+        Ok((
+            TurnCommand {
+                program: PathBuf::from(self.program),
+                args: self.argv_with_memory(model, mcp_config)?,
+                timeout,
+            },
+            TurnInput::Prompt,
+        ))
     }
 
     /// The turn command and the input form the daemon runs this adapter with.
@@ -156,6 +208,46 @@ mod tests {
         for p in PROVIDERS {
             assert!(e.contains(p.name), "{e}");
         }
+    }
+
+    #[test]
+    fn claude_gets_a_strict_mcp_config_before_the_model_and_the_others_say_they_cannot() {
+        let cfg = std::path::Path::new("/c/daemon-turn/mcp.json");
+        let argv = by_name("claude")
+            .unwrap()
+            .argv_with_memory(Some("sonnet"), cfg)
+            .unwrap();
+        assert_eq!(
+            argv,
+            [
+                "-p",
+                "--output-format",
+                "text",
+                "--strict-mcp-config",
+                "--allowedTools=mcp__vta-memory",
+                "--mcp-config",
+                "/c/daemon-turn/mcp.json",
+                "--model",
+                "sonnet"
+            ]
+        );
+        for name in ["codex", "ollama", "llm"] {
+            let e = by_name(name)
+                .unwrap()
+                .argv_with_memory(Some("m"), cfg)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("no strict MCP flag") && e.contains(name), "{e}");
+        }
+        // Without memory, nothing changes for anyone.
+        assert!(
+            !by_name("claude")
+                .unwrap()
+                .argv(None)
+                .unwrap()
+                .iter()
+                .any(|a| a.contains("mcp"))
+        );
     }
 
     #[test]

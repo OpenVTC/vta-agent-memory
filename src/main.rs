@@ -71,6 +71,11 @@ enum Command {
         no_channel: bool,
     },
 
+    /// The stdio end of the daemon's memory tools for a daemon turn (`daemon --provider claude`): copies bytes to
+    /// and from the daemon's memory socket. Opens no connection to the VTA or the mediator; not run by hand.
+    #[command(hide = true)]
+    MemoryBridge,
+
     /// Run headless, with no terminal and no MCP host (plan §3.12, step 7.19): own the agent's mediator session as
     /// `serve` does, and hand each message from your Keyring to a turn command, one model turn per message. The
     /// command reads the event as one JSON line on stdin and writes its answer on stdout, which goes back to your
@@ -504,9 +509,25 @@ async fn main() -> anyhow::Result<()> {
                     "`--model` names the model of a `--provider`; give one, or drop `--model`"
                 );
             }
+            let mut memory = false;
             let (turn, input) = match provider {
-                Some(name) => vta_agent_memory::provider::by_name(&name)?
-                    .turn_command(model.as_deref(), timeout)?,
+                Some(name) => {
+                    let p = vta_agent_memory::provider::by_name(&name)?;
+                    if p.strict_mcp.is_some() {
+                        // The turn gets the memory tools through the daemon's own session, never a second one.
+                        let exe = std::env::current_exe()?;
+                        let mcp =
+                            vta_agent_memory::turn_memory::write_mcp_config(&exe, &config_path)?;
+                        memory = true;
+                        p.turn_command_with_memory(model.as_deref(), timeout, &mcp)?
+                    } else {
+                        tracing::warn!(
+                            provider = p.name,
+                            "this provider has no strict MCP flag: its turns run without the memory tools"
+                        );
+                        p.turn_command(model.as_deref(), timeout)?
+                    }
+                }
                 None => {
                     let (program, args) = turn_command.split_first().ok_or_else(|| {
                         anyhow::anyhow!("name the turn command after `--`, or a `--provider`")
@@ -521,12 +542,16 @@ async fn main() -> anyhow::Result<()> {
                     )
                 }
             };
-            daemon(&config_path, turn, input).await
+            daemon(&config_path, turn, input, memory).await
         }
         Command::RoomSession { print, claude_args } => {
             room_session(&config_path, print, &claude_args)
         }
         Command::HookGate => hook_gate(),
+        #[cfg(unix)]
+        Command::MemoryBridge => vta_agent_memory::turn_memory::bridge(&config_path).await,
+        #[cfg(not(unix))]
+        Command::MemoryBridge => anyhow::bail!("the daemon's memory bridge needs a unix socket"),
         Command::Recall {
             query,
             kind,
@@ -778,6 +803,7 @@ async fn daemon(
     config_path: &std::path::Path,
     turn: vta_agent_memory::daemon::TurnCommand,
     input: vta_agent_memory::daemon::TurnInput,
+    memory: bool,
 ) -> anyhow::Result<()> {
     use vta_agent_memory::daemon::{CommandHost, WATCH_EVERY, deliver_pending};
     if paired_session(config_path).is_none() {
@@ -824,8 +850,27 @@ async fn daemon(
         })
     };
 
+    // The memory tools for the turn, served here over the one session's store, bound before any turn can start.
+    let mut memory_socket = None;
+    let mut turn_env = Vec::new();
+    #[cfg(unix)]
+    if memory {
+        let listener = vta_agent_memory::turn_memory::bind(config_path)?;
+        memory_socket = Some(tokio::spawn(vta_agent_memory::turn_memory::serve_socket(
+            listener,
+            lazy.clone(),
+        )));
+        turn_env.push((
+            vta_agent_memory::room_server::ROLE_ENV.to_string(),
+            vta_agent_memory::turn_memory::TURN_ROLE.to_string(),
+        ));
+    }
+    #[cfg(not(unix))]
+    if memory {
+        anyhow::bail!("the turn's memory tools need a unix socket; this platform has none");
+    }
     let paths = vta_agent_memory::connect::inbox::Paths::beside(config_path);
-    let host = Arc::new(CommandHost::with_input(turn, input));
+    let host = Arc::new(CommandHost::with_input(turn, input).with_env(turn_env));
     let stop = shutdown_signal();
     tokio::pin!(stop);
     loop {
@@ -853,6 +898,9 @@ async fn daemon(
             _ = &mut stop => break,
             _ = tokio::time::sleep(WATCH_EVERY) => {}
         }
+    }
+    if let Some(socket) = memory_socket {
+        socket.abort();
     }
     owner.abort();
     let _ = owner.await;
@@ -1146,7 +1194,10 @@ async fn recall(
     // wants to know it failed, and wants to be told the context is empty.
     let hook_mode = format == OutputFormat::Json;
     // The room-only session (plan D56) loads no memory: its `SessionStart` hook gets nothing to inject.
-    if vta_agent_memory::room_server::is_room_role() {
+    // So is a daemon turn's: the daemon's own session holds the connection, and a second would take it over.
+    if vta_agent_memory::room_server::is_room_role()
+        || vta_agent_memory::turn_memory::is_turn_role()
+    {
         return Ok(());
     }
 

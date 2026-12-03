@@ -1,0 +1,178 @@
+//! The memory tools for a daemon turn (`daemon --provider claude`), with no second owner of the agent's mediator
+//! session.
+//!
+//! The mediator permits one socket per agent DID, and the daemon holds it. A turn that started the plugin's own
+//! `serve` (or its `SessionStart` hook) would open a second one and take the first over, so no reply would go out.
+//! Instead the daemon serves the memory tools itself, on a unix socket only its owner can open, over the same
+//! [`LazyStore`] it already holds ([`serve_socket`]). The turn's Claude Code is given a strict MCP configuration
+//! ([`mcp_config`]) naming one server, `memory-bridge` ([`bridge`]), which copies bytes between its stdio and that
+//! socket and opens no connection to the VTA or the mediator. `--strict-mcp-config` keeps the plugin's own server
+//! out, and [`TURN_ROLE`] in the turn's environment keeps the plugin's `SessionStart` recall from connecting.
+//!
+//! Only the memory tools are served: no `reply` or `inbox` (the turn's stdout is the reply), no context query.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+
+use crate::lazy::LazyStore;
+
+/// The memory server's name in the turn's MCP configuration: the plugin's own, so the tools keep their
+/// `mcp__vta-memory__*` names.
+pub const SERVER: &str = "vta-memory";
+/// The environment value (under [`crate::room_server::ROLE_ENV`]) that tells the plugin's hooks they run in a daemon
+/// turn: `recall` prints nothing, as the daemon's own session already holds the connection.
+pub const TURN_ROLE: &str = "daemon-turn";
+
+/// Whether this process runs inside a daemon turn.
+pub fn is_turn_role() -> bool {
+    std::env::var(crate::room_server::ROLE_ENV).is_ok_and(|v| v == TURN_ROLE)
+}
+
+/// The turn's own folder, beside the configuration: its MCP configuration and the memory socket.
+pub fn dir(config_path: &Path) -> PathBuf {
+    config_path.with_file_name("daemon-turn")
+}
+
+/// Where the daemon serves the memory tools.
+pub fn socket_path(config_path: &Path) -> PathBuf {
+    dir(config_path).join("memory.sock")
+}
+
+/// The turn's MCP configuration: the bridge alone, run by `exe` against `config_path`'s daemon.
+pub fn mcp_config(exe: &str, config_path: &Path) -> Value {
+    json!({
+        "mcpServers": {
+            SERVER: {
+                "command": exe,
+                "args": ["memory-bridge", "--config", config_path.display().to_string()],
+                "env": { crate::room_server::ROLE_ENV: TURN_ROLE },
+            }
+        }
+    })
+}
+
+/// Write the turn's MCP configuration (owner only) and return its path.
+pub fn write_mcp_config(exe: &Path, config_path: &Path) -> anyhow::Result<PathBuf> {
+    let d = dir(config_path);
+    std::fs::create_dir_all(&d)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let path = d.join("mcp.json");
+    crate::config::write_owner_only(
+        &path,
+        &serde_json::to_string_pretty(&mcp_config(&exe.display().to_string(), config_path))?,
+    )?;
+    Ok(path)
+}
+
+/// Bind the memory socket (a stale one from an earlier run is replaced), readable by its owner alone.
+#[cfg(unix)]
+pub fn bind(config_path: &Path) -> anyhow::Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+    let d = dir(config_path);
+    std::fs::create_dir_all(&d)?;
+    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700))?;
+    let path = socket_path(config_path);
+    let _ = std::fs::remove_file(&path);
+    let listener = tokio::net::UnixListener::bind(&path).map_err(|e| {
+        anyhow::anyhow!(
+            "the memory socket {} could not be bound: {e}",
+            path.display()
+        )
+    })?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+/// Serve the memory tools on `listener`, each connection its own MCP session over the one `lazy` store, until the
+/// task is aborted.
+#[cfg(unix)]
+pub async fn serve_socket(listener: tokio::net::UnixListener, lazy: Arc<LazyStore>) {
+    use rmcp::ServiceExt;
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            continue;
+        };
+        let lazy = lazy.clone();
+        tokio::spawn(async move {
+            let (r, w) = stream.into_split();
+            match crate::server::MemoryMcp::new(lazy).serve((r, w)).await {
+                Ok(service) => {
+                    let _ = service.waiting().await;
+                }
+                Err(e) => tracing::warn!(error = %e, "a turn's memory session did not start"),
+            }
+        });
+    }
+}
+
+/// `memory-bridge`: copy this process's stdin to the daemon's memory socket and the socket to stdout. It reads no
+/// configuration and opens no other connection.
+#[cfg(unix)]
+pub async fn bridge(config_path: &Path) -> anyhow::Result<()> {
+    let path = socket_path(config_path);
+    let stream = tokio::net::UnixStream::connect(&path).await.map_err(|e| {
+        anyhow::anyhow!(
+            "the daemon's memory socket {} is not there ({e}): is `vta-agent-memory daemon` running?",
+            path.display()
+        )
+    })?;
+    let (mut r, mut w) = stream.into_split();
+    let up = tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut tokio::io::stdin(), &mut w).await;
+        // Stdin closed: the host is done; closing the socket ends the session.
+        let _ = tokio::io::AsyncWriteExt::shutdown(&mut w).await;
+    });
+    let _ = tokio::io::copy(&mut r, &mut tokio::io::stdout()).await;
+    up.abort();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_config_names_the_bridge_alone_and_never_serve() {
+        let c = mcp_config("/bin/vam", Path::new("/c/config.json"));
+        let servers = c["mcpServers"].as_object().unwrap();
+        assert_eq!(servers.len(), 1);
+        let s = &servers[SERVER];
+        assert_eq!(s["command"], "/bin/vam");
+        let args: Vec<&str> = s["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(args, ["memory-bridge", "--config", "/c/config.json"]);
+        assert!(!args.contains(&"serve"));
+        assert_eq!(s["env"][crate::room_server::ROLE_ENV], TURN_ROLE);
+    }
+
+    #[test]
+    fn the_socket_and_config_live_in_the_turns_own_folder() {
+        let p = Path::new("/c/config.json");
+        assert_eq!(socket_path(p), Path::new("/c/daemon-turn/memory.sock"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_config_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let cfg = d.path().join("config.json");
+        let p = write_mcp_config(Path::new("/bin/vam"), &cfg).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert!(v["mcpServers"][SERVER].is_object());
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o077,
+            0
+        );
+    }
+}

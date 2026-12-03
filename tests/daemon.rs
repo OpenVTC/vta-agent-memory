@@ -359,3 +359,21 @@ fn daemon_refuses_an_unknown_provider_a_missing_model_and_a_provider_with_a_comm
     let err = run(&["--provider", "claude"]);
     assert!(err.contains("not paired"), "{err}");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_hosts_env_reaches_its_turn_command() {
+    let (dir, paths) = setup();
+    write_inbox(&paths, &[chat_line(1)]);
+    let seen = dir.path().join("env.txt");
+    let host = sh(
+        &format!(
+            "cat >/dev/null; printf %s \"$VTA_AGENT_MEMORY_ROLE\" > '{}'",
+            seen.display()
+        ),
+        Duration::from_secs(5),
+    )
+    .with_env(vec![("VTA_AGENT_MEMORY_ROLE".into(), "daemon-turn".into())]);
+    deliver_pending(&paths, &host).unwrap();
+    assert_eq!(std::fs::read_to_string(seen).unwrap(), "daemon-turn");
+}
