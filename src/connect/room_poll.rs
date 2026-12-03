@@ -22,7 +22,7 @@ use vta_sdk::trust_task_sign::HolderKey;
 
 use super::inbox::{Paths, keep_room_mention};
 use super::room_events::{Reader, RoomEvent, on_record};
-use super::room_read::{ReadRefusal, ReadVta, commit, poll};
+use super::room_read::{self, ReadRefusal, ReadVta, commit, poll};
 use super::room_write::HostPort;
 
 /// The right to read the rooms, held by one owner's `serve` at a time (`connect-room-reads.lock`): a second window
@@ -262,11 +262,81 @@ impl super::room_write::RoomVta for StoreVta {
     }
 }
 
-/// The owner's `serve` loop for the rooms (plan D53, D56): every `interval`, while [`ReadGate`] says so, `link` connects
-/// and one pass reads the rooms ([`poll_rooms_once`]) and writes the room session's replies
-/// ([`super::room_outbox::drain`]). With no offered rooms, or another session reading, `link` is never called, so
-/// nothing connects. `link` is called on every pass that reads, so what it supplies (the agent's key among it) is
-/// current each time. Ends when `stop` is set, looking at it at least once a second.
+/// When the owner's `serve` next reads the rooms: [`room_read::POLL_INTERVAL`] while idle, [`room_read::LIVE_POLL_INTERVAL`]
+/// for [`room_read::LIVE_WINDOW`] after a mention was read or a reply written. Pure: the clock is passed in, so a test
+/// drives it with a fake one.
+#[derive(Debug, Clone)]
+pub struct Schedule {
+    idle: std::time::Duration,
+    live: std::time::Duration,
+    window: std::time::Duration,
+    next_poll: std::time::Instant,
+    live_until: Option<std::time::Instant>,
+}
+
+impl Schedule {
+    /// A schedule whose first poll is due at `now`.
+    pub fn new(
+        idle: std::time::Duration,
+        live: std::time::Duration,
+        window: std::time::Duration,
+        now: std::time::Instant,
+    ) -> Self {
+        Self {
+            idle,
+            live: live.min(idle),
+            window,
+            next_poll: now,
+            live_until: None,
+        }
+    }
+
+    /// The real cadence for an idle interval of `idle` (the live one never exceeds it).
+    pub fn standard(idle: std::time::Duration, now: std::time::Instant) -> Self {
+        Self::new(
+            idle,
+            room_read::LIVE_POLL_INTERVAL,
+            room_read::LIVE_WINDOW,
+            now,
+        )
+    }
+
+    pub fn poll_due(&self, now: std::time::Instant) -> bool {
+        now >= self.next_poll
+    }
+
+    pub fn is_live(&self, now: std::time::Instant) -> bool {
+        self.live_until.is_some_and(|until| now < until)
+    }
+
+    /// A pass finished at `now`; `activity` is whether it read a mention or wrote a reply.
+    pub fn polled(&mut self, now: std::time::Instant, activity: bool) {
+        if activity {
+            self.live_until = Some(now + self.window);
+        }
+        let gap = if self.is_live(now) {
+            self.live
+        } else {
+            self.idle
+        };
+        self.next_poll = now + gap;
+    }
+
+    /// A reply was written between passes: the conversation is live, and the next poll is no more than the live
+    /// interval away.
+    pub fn replied(&mut self, now: std::time::Instant) {
+        self.live_until = Some(now + self.window);
+        self.next_poll = self.next_poll.min(now + self.live);
+    }
+}
+
+/// The owner's `serve` loop for the rooms (plan D53, D56): while [`ReadGate`] says so, `link` connects and one pass reads
+/// the rooms ([`poll_rooms_once`]) and writes the room session's replies ([`super::room_outbox::drain`]), on the
+/// [`Schedule`]'s cadence (`interval` while idle, [`room_read::LIVE_POLL_INTERVAL`] while a conversation is live). A
+/// reply queued between passes is written at once, on the same one connection, without a read. With no offered rooms,
+/// or another session reading, `link` is never called, so nothing connects. `link` is called on every pass that reads
+/// or writes, so what it supplies (the agent's key among it) is current each time. Ends when `stop` is set, looking at
+/// it at least once a second.
 pub async fn run_rooms<V, H, L, Fut>(
     config_path: &Path,
     host: &H,
@@ -280,81 +350,107 @@ pub async fn run_rooms<V, H, L, Fut>(
     Fut: std::future::Future<Output = anyhow::Result<Linked<V>>>,
 {
     use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
     let mut gate = ReadGate::default();
+    let mut schedule = Schedule::standard(interval, Instant::now());
+    // The highest queued reply the drain has been tried on, so one waiting on an unreachable host is not retried each second.
+    let mut attempted: u64 = 0;
+    let step = interval.min(Duration::from_secs(1));
     while !stop.load(Ordering::SeqCst) {
         if gate.ready(config_path) {
-            match link().await {
-                Ok(l) => {
-                    match poll_rooms_once(
-                        config_path,
-                        &l.vta,
-                        host,
-                        &l.key,
-                        &l.agent_did,
-                        Utc::now(),
-                    )
-                    .await
-                    {
-                        Ok(pass) => {
-                            tracing::debug!(
-                                kept = pass.kept.len(),
-                                others = pass.others.len(),
-                                refused = pass.refused.len(),
-                                failed = pass.failed.len(),
-                                "rooms read"
-                            );
-                            answer_others(config_path, &l, host, &pass.others).await;
-                            report_closed_windows(config_path, Utc::now());
+            let poll_due = schedule.poll_due(Instant::now());
+            let queued = super::room_outbox::queued_since(config_path, attempted);
+            if poll_due || queued.is_some() {
+                let mut active = false;
+                match link().await {
+                    Ok(l) => {
+                        if poll_due {
+                            active |= read_and_answer(config_path, &l, host).await;
                         }
-                        Err(e) => {
-                            tracing::warn!(error = %e, "the rooms could not be read this time")
-                        }
-                    }
-                    match super::room_outbox::drain(config_path, &l.vta, host, &l.key, Utc::now())
+                        let last = super::room_outbox::queued_since(config_path, 0);
+                        match super::room_outbox::drain(
+                            config_path,
+                            &l.vta,
+                            host,
+                            &l.key,
+                            Utc::now(),
+                        )
                         .await
-                    {
-                        Ok(d) => tracing::debug!(
-                            written = d.written.len(),
-                            refused = d.refused.len(),
-                            "room replies written"
-                        ),
-                        Err(e) => {
-                            tracing::warn!(error = %e, "the room replies could not be written this time")
+                        {
+                            Ok(d) => {
+                                tracing::debug!(
+                                    written = d.written.len(),
+                                    refused = d.refused.len(),
+                                    "room replies written"
+                                );
+                                active |= !d.written.is_empty();
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, "the room replies could not be written this time")
+                            }
+                        }
+                        attempted = attempted.max(last.unwrap_or(0)).max(queued.unwrap_or(0));
+                        if poll_due {
+                            write_name_records(config_path, &l, host).await;
                         }
                     }
-                    // RM6: the agent's name record, with its delegation where the room lists it.
-                    match super::profile::write_pending(
-                        config_path,
-                        &l.vta,
-                        host,
-                        &l.key,
-                        Utc::now(),
-                    )
-                    .await
-                    {
-                        Ok(p) => tracing::debug!(
-                            settled = p.settled.len(),
-                            failed = p.failed.len(),
-                            "the agent's name records"
-                        ),
-                        Err(e) => {
-                            tracing::warn!(error = %e, "the agent's name records could not be written this time")
-                        }
+                    Err(e) => {
+                        attempted = attempted.max(queued.unwrap_or(0));
+                        tracing::debug!(error = %e, "not connected, so rooms are not read this time")
                     }
                 }
-                Err(e) => {
-                    tracing::debug!(error = %e, "not connected, so rooms are not read this time")
+                if poll_due {
+                    schedule.polled(Instant::now(), active);
+                } else if active {
+                    schedule.replied(Instant::now());
                 }
             }
         }
-        let step = interval.min(std::time::Duration::from_secs(1));
-        let mut waited = std::time::Duration::ZERO;
-        while waited < interval {
-            if stop.load(Ordering::SeqCst) {
-                return;
-            }
-            tokio::time::sleep(step).await;
-            waited += step;
+        tokio::time::sleep(step).await;
+    }
+}
+
+/// One pass over the rooms, then the fixed replies and the report windows. Whether it read a mention (so the
+/// conversation is live).
+async fn read_and_answer<V, H>(config_path: &Path, l: &Linked<V>, host: &H) -> bool
+where
+    V: ReadVta + super::room_write::RoomVta,
+    H: HostPort,
+{
+    match poll_rooms_once(config_path, &l.vta, host, &l.key, &l.agent_did, Utc::now()).await {
+        Ok(pass) => {
+            tracing::debug!(
+                kept = pass.kept.len(),
+                others = pass.others.len(),
+                refused = pass.refused.len(),
+                failed = pass.failed.len(),
+                "rooms read"
+            );
+            answer_others(config_path, l, host, &pass.others).await;
+            report_closed_windows(config_path, Utc::now());
+            !pass.kept.is_empty() || !pass.others.is_empty()
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "the rooms could not be read this time");
+            false
+        }
+    }
+}
+
+/// RM6: the agent's name record, with its delegation where the room lists it.
+async fn write_name_records<V, H>(config_path: &Path, l: &Linked<V>, host: &H)
+where
+    V: super::room_write::RoomVta,
+    H: HostPort,
+{
+    match super::profile::write_pending(config_path, &l.vta, host, &l.key, Utc::now()).await {
+        Ok(p) => tracing::debug!(
+            settled = p.settled.len(),
+            failed = p.failed.len(),
+            "the agent's name records"
+        ),
+        Err(e) => {
+            tracing::warn!(error = %e, "the agent's name records could not be written this time")
         }
     }
 }

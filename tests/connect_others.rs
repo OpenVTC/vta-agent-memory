@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
-use vta_agent_memory::connect::others::limiter::{self, Limit, PER_HOUR};
 use vta_agent_memory::connect::others::reply::{MESSAGES, fixed_reply, reply_in};
 use vta_agent_memory::connect::others::{Answered, answer, fixed_reply_key};
 use vta_agent_memory::connect::room_poll::OtherMention;
@@ -59,62 +58,6 @@ fn messages_json_is_keyrings_vector() {
     assert_eq!(v["en"], EN, "the plan's text");
     assert_eq!(v["source"]["en"], "plan §3.13");
     assert_eq!(v["version"], 1);
-}
-
-// --- the limits ----------------------------------------------------------------------------------------------------
-
-#[test]
-fn one_reply_per_author_per_room_per_hour_and_twenty_an_hour_in_all() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("config.json");
-    assert_eq!(limiter::check(&config, STRANGER, ROOM, now()), Ok(()));
-    limiter::record(&config, STRANGER, ROOM, now()).unwrap();
-    assert_eq!(
-        limiter::check(&config, STRANGER, ROOM, now() + Duration::minutes(59)),
-        Err(Limit::AuthorInRoom)
-    );
-    // Control: another room, and the same room an hour on.
-    assert_eq!(
-        limiter::check(&config, STRANGER, "did:webvh:QmOther:rooms.example", now()),
-        Ok(())
-    );
-    assert_eq!(
-        limiter::check(&config, STRANGER, ROOM, now() + Duration::minutes(60)),
-        Ok(())
-    );
-    // Twenty in an hour across rooms, then none until the hour passes.
-    for i in 1..PER_HOUR {
-        limiter::record(&config, &format!("did:key:z6Mk{i}"), ROOM, now()).unwrap();
-    }
-    assert_eq!(
-        limiter::check(&config, "did:key:z6MkNew", ROOM, now()),
-        Err(Limit::Hourly)
-    );
-    assert_eq!(
-        limiter::check(&config, "did:key:z6MkNew", ROOM, now() + Duration::hours(1)),
-        Ok(())
-    );
-}
-
-#[test]
-fn the_limits_survive_a_restart_and_are_owner_only() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("config.json");
-    limiter::record(&config, STRANGER, ROOM, now()).unwrap();
-    // A new process reads the same file.
-    assert_eq!(
-        limiter::check(&config, STRANGER, ROOM, now()),
-        Err(Limit::AuthorInRoom)
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(limiter::limits_path(&config))
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o077, 0, "{mode:o}");
-    }
 }
 
 // --- the write -----------------------------------------------------------------------------------------------------
@@ -268,31 +211,35 @@ async fn the_fixed_reply_goes_to_the_rooms_host_in_reply_to_the_mention_with_no_
 }
 
 #[tokio::test]
-async fn a_limited_mention_is_not_answered() {
+async fn every_mention_is_answered_however_soon_after_the_last() {
     let (agent, host) = (party(), party());
     let (_dir, config) = offered_room(&host.did);
     let h = FakeHost::new(host, &agent.did);
     let vta = FakeVta::default();
-    answer(&config, &vta, &h, &agent.key, &mention("m1"), "en", now())
+    // The same author, the same room, seconds apart, and well past twenty in an hour: no limit at beta.
+    for i in 0..25 {
+        let a = answer(
+            &config,
+            &vta,
+            &h,
+            &agent.key,
+            &mention(&format!("m{i}")),
+            "en",
+            now() + Duration::seconds(i),
+        )
         .await
         .unwrap();
-    let again = answer(
-        &config,
-        &vta,
-        &h,
-        &agent.key,
-        &mention("m2"),
-        "en",
-        now() + Duration::minutes(5),
-    )
-    .await
-    .unwrap();
-    assert_eq!(again, Answered::Limited(Limit::AuthorInRoom));
-    assert_eq!(h.posts.borrow().len(), 1, "nothing written for the second");
+        assert_eq!(a, Answered::Replied, "mention {i}");
+    }
+    assert_eq!(h.posts.borrow().len(), 25);
+    assert!(
+        !config.with_file_name("connect-others-limits.json").exists(),
+        "no limits file is kept any more"
+    );
 }
 
 #[tokio::test]
-async fn a_reply_that_could_not_be_written_does_not_use_up_the_hour() {
+async fn a_reply_that_could_not_be_written_is_not_counted_as_sent() {
     let (agent, host) = (party(), party());
     let (_dir, config) = offered_room(&host.did);
     let h = FakeHost::new(host, &agent.did);
@@ -303,7 +250,7 @@ async fn a_reply_that_could_not_be_written_does_not_use_up_the_hour() {
         .unwrap();
     assert_eq!(a, Answered::NotWritten("no-write-leaf".into()));
     assert!(!a.replied());
-    // Control: with a leaf, the next mention in the same hour is answered.
+    // Control: with a leaf, the next mention is answered.
     *vta.no_leaf.borrow_mut() = false;
     let b = answer(
         &config,
@@ -349,42 +296,4 @@ fn the_fixed_reply_key_is_fixed_by_the_mention() {
     assert_eq!(fixed_reply_key(ROOM, "m1"), fixed_reply_key(ROOM, "m1"));
     assert_ne!(fixed_reply_key(ROOM, "m1"), fixed_reply_key(ROOM, "m2"));
     let _ = Path::new("");
-}
-
-#[test]
-fn the_twentieth_reply_in_an_hour_goes_and_the_twenty_first_does_not() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("config.json");
-    for i in 1..PER_HOUR {
-        limiter::record(&config, &format!("did:key:z6Mk{i}"), ROOM, now()).unwrap();
-    }
-    // 19 sent: the 20th goes.
-    assert_eq!(
-        limiter::check(&config, "did:key:z6Mk20", ROOM, now()),
-        Ok(())
-    );
-    limiter::record(&config, "did:key:z6Mk20", ROOM, now()).unwrap();
-    assert_eq!(
-        limiter::check(&config, "did:key:z6Mk21", ROOM, now()),
-        Err(Limit::Hourly)
-    );
-}
-
-#[test]
-fn an_unreadable_limits_file_holds_every_reply_back_and_is_not_written_over() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("config.json");
-    std::fs::write(limiter::limits_path(&config), "{ not json").unwrap();
-    assert_eq!(
-        limiter::check(&config, STRANGER, ROOM, now()),
-        Err(Limit::Unreadable)
-    );
-    assert!(limiter::record(&config, STRANGER, ROOM, now()).is_err());
-    assert_eq!(
-        std::fs::read_to_string(limiter::limits_path(&config)).unwrap(),
-        "{ not json"
-    );
-    // Control: a missing file is no reply sent yet.
-    std::fs::remove_file(limiter::limits_path(&config)).unwrap();
-    assert_eq!(limiter::check(&config, STRANGER, ROOM, now()), Ok(()));
 }

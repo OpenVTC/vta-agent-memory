@@ -2,14 +2,12 @@
 //!
 //! - [`report`] (RM4a): the report the agent sends its owner about such mentions.
 //! - [`reply`]: the fixed reply's text, by the owner's locale, never an unreviewed wording.
-//! - [`limiter`]: at most one fixed reply per author per room per 60 minutes, and 20 an hour across rooms.
 //! - [`names`]: members' names as the room shows them, for the report.
 //! - [`windows`]: one report line per author per room per hour, handed to the owner's session.
 //! - [`answer`]: the fixed reply to one such mention, written to the room's host through the room writer, so D52's
 //!   six bounds hold for it as for every room write. It is the plugin's own text, never a model's: these mentions
 //!   reach no session and no inbox.
 
-pub mod limiter;
 pub mod names;
 pub mod reply;
 pub mod report;
@@ -29,8 +27,6 @@ use super::room_write::{HostPort, RoomVta};
 pub enum Answered {
     /// The fixed reply was written.
     Replied,
-    /// The limiter held it back.
-    Limited(limiter::Limit),
     /// The room writer refused it (no write leaf, a host that could not be reached, ...).
     NotWritten(String),
 }
@@ -51,9 +47,11 @@ pub fn fixed_reply_key(room_id: &str, key: &str) -> String {
     format!("fixed-reply-{hex}")
 }
 
-/// Answer `mention` with the fixed reply in `locale`, if the limiter allows: a room record with `inReplyTo` the mention,
-/// and no `@<handle>` and no `mentions` member, so two agents that both have the setting off cannot answer each other
-/// in a loop (plan §3.13). A mention the limiter holds back is still counted there.
+/// Answer `mention` with the fixed reply in `locale`: a room record with `inReplyTo` the mention, and no `@<handle>`
+/// and no `mentions` member, so two agents that both have the setting off cannot answer each other in a loop (plan
+/// §3.13). There is no rate limit at beta: every mention gets its reply. What keeps the agent out of a loop is that the
+/// fixed reply never mentions anyone, the reply's key is fixed by the mention (a retry rewrites the same record), and
+/// the reader drops the agent's own records (`DropReason::ByThisAgent`).
 pub async fn answer(
     config_path: &Path,
     vta: &impl RoomVta,
@@ -63,9 +61,6 @@ pub async fn answer(
     locale: &str,
     now: DateTime<Utc>,
 ) -> anyhow::Result<Answered> {
-    if let Err(limit) = limiter::check(config_path, &mention.author, &mention.room_id, now) {
-        return Ok(Answered::Limited(limit));
-    }
     let mut body: Map<String, Value> = Map::new();
     body.insert("body".into(), json!(reply::fixed_reply(locale)));
     // A record reference `{ key }`, the only form Keyring reads (rooms/real/wire.ts).
@@ -82,10 +77,7 @@ pub async fn answer(
     )
     .await?;
     Ok(match written {
-        Ok(_) => {
-            limiter::record(config_path, &mention.author, &mention.room_id, now)?;
-            Answered::Replied
-        }
+        Ok(_) => Answered::Replied,
         Err(refusal) => {
             tracing::warn!(room = %mention.room_id, refused = refusal.code(), "the fixed reply was not written");
             Answered::NotWritten(refusal.code().to_string())

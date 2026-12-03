@@ -99,6 +99,20 @@ fn read_cursor(config_path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+/// The highest `seq` queued, when it is one the drain has not finished with and is above `attempted` (the highest the
+/// caller has already tried to drain): a reply queued since, which the owner's `serve` writes at once rather than at its
+/// next pass. A reply that waits on an unreachable host stays at or below `attempted`, so it is not tried every second.
+pub fn queued_since(config_path: &Path, attempted: u64) -> Option<u64> {
+    let raw = std::fs::read_to_string(outbox_path(config_path)).ok()?;
+    let last = raw
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .and_then(|l| serde_json::from_str::<QueuedReply>(l).ok())?
+        .seq;
+    (last > read_cursor(config_path).max(attempted)).then_some(last)
+}
+
 fn write_cursor(config_path: &Path, seq: u64) -> anyhow::Result<()> {
     crate::config::write_owner_only(&cursor_path(config_path), &seq.to_string())
 }

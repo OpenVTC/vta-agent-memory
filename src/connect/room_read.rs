@@ -60,8 +60,13 @@ pub const LIST: &str = "https://trusttasks.org/spec/rooms/records/list/0.8";
 pub const ORDER: &str = "oldestFirst";
 /// One record with its body.
 pub const GET: &str = "https://trusttasks.org/spec/rooms/records/get/0.3";
-/// How often each room is polled.
+/// How often each room is polled while nothing is going on.
 pub const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+/// How often each room is polled while a conversation is live (see [`LIVE_WINDOW`]).
+pub const LIVE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long after a mention was read or a reply was written the poll stays at [`LIVE_POLL_INTERVAL`]. Each new mention
+/// or reply starts the window again.
+pub const LIVE_WINDOW: std::time::Duration = std::time::Duration::from_secs(3 * 60);
 /// Records asked for per page.
 pub const PAGE_LIMIT: u64 = 100;
 /// Pages read in one poll before the room is taken as a new baseline.

@@ -1599,7 +1599,7 @@ async fn a_members_name_is_read_from_the_room_even_on_a_baseline_and_a_tombstone
 }
 
 #[tokio::test]
-async fn a_mention_the_limiter_held_back_is_still_counted_for_the_owners_report() {
+async fn two_mentions_by_one_stranger_are_both_answered_and_counted_for_the_owners_report() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use vta_agent_memory::connect::others::windows::close_due;
     use vta_agent_memory::connect::room_poll::{Linked, run_rooms};
@@ -1617,7 +1617,7 @@ async fn a_mention_the_limiter_held_back_is_still_counted_for_the_owners_report(
     )
     .await
     .unwrap();
-    // Two mentions by one stranger: the first is answered, the second held back by the limiter.
+    // Two mentions by one stranger: both are answered: there is no limit at beta.
     h.records.borrow_mut().extend([
         held("s1", 1, STRANGER, "@notes-helper-7f3k one"),
         held("s2", 2, STRANGER, "@notes-helper-7f3k two"),
@@ -1648,10 +1648,7 @@ async fn a_mention_the_limiter_held_back_is_still_counted_for_the_owners_report(
     );
     let windows = close_due(&config, chrono::Utc::now() + chrono::Duration::minutes(61)).unwrap();
     assert_eq!(windows.len(), 1);
-    assert_eq!(
-        windows[0].count, 2,
-        "the held-back one counts too, and each once"
-    );
+    assert_eq!(windows[0].count, 2, "both count, each once");
     assert!(windows[0].replied);
 }
 

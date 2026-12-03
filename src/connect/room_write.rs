@@ -100,6 +100,42 @@ pub trait HostPort {
     fn resolver(&self) -> &TrustTaskVmResolver;
 }
 
+/// How long a host's DID document is kept before it is resolved again. Hosts rarely move their endpoint; if one does, the
+/// first failed POST drops the kept documents ([`DocCache::clear`]), so the wait is a bound, not a delay.
+pub const HOST_DOCUMENT_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Resolved host DID documents kept for [`HOST_DOCUMENT_TTL`], so a pass (and each write) does not resolve the same
+/// host again. The clock is passed in so the expiry is testable.
+#[derive(Default)]
+pub struct DocCache {
+    kept: std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Value)>>,
+}
+
+impl DocCache {
+    /// The document kept for `host_did`, if it was kept less than `ttl` before `now`.
+    pub fn get(
+        &self,
+        host_did: &str,
+        now: std::time::Instant,
+        ttl: std::time::Duration,
+    ) -> Option<Value> {
+        let kept = self.kept.lock().ok()?;
+        let (at, doc) = kept.get(host_did)?;
+        (now.saturating_duration_since(*at) < ttl).then(|| doc.clone())
+    }
+    pub fn put(&self, host_did: &str, now: std::time::Instant, doc: Value) {
+        if let Ok(mut kept) = self.kept.lock() {
+            kept.insert(host_did.to_string(), (now, doc));
+        }
+    }
+    /// Forget every kept document: a request to a host failed, so what was kept may name a moved endpoint.
+    pub fn clear(&self) {
+        if let Ok(mut kept) = self.kept.lock() {
+            kept.clear();
+        }
+    }
+}
+
 /// The real host port: the SDK's shared DID resolver in local mode (never a resolver service named by the
 /// environment), and its hardened foreign-fetch client.
 pub struct NetworkHost {
@@ -107,6 +143,8 @@ pub struct NetworkHost {
     /// The DID client built when the port started, under the host policy of that moment, and the only one its
     /// document lookups use.
     did: affinidi_did_resolver_cache_sdk::DIDCacheClient,
+    /// Host documents kept for [`HOST_DOCUMENT_TTL`], dropped when a request to a host fails.
+    documents: DocCache,
 }
 
 impl NetworkHost {
@@ -123,6 +161,7 @@ impl NetworkHost {
         Ok(Self {
             resolver: TrustTaskVmResolver::new(did.clone()),
             did,
+            documents: DocCache::default(),
         })
     }
 }
@@ -151,9 +190,29 @@ impl HostPort for NetworkHost {
                     .into(),
             );
         }
-        self.lookup(host_did).await
+        let now = std::time::Instant::now();
+        if let Some(doc) = self.documents.get(host_did, now, HOST_DOCUMENT_TTL) {
+            return Ok(doc);
+        }
+        let doc = self.lookup(host_did).await?;
+        self.documents.put(host_did, now, doc.clone());
+        Ok(doc)
     }
     async fn post(&self, url: &str, body: String) -> Result<String, String> {
+        let posted = self.post_once(url, body).await;
+        if posted.is_err() {
+            // The endpoint a kept document names may have moved: resolve afresh on the next try.
+            self.documents.clear();
+        }
+        posted
+    }
+    fn resolver(&self) -> &TrustTaskVmResolver {
+        &self.resolver
+    }
+}
+
+impl NetworkHost {
+    async fn post_once(&self, url: &str, body: String) -> Result<String, String> {
         let answer = vta_sdk::http::foreign_fetch_client()
             .post(url)
             .header("content-type", "application/json")
@@ -166,9 +225,6 @@ impl HostPort for NetworkHost {
             format!("the room host's answer could not be read (HTTP {status}): {e}")
         })?;
         post_outcome(url, status, text)
-    }
-    fn resolver(&self) -> &TrustTaskVmResolver {
-        &self.resolver
     }
 }
 

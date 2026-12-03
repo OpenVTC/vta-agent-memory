@@ -12,7 +12,8 @@
 //! - **When:** at the first room offer, and again when the VDC is re-issued. Concretely, once per room for each pair
 //!   ([`keep`] keeps the newest accepted grant and its acceptance) and each offer: a room is written again when its
 //!   offer or the kept grant changes, and not otherwise. A write that failed for a reason that may pass (no leaf, the
-//!   host unreachable, the profile unreadable) is tried again on the next pass; a host's refusal is not, until the
+//!   host unreachable, the profile unreadable) is tried again after a wait that doubles from 30 seconds to 10 minutes
+//!   ([`retry_delay`]), not on every pass; a host's refusal is not, until the
 //!   next offer or re-issue. A room's profile listing is likewise read once per offer and pair: a room that starts
 //!   listing `delegation` (or `memberProfile`) after its record was settled gets the new record at the next offer or
 //!   re-issue, which Keyring makes at least every five days (§3.4), not at once. That is deliberate: it keeps a host
@@ -215,9 +216,33 @@ struct Done {
     at: DateTime<Utc>,
 }
 
+/// A failed write's wait before the next try is this long after the first failure, and doubles with each further one.
+pub const RETRY_BASE: chrono::Duration = chrono::Duration::seconds(30);
+/// The longest a failing write waits between tries.
+pub const RETRY_MAX: chrono::Duration = chrono::Duration::minutes(10);
+
+/// How long to wait after the `failures`-th failure in a row (1 for the first): [`RETRY_BASE`] doubling to [`RETRY_MAX`].
+pub fn retry_delay(failures: u32) -> chrono::Duration {
+    let doublings = failures.saturating_sub(1).min(16);
+    (RETRY_BASE * 2i32.pow(doublings)).min(RETRY_MAX)
+}
+
+/// A room whose name record keeps failing: for which offer and pair, how often in a row, and not tried before when.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Retry {
+    offer_id: String,
+    grant_digest: Option<String>,
+    failures: u32,
+    not_before: DateTime<Utc>,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct State {
     rooms: BTreeMap<String, Done>,
+    /// Rooms backing off after a failed write. Absent in a file written before this existed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    retries: BTreeMap<String, Retry>,
 }
 
 /// What one pass did, room by room.
@@ -254,8 +279,16 @@ pub async fn write_pending(
         {
             continue;
         }
+        // A write that keeps failing backs off (30 s, doubling to 10 min) rather than being tried on every pass. A new
+        // offer or grant is a new try.
+        if state.retries.get(&room.room_id).is_some_and(|r| {
+            r.offer_id == room.offer_id && r.grant_digest == digest && now < r.not_before
+        }) {
+            continue;
+        }
         match write_one(config_path, vta, host, key_a, &room, usable, now).await? {
             Ok(settled) => {
+                state.retries.remove(&room.room_id);
                 state.rooms.insert(
                     room.room_id.clone(),
                     Done {
@@ -269,7 +302,26 @@ pub async fn write_pending(
                 pass.settled.push((room.room_id, settled));
             }
             Err(code) => {
-                tracing::warn!(room = %room.room_id, reason = %code, "the agent's name record was not written; it is tried again next time");
+                let failures = state
+                    .retries
+                    .get(&room.room_id)
+                    .filter(|r| r.offer_id == room.offer_id && r.grant_digest == digest)
+                    .map_or(0, |r| r.failures)
+                    .saturating_add(1);
+                let wait = retry_delay(failures);
+                tracing::warn!(room = %room.room_id, reason = %code, failures, retry_in_s = wait.num_seconds(), "the agent's name record was not written; it is tried again later");
+                state.retries.insert(
+                    room.room_id.clone(),
+                    Retry {
+                        offer_id: room.offer_id.clone(),
+                        grant_digest: digest,
+                        failures,
+                        not_before: now + wait,
+                    },
+                );
+                if let Err(e) = save(&state_path(config_path), &state) {
+                    tracing::warn!(error = %e, "the name record's retry wait could not be kept");
+                }
                 pass.failed.push((room.room_id, code));
             }
         }
