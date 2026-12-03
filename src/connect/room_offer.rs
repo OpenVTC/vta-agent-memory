@@ -279,6 +279,7 @@ pub fn withdraw(
     if let Err(e) = super::room_read::forget(config_path, &room_id) {
         tracing::warn!(error = %e, "a withdrawn room's read place could not be dropped");
     }
+    super::room_breaker::forget(config_path, &room_id).ok();
     if let Err(e) = super::room_own::forget(config_path, &room_id) {
         tracing::warn!(error = %e, "a withdrawn room's own record keys could not be dropped");
     }

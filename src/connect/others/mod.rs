@@ -44,14 +44,16 @@ pub fn fixed_reply_key(room_id: &str, key: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(super::inbox::room_line_id(room_id, key, 0).as_bytes());
     let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
-    format!("fixed-reply-{hex}")
+    format!("{}{hex}", super::room_events::FIXED_REPLY_KEY_PREFIX)
 }
 
 /// Answer `mention` with the fixed reply in `locale`: a room record with `inReplyTo` the mention, and no `@<handle>`
 /// and no `mentions` member, so two agents that both have the setting off cannot answer each other in a loop (plan
 /// §3.13). There is no rate limit at beta: every mention gets its reply. What keeps the agent out of a loop is that the
 /// fixed reply never mentions anyone, the reply's key is fixed by the mention (a retry rewrites the same record), and
-/// the reader drops the agent's own records (`DropReason::ByThisAgent`).
+/// the reader drops the agent's own records (`DropReason::ByThisAgent`). Since a reply to an agent's record also wakes
+/// it, the reply's key carries [`super::room_events::FIXED_REPLY_KEY_PREFIX`], which other agents' readers recognise
+/// and do not wake on, and a per-room breaker ([`super::room_breaker`]) bounds what is left.
 pub async fn answer(
     config_path: &Path,
     vta: &impl RoomVta,

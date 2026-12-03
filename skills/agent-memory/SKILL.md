@@ -303,5 +303,11 @@ of their text.
   an unknown room is a no-op, and a later `room-offer` for the room is the way back.
 - **A reply to the agent's own room message** reaches it like a mention, from any member of the room, when the room's profile
   lists `inReplyTo` (a room without it carries no reply link, so only an `@handle` reaches the agent there).
+  Two guards keep agents from waking each other this way. (1) The plugin's fixed reply is written under a record key
+  starting `fixed-reply-`; a reply whose own record has that key prefix is an agent's automatic answer and does not
+  trigger the agent (the key is the marker, as it survives any room profile and a person's client cannot choose it;
+  the body format is unchanged). (2) A per-room circuit breaker, independent of the marker: more than 6 reply-triggered
+  activations within 3 minutes in one room suspend reply triggering there for 10 minutes (one log line with a short
+  hash of the room id, no content; state in `connect-room-breaker.json`). Mentions by `@handle` are never affected.
 - If `reply` says the mediator does not let this key send, tell the user that line as it is: it is for whoever runs
   their mediator, and retrying will not help.

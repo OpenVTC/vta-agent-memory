@@ -143,7 +143,23 @@ pub async fn poll_rooms_once(
         };
         let mut all_kept = true;
         for record in &polled.records {
-            match on_record(record, &reader) {
+            let mut event = on_record(record, &reader);
+            // A reply-link trigger passes the room's circuit breaker; a mention by name never does.
+            let by_reply = matches!(
+                &event,
+                RoomEvent::OwnerMention {
+                    how: super::mentions::MentionMatch::Reply,
+                    ..
+                } | RoomEvent::OtherMention {
+                    how: super::mentions::MentionMatch::Reply,
+                    ..
+                }
+            );
+            if by_reply && !super::room_breaker::admit(config_path, &room.room_id, &record.key, now)
+            {
+                event = RoomEvent::NotForMe;
+            }
+            match event {
                 RoomEvent::OwnerMention {
                     key, version, text, ..
                 } => {
