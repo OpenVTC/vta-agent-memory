@@ -46,10 +46,11 @@ pub const MAX_TEXT_BYTES: usize = 16 * 1024;
 /// The types the inbox takes from Keyring, by base type. Anything else, even signed by `chatDid`, is dropped. By base
 /// type so another version of one of these reaches the envelope's version rule (`version-mismatch`) rather than being
 /// dropped as unknown.
-pub const TAKEN: [&str; 5] = [
+pub const TAKEN: [&str; 6] = [
     "keyring/chat",
     "keyring/agent/settings",
     "keyring/agent/room-offer",
+    "keyring/agent/room-withdraw",
     "keyring/agent/revoked",
     "keyring/agent/vdc-grant",
 ];

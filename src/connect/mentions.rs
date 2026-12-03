@@ -33,6 +33,9 @@ pub enum MentionMatch {
     Structured,
     /// The text carries `@` and this agent's whole handle.
     Handle,
+    /// A reply to one of the agent's own room records (`inReplyTo`), not a mention in its words: matched by the room
+    /// reader ([`super::room_events`]), never by [`matches`].
+    Reply,
     /// Neither.
     None,
 }

@@ -142,6 +142,7 @@ fn refusal_content(refusal: &crate::connect::mediator::SendRefusal) -> String {
 fn control_line(kind: &str) -> &'static str {
     match crate::connect::envelope::base_type(kind) {
         "keyring/agent/room-offer" => "Keyring offered a room to this agent.",
+        "keyring/agent/room-withdraw" => "Keyring withdrew a room from this agent.",
         "keyring/agent/revoked" => "The owner revoked this agent's access.",
         "keyring/agent/vdc-grant" => "Keyring sent this agent its delegation credential.",
         _ => "A control event arrived.",

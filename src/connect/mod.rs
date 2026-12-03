@@ -29,6 +29,7 @@ pub mod profile;
 pub mod room_events;
 pub mod room_offer;
 pub mod room_outbox;
+pub mod room_own;
 pub mod room_poll;
 pub mod room_read;
 pub mod room_write;

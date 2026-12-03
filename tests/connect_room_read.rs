@@ -289,6 +289,7 @@ fn reader(agent_did: &str) -> Reader<'_> {
         agent_did,
         owner_persona_did: OWNER,
         handle: Some(HANDLE),
+        own_keys: None,
     }
 }
 

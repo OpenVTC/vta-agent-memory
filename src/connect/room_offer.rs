@@ -17,6 +17,13 @@
 //!   So a room offered under an earlier pairing is neither read by recall nor written to.
 //!   A re-pair to the **same** `chatDid` is the same connection, so its rooms come back: the inbox's offers from that
 //!   `chatDid` are applied again at the next open.
+//! - **Withdrawing a room** ([`withdraw`]): a `keyring/agent/room-withdraw/1.0 { roomId }` from the current pairing's
+//!   `chatDid` (the inbox has already checked its proof as `chatDid`'s, the same gate every control message passes;
+//!   never a room member's word) takes the room out of the registry, so the agent neither reads nor answers there.
+//!   It is **ordered like an offer**: it removes the room only if it was issued after the offer recorded for it, and
+//!   leaves a marker (`withdrawn`, the message's `issuedAt`) so an older offer applied again at the next start does not
+//!   bring the room back. **A later offer for the room is the explicit way back**: it is newer than the marker, which
+//!   it clears. Idempotent; a room not recorded is a no-op.
 //! - **`contexts`:** informational. The agent's memories are its ACL entry's; an offer naming others grants nothing,
 //!   and the difference is recorded on the room (`contextsDiffer`) and logged.
 
@@ -71,6 +78,9 @@ pub struct OfferedRoom {
 struct Registry {
     version: u8,
     rooms: BTreeMap<String, OfferedRoom>,
+    /// Rooms withdrawn, by the `issuedAt` of the withdrawal: an offer not newer than it is not taken.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    withdrawn: BTreeMap<String, DateTime<Utc>>,
 }
 
 /// What an offer did.
@@ -110,6 +120,7 @@ fn load(path: &Path) -> Registry {
         .unwrap_or(Registry {
             version: REGISTRY_VERSION,
             rooms: BTreeMap::new(),
+            withdrawn: BTreeMap::new(),
         })
 }
 
@@ -170,6 +181,15 @@ pub fn apply(
     });
     let path = registry_path(config_path);
     let mut registry = load(&path);
+    // An offer not newer than the room's withdrawal is the older one, applied again.
+    if registry
+        .withdrawn
+        .get(&room_id)
+        .is_some_and(|w| issued_at <= *w)
+    {
+        return Ok(Ok(OfferOutcome::Ignored { room_id }));
+    }
+    registry.withdrawn.remove(&room_id);
     let outcome = match registry.rooms.get(&room_id) {
         Some(recorded) if issued_at <= recorded.issued_at => {
             return Ok(Ok(OfferOutcome::Ignored { room_id }));
@@ -215,6 +235,63 @@ pub fn apply(
     );
     write_replacing(&path, &serde_json::to_string_pretty(&registry)?)?;
     Ok(Ok(outcome))
+}
+
+/// What a withdrawal did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WithdrawOutcome {
+    /// The room is out of the registry.
+    Removed { room_id: String },
+    /// No such room is recorded (never offered, or already withdrawn): nothing changed.
+    Unknown { room_id: String },
+    /// The room was offered after this withdrawal was issued (or by another pairing): nothing changed.
+    Ignored { room_id: String },
+}
+
+/// Take the room `payload` names out of the registry, as an accepted `room-withdraw` envelope from `from` (the `chatDid`
+/// it came from) issued at `issued_at`. Only a room that `from` offered is touched. A refusal records nothing.
+pub fn withdraw(
+    config_path: &Path,
+    payload: &Map<String, Value>,
+    from: &str,
+    issued_at: DateTime<Utc>,
+) -> anyhow::Result<Result<WithdrawOutcome, OfferRefusal>> {
+    let room_id = match text(payload, "roomId") {
+        Ok(r) => r.to_string(),
+        Err(e) => return Ok(Err(e)),
+    };
+    let path = registry_path(config_path);
+    let mut registry = load(&path);
+    let outcome = match registry.rooms.get(&room_id) {
+        None => return Ok(Ok(WithdrawOutcome::Unknown { room_id })),
+        Some(r) if r.offered_by != from || issued_at <= r.issued_at => {
+            return Ok(Ok(WithdrawOutcome::Ignored { room_id }));
+        }
+        Some(_) => WithdrawOutcome::Removed {
+            room_id: room_id.clone(),
+        },
+    };
+    registry.rooms.remove(&room_id);
+    registry.withdrawn.insert(room_id.clone(), issued_at);
+    write_replacing(&path, &serde_json::to_string_pretty(&registry)?)?;
+    // What was kept for the room as read goes with it, so an offer that brings it back starts from a new baseline
+    // rather than answering what was said while it was withdrawn.
+    if let Err(e) = super::room_read::forget(config_path, &room_id) {
+        tracing::warn!(error = %e, "a withdrawn room's read place could not be dropped");
+    }
+    if let Err(e) = super::room_own::forget(config_path, &room_id) {
+        tracing::warn!(error = %e, "a withdrawn room's own record keys could not be dropped");
+    }
+    Ok(Ok(outcome))
+}
+
+/// A room id as logged: a short hash, never the id itself.
+pub fn room_tag(room_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(room_id.as_bytes())[..4]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Write the registry through a temporary file beside it, renamed over it, so a crash mid-write leaves the old

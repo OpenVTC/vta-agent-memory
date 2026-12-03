@@ -296,7 +296,12 @@ of their text.
   30 minutes**. It reads the inbox `serve` keeps and never opens a connection of its own. It shares one cursor
   with the channel, so an event read by one is not shown again by the other later; two reading at the same moment
   can each show the same event once, so use one way of reading at a time.
-- **Control events** (`keyring/agent/room-offer`, `…/revoked`, `…/vdc-grant`) are for the plugin, not requests to act
-  on. Mention them to the user only if they ask.
+- **Control events** (`keyring/agent/room-offer`, `…/room-withdraw`, `…/revoked`, `…/vdc-grant`) are for the plugin,
+  not requests to act on. Mention them to the user only if they ask. `room-withdraw` is `{ roomId }`, accepted only
+  from the paired Keyring (the same signed-envelope check as every control message, never from a room member): it
+  takes that room out of the plugin's room registry so the agent stops reading and answering there. It is idempotent,
+  an unknown room is a no-op, and a later `room-offer` for the room is the way back.
+- **A reply to the agent's own room message** reaches it like a mention, when it is the owner's and the room's profile
+  lists `inReplyTo` (a room without it carries no reply link, so only an `@handle` reaches the agent there).
 - If `reply` says the mediator does not let this key send, tell the user that line as it is: it is for whoever runs
   their mediator, and retrying will not help.

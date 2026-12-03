@@ -49,6 +49,8 @@ pub struct Reader<'a> {
     pub owner_persona_did: &'a str,
     /// The handle from Keyring's `settings`; `None` until Keyring has sent one.
     pub handle: Option<&'a str>,
+    /// The keys of the agent's own records in this room ([`super::room_own`]), so a reply to one is a trigger.
+    pub own_keys: Option<&'a std::collections::BTreeSet<String>>,
 }
 
 /// Why a record was dropped before matching.
@@ -135,7 +137,16 @@ pub fn on_record(record: &RoomRecord, reader: &Reader<'_>) -> RoomEvent {
     if text.len() > super::inbox::MAX_TEXT_BYTES {
         return RoomEvent::Dropped(DropReason::TextTooLong);
     }
-    let how = mentions::matches(body, reader.handle, reader.agent_did);
+    let mut how = mentions::matches(body, reader.handle, reader.agent_did);
+    if how == MentionMatch::None
+        && created_by == reader.owner_persona_did
+        && replies_to_own_record(body, reader)
+    {
+        // A reply to the agent's own message is addressed to it. Only the owner's: another member's reply to the
+        // agent's fixed reply must not wake the agent, or two agents replying to each other's replies would never
+        // stop (the fixed reply carries no mention, so it never starts such a loop; a reply trigger would).
+        how = MentionMatch::Reply;
+    }
     if how == MentionMatch::None {
         return RoomEvent::NotForMe;
     }
@@ -155,4 +166,18 @@ pub fn on_record(record: &RoomRecord, reader: &Reader<'_>) -> RoomEvent {
             how,
         }
     }
+}
+
+/// Whether `body`'s `inReplyTo` (a record reference `{ key, version? }`, kept by the host only where the room's profile
+/// lists `inReplyTo` in `recordMembers`) names one of the agent's own records. Nothing else is read: a room whose
+/// profile lacks `inReplyTo` carries no reply link, and a bare string is not a reference Keyring writes.
+fn replies_to_own_record(body: &Map<String, Value>, reader: &Reader<'_>) -> bool {
+    let Some(own) = reader.own_keys else {
+        return false;
+    };
+    body.get("inReplyTo")
+        .and_then(Value::as_object)
+        .and_then(|r| r.get("key"))
+        .and_then(Value::as_str)
+        .is_some_and(|key| own.contains(key))
 }

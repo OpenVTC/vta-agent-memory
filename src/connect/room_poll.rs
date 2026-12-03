@@ -115,11 +115,6 @@ pub async fn poll_rooms_once(
     };
     let paths = Paths::beside(config_path);
     let settings = super::settings::Settings::load(&paths.settings);
-    let reader = Reader {
-        agent_did,
-        owner_persona_did: &introduction.owner_persona_did,
-        handle: settings.handle.as_deref(),
-    };
     for room in super::room_offer::current(config_path) {
         // Each room on its own: neither a refusal nor a failure in one stops the pass.
         let polled = match poll(config_path, vta, host, key_a, agent_did, &room.room_id).await {
@@ -134,6 +129,17 @@ pub async fn poll_rooms_once(
                 pass.failed.push((room.room_id.clone(), e.to_string()));
                 continue;
             }
+        };
+        // The agent's own records the listing named, kept before anything is classified: a reply to one is a trigger.
+        if let Err(e) = super::room_own::remember(config_path, &room.room_id, &polled.own_keys) {
+            tracing::warn!(room = %room.room_id, error = %e, "the agent's own record keys could not be kept");
+        }
+        let own_keys = super::room_own::keys(config_path, &room.room_id);
+        let reader = Reader {
+            agent_did,
+            owner_persona_did: &introduction.owner_persona_did,
+            handle: settings.handle.as_deref(),
+            own_keys: Some(&own_keys),
         };
         let mut all_kept = true;
         for record in &polled.records {
