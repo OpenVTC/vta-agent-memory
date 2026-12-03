@@ -106,4 +106,18 @@ async fn granted_by_recorded_at_the_swap_names_the_granter() {
         agent_enrol::granter_matches(&c, &granter),
         "{c} != {granter}"
     );
+    // The check as `pair` applies it: right granter passes, a wrong one fails with the mismatch line.
+    agent_enrol::check_granter(&c, &granter).expect("right granter passes");
+    let wrong = agent_enrol::check_granter(&c, "did:key:z6MkWrongGranterNotTheOwner").unwrap_err();
+    println!("wrong granter -> {wrong:#}");
+    assert!(format!("{wrong:#}").contains("another administrator"));
+    // A session with no granter (nothing stored under this key) gives the re-pair line.
+    let empty_dir = tempfile::tempdir().unwrap();
+    let empty = vta_sdk::session::SessionStore::new(
+        vta_agent_memory::enrol::SERVICE_NAME,
+        empty_dir.path().to_path_buf(),
+    );
+    let none = agent_enrol::granted_by(&empty, &pending.session_key).unwrap_err();
+    println!("no granted_by -> {none:#}");
+    assert!(format!("{none:#}").starts_with("Re-pair needed"));
 }
