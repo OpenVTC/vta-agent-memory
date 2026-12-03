@@ -1028,6 +1028,39 @@ impl vta_agent_memory::connect::owner::SessionSource for ServeSession<'_> {
     fn now(&self) -> std::time::Instant {
         std::time::Instant::now()
     }
+    async fn keep_queued(
+        &mut self,
+        inbound: &mut impl vta_agent_memory::connect::mediator::InboundSink,
+    ) {
+        use vta_agent_memory::connect::prefetch;
+        // The same session the SDK is about to connect with, read from the store again (a new pairing replaces it).
+        let Ok(cfg) = self.lazy.config().await else {
+            return;
+        };
+        let Some(session) = vta_sdk::session::SessionStore::new(
+            &cfg.identity.service_name,
+            cfg.identity.sessions_dir.clone(),
+        )
+        .loaded_session(&cfg.identity.session_key) else {
+            return;
+        };
+        // After the VTA's DID is resolved and immediately before the connect, to keep the window to the flush small.
+        let Ok(Ok((mediator_did, _))) = tokio::time::timeout(
+            prefetch::BUDGET,
+            setup::discover_didcomm_endpoint(&self.vta_did, None, None),
+        )
+        .await
+        else {
+            return;
+        };
+        prefetch::keep_queued_for(
+            &session.client_did,
+            &session.private_key_multibase,
+            &mediator_did,
+            inbound,
+        )
+        .await;
+    }
 }
 
 /// One connect of the owner's session: the store, and the mediator it signs in through, found as the SDK's connect
