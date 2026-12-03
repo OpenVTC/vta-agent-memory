@@ -858,15 +858,45 @@ async fn daemon_reply(
         Err(e) => anyhow::bail!("the reply is held: {e:?}"),
     }
     let session_key = lazy.config().await?.identity.session_key.clone();
-    let (key, _) = agent_key(lazy, &session_key).await?;
+    let (key, did) = agent_key(lazy, &session_key).await?;
     let store = lazy.store().await?;
     let (id, doc) =
         envelope::chat_reply(&key, &introduced.chat_did, text, chrono::Utc::now()).await?;
-    store
-        .client()
-        .send_message(&introduced.chat_did, envelope::types::CHAT, doc)
-        .await
-        .map_err(|e| anyhow::anyhow!("the reply did not go: {e}"))?;
+    // With waking on, the reply goes by the route that learns its stored id and then asks the owner's mediator to ring
+    // the phone; if that route does not carry it, it goes the usual way.
+    let private_key = {
+        let cfg = lazy.config().await?;
+        vta_sdk::session::SessionStore::new(
+            &cfg.identity.service_name,
+            cfg.identity.sessions_dir.clone(),
+        )
+        .loaded_session(&session_key)
+        .map(|s| s.private_key_multibase)
+    };
+    let by_wake_route = match private_key {
+        Some(private_key_multibase) => {
+            vta_agent_memory::connect::wake::send_chat(
+                &vta_agent_memory::connect::wake::Agent {
+                    did: &did,
+                    private_key_multibase: &private_key_multibase,
+                },
+                &introduced.mediator_did,
+                &introduced.chat_did,
+                &id,
+                envelope::types::CHAT,
+                doc.clone(),
+            )
+            .await
+        }
+        None => false,
+    };
+    if !by_wake_route {
+        store
+            .client()
+            .send_message(&introduced.chat_did, envelope::types::CHAT, doc)
+            .await
+            .map_err(|e| anyhow::anyhow!("the reply did not go: {e}"))?;
+    }
     Ok(id)
 }
 
