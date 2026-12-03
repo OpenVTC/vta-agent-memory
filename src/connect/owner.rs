@@ -142,7 +142,7 @@ pub fn parse_granter_did(given: Option<&str>) -> anyhow::Result<Option<String>> 
 /// What a new pairing starts the agent's connect state with, the link having been shown at `link_shown_at`:
 /// - no granter but the one declared now: the last pairing's is removed **first**, so nothing below can leave it in
 ///   place, and a value that is not a DID is refused before anything is written;
-/// - no introduction yet;
+/// - no introduction yet, and the owner's settings (`connect-settings.json`) back at their defaults;
 /// - the seen-id store **kept** ([`super::seen::SeenIds::ensure`]): a re-pair keeps every seen id and every applied
 ///   state, so it resets neither replay defence, and a `serve` still running holds its store untouched. Only a store
 ///   that is missing is started, dated before the link was shown less the skew a phone's clock may have
@@ -161,6 +161,8 @@ pub fn start_after_pairing(
     // The room registry belongs to the pairing that offered its rooms, and so does the send queue.
     std::fs::remove_file(super::room_offer::registry_path(config_path)).ok();
     std::fs::remove_file(outgoing_path(config_path)).ok();
+    // The owner's settings (answersOthers, locale, handle) are the last agent's too: a re-pair starts from the defaults.
+    std::fs::remove_file(super::settings::path_beside(config_path)).ok();
     // The owner's report of others' mentions belongs to the pairing too, and so do the agent's name records.
     for path in [
         super::others::windows::windows_path(config_path),
