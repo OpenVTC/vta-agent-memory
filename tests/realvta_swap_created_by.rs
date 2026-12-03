@@ -1,9 +1,7 @@
-//! R5 against a real VTA (D63, PR C): after the swap to `K_a`, `acl/show` for the agent's own subject still names
-//! the granter that made the entry. B1 and B2 tested this against a loopback double only.
-//!
-//! Result on a real VTA (2026-12-02): the swap works (`agentDid` differs from the throwaway DID) but
-//! `acl/show` as the `application` entry is refused with "admin or initiator role required", so this test FAILS there
-//! until a VTA serves the granter to the entry itself (VTI-Q49) or the SDK returns the swap answer.
+//! R5 against a real VTA (D63): after the first sign-in swaps `K_t` for `K_a`, the session store's `granted_by` names
+//! the granter (the `createdBy` of the `acl/swap-key` answer; vta-sdk 0.101+). Reading it with `acl/show` as the
+//! swapped key is refused ("admin or initiator role required"), which is why it is not read that
+//! way. Needs a VTA with `acl/swap-key` answering `createdBy` (vta-service 0.92.0 or newer).
 //!
 //! Ignored by default: it needs a live VTA and an owner who grants the throwaway `K_t` an `application` entry. The
 //! real-VTA smoke driver does both (`smoke.mjs` item 5, outside this repo). Env:
@@ -31,7 +29,7 @@ fn now() -> u64 {
 
 #[tokio::test]
 #[ignore = "needs a live VTA and an owner who grants the throwaway DID"]
-async fn created_by_read_as_the_swapped_key_names_the_granter() {
+async fn granted_by_recorded_at_the_swap_names_the_granter() {
     let (vta_did, granter) = (env("REALVTA_DID"), env("REALVTA_GRANTER"));
     let cfg = tempfile::tempdir().unwrap();
     let sessions = vta_agent_memory::enrol::sessions_dir().unwrap();
@@ -85,13 +83,12 @@ async fn created_by_read_as_the_swapped_key_names_the_granter() {
     .expect("a session after the first sign-in");
     let agent_did = session.client_did.clone();
 
-    // Again as K_a, exactly as `pair` does after "Approved".
-    let client = onboarding
-        .connect(url.as_deref(), Some(mediator.as_str()))
-        .await
-        .expect("signing in as the swapped key");
-    let read = agent_enrol::created_by(&client, &agent_did).await;
-    client.shutdown().await;
+    // The granter the session store recorded from the `acl/swap-key` answer, as `pair` reads it.
+    let store = vta_sdk::session::SessionStore::new(
+        vta_agent_memory::enrol::SERVICE_NAME,
+        pending.sessions_dir.clone(),
+    );
+    let read = agent_enrol::granted_by(&store, &pending.session_key);
     let outcome = match &read {
         Ok(c) => serde_json::json!({
             "tempDid": pending.ephemeral_did, "agentDid": agent_did, "swapped": agent_did != pending.ephemeral_did,
@@ -104,7 +101,7 @@ async fn created_by_read_as_the_swapped_key_names_the_granter() {
     };
     std::fs::write(env("REALVTA_RESULT"), outcome.to_string()).unwrap();
     println!("{outcome}");
-    let c = read.expect("createdBy readable as K_a");
+    let c = read.expect("granted_by recorded at the swap");
     assert!(
         agent_enrol::granter_matches(&c, &granter),
         "{c} != {granter}"
