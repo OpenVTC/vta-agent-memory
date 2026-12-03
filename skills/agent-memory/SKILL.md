@@ -301,7 +301,7 @@ of their text.
   from the paired Keyring (the same signed-envelope check as every control message, never from a room member): it
   takes that room out of the plugin's room registry so the agent stops reading and answering there. It is idempotent,
   an unknown room is a no-op, and a later `room-offer` for the room is the way back.
-- **A reply to the agent's own room message** reaches it like a mention, when it is the owner's and the room's profile
+- **A reply to the agent's own room message** reaches it like a mention, from any member of the room, when the room's profile
   lists `inReplyTo` (a room without it carries no reply link, so only an `@handle` reaches the agent there).
 - If `reply` says the mediator does not let this key send, tell the user that line as it is: it is for whoever runs
   their mediator, and retrying will not help.

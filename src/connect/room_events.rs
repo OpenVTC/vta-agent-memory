@@ -138,13 +138,9 @@ pub fn on_record(record: &RoomRecord, reader: &Reader<'_>) -> RoomEvent {
         return RoomEvent::Dropped(DropReason::TextTooLong);
     }
     let mut how = mentions::matches(body, reader.handle, reader.agent_did);
-    if how == MentionMatch::None
-        && created_by == reader.owner_persona_did
-        && replies_to_own_record(body, reader)
-    {
-        // A reply to the agent's own message is addressed to it. Only the owner's: another member's reply to the
-        // agent's fixed reply must not wake the agent, or two agents replying to each other's replies would never
-        // stop (the fixed reply carries no mention, so it never starts such a loop; a reply trigger would).
+    if how == MentionMatch::None && replies_to_own_record(body, reader) {
+        // A reply to the agent's own message is addressed to it, whoever in the room wrote it. The agent cannot answer
+        // itself: its own records (and so its replies to its own records) were dropped above by DID, before this point.
         how = MentionMatch::Reply;
     }
     if how == MentionMatch::None {

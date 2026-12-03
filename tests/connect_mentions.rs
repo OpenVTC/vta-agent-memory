@@ -402,7 +402,7 @@ fn reader_with<'a>(own: &'a std::collections::BTreeSet<String>) -> Reader<'a> {
 }
 
 #[test]
-fn the_owners_reply_to_the_agents_own_record_is_an_owner_mention_and_other_replies_are_not() {
+fn a_reply_to_the_agents_own_record_is_a_mention_from_the_owner_or_anyone_else() {
     let own: std::collections::BTreeSet<String> = ["agent-rec".to_string()].into();
     let r = reader_with(&own);
     // Keyring's reference: `{ key, version }`.
@@ -433,9 +433,32 @@ fn the_owners_reply_to_the_agents_own_record_is_an_owner_mention_and_other_repli
         RoomEvent::NotForMe,
         "no own keys known"
     );
-    // Another member's reply does not wake the agent: it would let two agents keep replying to each other.
-    assert_eq!(
-        on_record(&reply(STRANGER, json!({ "key": "agent-rec" })), &r),
-        RoomEvent::NotForMe
+    // Any other member's reply counts too: it reaches the agent as someone else's mention, not the owner's.
+    let got = on_record(&reply(STRANGER, json!({ "key": "agent-rec" })), &r);
+    assert!(
+        matches!(
+            got,
+            RoomEvent::OtherMention {
+                how: MentionMatch::Reply,
+                ..
+            }
+        ),
+        "{got:?}"
     );
+}
+
+#[test]
+fn the_agent_never_answers_its_own_record_or_its_own_reply_to_itself() {
+    let own: std::collections::BTreeSet<String> = ["agent-rec".to_string()].into();
+    let r = reader_with(&own);
+    let got = on_record(&reply(AGENT, json!({ "key": "agent-rec" })), &r);
+    assert!(matches!(got, RoomEvent::Dropped(_)), "{got:?}");
+    // Even a record written by the agent that mentions itself.
+    let mut own_mention = record(Some(AGENT), "@agent");
+    own_mention
+        .cleartext
+        .as_mut()
+        .unwrap()
+        .insert("mentions".into(), json!([AGENT]));
+    assert!(matches!(on_record(&own_mention, &r), RoomEvent::Dropped(_)));
 }
