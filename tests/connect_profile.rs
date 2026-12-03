@@ -20,7 +20,8 @@ use vta_sdk::trust_task_proof::TrustTaskVmResolver;
 use vta_sdk::trust_task_sign::{HolderKey, build_signed_with};
 
 const ROOM: &str = "did:webvh:QmRoom:rooms.example";
-const ENDPOINT: &str = "https://host.example/trust-tasks";
+/// The base the host DID advertises; the plugin posts to it with `/trust-tasks` appended.
+const BASE: &str = "https://host.example/v1";
 /// The generator's pinned seed for `vdc.json`'s `agentDid`, as `tests/connect_vdc.rs` has it.
 const AGENT_SEED_HEX: &str = "2e300a2408279dc78cb144e112d487702331be147d7967296288bb49ecd02491";
 
@@ -184,7 +185,7 @@ impl FakeHost {
     fn new(signer: HolderKey, agent_did: &str) -> Self {
         Self {
             document: json!({ "id": signer.holder_did(), "service": [
-                { "id": "#tt", "type": "TrustTaskHTTPS", "serviceEndpoint": ENDPOINT } ] }),
+                { "id": "#tt", "type": "TrustTaskHTTPS", "serviceEndpoint": BASE } ] }),
             signer,
             answer_to: agent_did.into(),
             unreachable: RefCell::new(false),

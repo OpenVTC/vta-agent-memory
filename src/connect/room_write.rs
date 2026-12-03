@@ -161,10 +161,11 @@ impl HostPort for NetworkHost {
             .send()
             .await
             .map_err(|e| format!("the room host did not answer: {e}"))?;
-        answer
-            .text()
-            .await
-            .map_err(|e| format!("the room host's answer could not be read: {e}"))
+        let status = answer.status().as_u16();
+        let text = answer.text().await.map_err(|e| {
+            format!("the room host's answer could not be read (HTTP {status}): {e}")
+        })?;
+        post_outcome(url, status, text)
     }
     fn resolver(&self) -> &TrustTaskVmResolver {
         &self.resolver
@@ -215,8 +216,31 @@ impl WriteRefusal {
     }
 }
 
-/// D52's second bound: the `TrustTaskHTTPS` service endpoint the host DID's document names, as a string; `None` when
-/// it names none, or more than one.
+/// What a POST's HTTP status and body come to. A 2xx body is the answer. A non-2xx response whose body is a JSON object
+/// still goes on as the answer, because the host's own refusals are signed Trust Task error documents (HTTPS binding
+/// section 4, for example a 400) and `check_answer` verifies them and names their code. Any other non-2xx response (a 405
+/// with no body, a proxy's 502, a bare 401) has no document to verify: it is an error naming the status. The status is
+/// logged, never a body or a payload.
+pub fn post_outcome(url: &str, status: u16, text: String) -> Result<String, String> {
+    if (200..300).contains(&status) {
+        tracing::debug!(status, "the room host answered");
+        return Ok(text);
+    }
+    tracing::warn!(status, "the room host answered with a non-success status");
+    let is_document = serde_json::from_str::<Value>(&text).is_ok_and(|v| v.is_object());
+    if is_document {
+        Ok(text)
+    } else {
+        Err(format!(
+            "the room host refused the request: HTTP {status} from {url}, with no Trust Task answer"
+        ))
+    }
+}
+
+/// D52's second bound: the URL a Trust Task is POSTed to for the `TrustTaskHTTPS` service the host DID's document names;
+/// `None` when it names none, or more than one. The advertised `serviceEndpoint` is the Trust-Task base (HTTPS binding
+/// 0.3 section 6.1: `<serviceEndpoint>` + `/trust-tasks`, a trailing `/` ignored), so the URL is the base with
+/// `/trust-tasks` appended, unless the base already ends in `/trust-tasks`, which is tolerated rather than doubled.
 pub fn trust_task_endpoint(document: &Value) -> Option<String> {
     let services = document.get("service")?.as_array()?;
     let named: Vec<String> = services
@@ -234,8 +258,19 @@ pub fn trust_task_endpoint(document: &Value) -> Option<String> {
         })
         .collect();
     match named.as_slice() {
-        [one] => Some(one.clone()),
+        [one] => Some(compose_trust_task_url(one)),
         _ => None,
+    }
+}
+
+/// The Trust-Task base with `/trust-tasks` appended (binding 0.3 section 6.1): a trailing `/` on the base is dropped
+/// first, and a base that already ends in `/trust-tasks` is left as it is.
+pub fn compose_trust_task_url(base: &str) -> String {
+    let base = base.trim_end_matches('/');
+    if base.ends_with("/trust-tasks") {
+        base.to_string()
+    } else {
+        format!("{base}/trust-tasks")
     }
 }
 

@@ -22,7 +22,10 @@ const CHAT: &str = "did:key:z6MkmYfXi4nM8PKsWHzYSta1cwf4pXwXwFWjc8SpqEoRC8XA";
 const OWNER: &str = "did:key:z6MkmPWFdqsD1P8hwxfqenM967xtrcCvBh59yAybUV4qJqHC";
 const STRANGER: &str = "did:key:z6MkiCYBdNEg4Mi2tLFFt2RXjDZbechGkR4UbYu1ZL7JqFYh";
 const ROOM: &str = "did:webvh:QmRoom:rooms.example";
-const ENDPOINT: &str = "https://host.example/trust-tasks";
+/// The base the host DID advertises; the plugin posts to it with `/trust-tasks` appended.
+const BASE: &str = "https://host.example/v1";
+/// Where the plugin posts.
+const ENDPOINT: &str = "https://host.example/v1/trust-tasks";
 const EN: &str = "I'm an AI agent and I can't respond to anyone but the person I work for.";
 
 fn now() -> DateTime<Utc> {
@@ -188,7 +191,7 @@ impl FakeHost {
     fn new(host: Party, agent_did: &str) -> Self {
         Self {
             document: json!({ "id": host.did, "service": [
-                { "id": "#tt", "type": "TrustTaskHTTPS", "serviceEndpoint": ENDPOINT } ] }),
+                { "id": "#tt", "type": "TrustTaskHTTPS", "serviceEndpoint": BASE } ] }),
             signer: host,
             answer_to: agent_did.into(),
             posts: RefCell::new(Vec::new()),
