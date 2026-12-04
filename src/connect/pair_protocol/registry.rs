@@ -73,19 +73,11 @@ pub fn resolve(value: &str) -> Result<String, MediatorError> {
         .ok_or_else(|| MediatorError::UnknownId(value.to_string()))
 }
 
-/// The host a claim's `replyMediator` names: a host, `did:web:<host>`, or the mediator's own
-/// `did:webvh:<scid>:<host>` (R11; the form the phone writes when its mailbox is addressed by that DID).
+/// The host a claim's `replyMediator` names: a host, or `did:web:<host>` (R11). A `did:webvh` is not a form it takes.
 pub fn reply_host(reply_mediator: &str) -> Option<&str> {
-    let host = if let Some(rest) = reply_mediator.strip_prefix("did:webvh:") {
-        match rest.split_once(':') {
-            Some((scid, host)) if !scid.is_empty() && !scid.contains(':') => host,
-            _ => return None,
-        }
-    } else {
-        reply_mediator
-            .strip_prefix("did:web:")
-            .unwrap_or(reply_mediator)
-    };
+    let host = reply_mediator
+        .strip_prefix("did:web:")
+        .unwrap_or(reply_mediator);
     is_host(host).then_some(host)
 }
 
@@ -193,18 +185,17 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_mediator_may_be_the_mediators_did_webvh_for_the_same_host_only() {
+    fn a_reply_mediator_in_did_webvh_form_is_refused() {
         let host = "mediator-v2.asml.berkmancenter.org";
-        assert!(reply_mediator_is(&format!("did:webvh:QmScid:{host}"), host));
-        assert!(!reply_mediator_is(
-            "did:webvh:QmScid:other.example.org",
-            host
-        ));
-        assert!(!reply_mediator_is(&format!("did:webvh::{host}"), host));
-        assert!(!reply_mediator_is(
-            &format!("did:webvh:QmScid:{host}:path"),
-            host
-        ));
-        assert!(!reply_mediator_is("did:webvh:QmScid", host));
+        for bad in [
+            format!("did:webvh:QmScid:{host}"),
+            format!("did:webvh:QmScid:{host}:path"),
+            format!("did:webvh::{host}"),
+            "did:webvh:QmScid:other.example.org".to_string(),
+            "did:webvh:QmScid".to_string(),
+        ] {
+            assert_eq!(reply_host(&bad), None, "{bad}");
+            assert!(!reply_mediator_is(&bad, host), "{bad}");
+        }
     }
 }
