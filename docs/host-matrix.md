@@ -33,7 +33,7 @@ session) only where the CLI can be told to use one MCP server and no other. The 
 | Name | Memory tools in the turn | How |
 |---|---|---|
 | `claude` | yes | `--strict-mcp-config --allowedTools=mcp__vta-memory --mcp-config FILE` |
-| `codex` | yes, not yet run live | `--ignore-user-config -s read-only` and the server in line: `-c mcp_servers.vta-memory.{command,args,env,default_tools_approval_mode}` |
+| `codex` | yes, run live once (see Live) | `--ignore-user-config -s read-only` and the server in line: `-c mcp_servers.vta-memory.{command,args,env,default_tools_approval_mode}` |
 | `ollama`, `llm` | no | no such flag; the turn runs without them and the daemon warns at start |
 
 Codex facts (CLI 0.174.0, read from `codex exec --help` and `codex mcp get`, no model run): `-c key=value` takes TOML
@@ -41,8 +41,8 @@ and defines an MCP server; `--ignore-user-config` skips `$CODEX_HOME/config.toml
 `default_tools_approval_mode = "approve"` is the pre-approval. Limits, not hidden: Codex has no `--strict-mcp-config`
 flag, so a project's own `.codex/config.toml` or a managed configuration could still add servers; the model's native
 tools (a read-only shell, web search) are not removed. The daemon only ever runs the owner's own messages (D23), so
-neither sees a stranger's text. The `exec` argv is pinned by a unit test; whether a real Codex turn lists and calls
-the tool is the live cell below, NOT RUN.
+neither sees a stranger's text. The `exec` argv is pinned by a unit test; a real Codex turn listing and calling
+the tools is the live cell below: the listing and a recall are PASS, a save by tool call is not confirmed.
 
 `daemon -- <turn command>` still runs any other program, with the JSON line as input (step 7.19).
 
@@ -99,7 +99,7 @@ Recorded at `vta-agent-memory` 0.8.3. "PASS (CI)" means CI was green on the comm
 ## Live
 
 A live cell runs the P0 exit demo on the lab with a real host or CLI and a real model. Record the date, the CLI's
-version (`--version`), the model, and the `vta-agent-memory` commit. None has been run yet. A cell stays NOT RUN until
+version (`--version`), the model, and the `vta-agent-memory` commit. Only the Codex daemon cell has been run so far. A cell stays NOT RUN until
 a lab run fills it, and the test above refuses a PASS with no version.
 
 | Host | Front-end | CLI version | Model | Result | Date and commit |
@@ -107,9 +107,17 @@ a lab run fills it, and the test above refuses a PASS with no version.
 | Claude Code | `serve` | | | NOT RUN | |
 | Generic MCP client | `serve --no-channel` | | | NOT RUN | |
 | Headless daemon | `daemon --provider claude` | | | NOT RUN | |
-| Headless daemon | `daemon --provider codex` | | | NOT RUN | |
+| Headless daemon | `daemon --provider codex` | Codex CLI 0.174.0 (API-key login) | not verified, self-reported GPT-6 | PASS, see note | 2026-12-04, plugin 0.8.4 |
 | Headless daemon | `daemon --provider ollama` | | | NOT RUN | |
 | Headless daemon | `daemon --provider llm` | | | NOT RUN | |
+
+Codex daemon run (about 15 minutes, 21:55Z to 22:10Z): the agent was paired with `pair`, then `daemon --provider codex
+--turn-timeout 180` answered phone messages in about 8 s per turn. Asked for its memory tools, it listed all 12
+(`inbox`, `memory_context`, `memory_deprecate`, `memory_dispute`, `memory_forget`, `memory_get`,
+`memory_list`, `memory_recall`, `memory_retract`, `memory_save`, `reply`). Asked what memories it had, it returned the
+5 existing test records, so recall through the tools works. The model name is the model's own claim and was not
+verified. Not confirmed: a `memory_save` by tool call (the message was sent; its result was not checked). The per-turn
+log line about the memory session is Codex's discovery probe and is harmless.
 
 The exit of step 7.25 ("the model-agnostic claim is evidenced on three combinations") is met offline by the rows
 above. The live claim waits for at least three of these cells. Out of the claim, as in §3.18: the quality of a
