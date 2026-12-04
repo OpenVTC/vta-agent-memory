@@ -14,6 +14,7 @@ fn pair_with(flag: &str, value: &str) -> (String, String, Vec<std::path::PathBuf
             "--config",
             config.to_str().unwrap(),
             "pair",
+            "--d63",
             "--notice-file",
             notice.to_str().unwrap(),
             flag,
