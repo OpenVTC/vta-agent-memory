@@ -1229,11 +1229,12 @@ impl ServerHandler for MemoryMcp {
         } else {
             ServerCapabilities::builder().enable_tools().build()
         };
-        let instructions = match (&self.connect, self.channel) {
-            (Some(_), true) => format!("{MEMORY_INSTRUCTIONS} {}", crate::channel::INSTRUCTIONS),
-            (Some(_), false) => format!("{MEMORY_INSTRUCTIONS} {INBOX_INSTRUCTIONS}"),
-            (None, _) => MEMORY_INSTRUCTIONS.to_string(),
+        let delivery = match (&self.connect, self.channel) {
+            (Some(_), true) => Some(Delivery::Channel),
+            (Some(_), false) => Some(Delivery::Inbox),
+            (None, _) => None,
         };
+        let instructions = instructions_text(delivery);
         ServerConfig::new(capabilities)
             .with_server_info(server_info)
             .with_instructions(instructions)
@@ -1258,6 +1259,28 @@ impl ServerHandler for MemoryMcp {
             ));
         }
         std::future::ready(())
+    }
+}
+
+/// How a paired agent's messages reach its host: the part of the instructions that differs between hosts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// Pushed as channel notifications.
+    Channel,
+    /// Listed by the `inbox` tool, which the host polls (`serve --no-channel`).
+    Inbox,
+}
+
+/// The instructions the MCP server gives its host, for an unpaired agent (`None`) or a paired one. One source for the
+/// server and for `vta-agent-memory instructions`, which prints it for a host that ignores server instructions (so it
+/// can append them to its own `AGENTS.md`).
+pub fn instructions_text(delivery: Option<Delivery>) -> String {
+    match delivery {
+        Some(Delivery::Channel) => {
+            format!("{MEMORY_INSTRUCTIONS} {}", crate::channel::INSTRUCTIONS)
+        }
+        Some(Delivery::Inbox) => format!("{MEMORY_INSTRUCTIONS} {INBOX_INSTRUCTIONS}"),
+        None => MEMORY_INSTRUCTIONS.to_string(),
     }
 }
 

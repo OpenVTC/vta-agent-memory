@@ -24,6 +24,26 @@ chat is sent back to Keyring.
 | `ollama` | `ollama run M` | required |
 | `llm` | `llm [-m M]` (any model its plugins reach) | optional |
 
+### The memory tools in a provider's turn
+
+A turn is given the memory tools (and not the plugin's own `serve`, which would take over the agent's one mediator
+session) only where the CLI can be told to use one MCP server and no other. The tools come from the daemon through
+`memory-bridge` (`src/turn_memory.rs`).
+
+| Name | Memory tools in the turn | How |
+|---|---|---|
+| `claude` | yes | `--strict-mcp-config --allowedTools=mcp__vta-memory --mcp-config FILE` |
+| `codex` | yes, not yet run live | `--ignore-user-config -s read-only` and the server in line: `-c mcp_servers.vta-memory.{command,args,env,default_tools_approval_mode}` |
+| `ollama`, `llm` | no | no such flag; the turn runs without them and the daemon warns at start |
+
+Codex facts (CLI 0.174.0, read from `codex exec --help` and `codex mcp get`, no model run): `-c key=value` takes TOML
+and defines an MCP server; `--ignore-user-config` skips `$CODEX_HOME/config.toml` (sign-in kept); a server's
+`default_tools_approval_mode = "approve"` is the pre-approval. Limits, not hidden: Codex has no `--strict-mcp-config`
+flag, so a project's own `.codex/config.toml` or a managed configuration could still add servers; the model's native
+tools (a read-only shell, web search) are not removed. The daemon only ever runs the owner's own messages (D23), so
+neither sees a stranger's text. The `exec` argv is pinned by a unit test; whether a real Codex turn lists and calls
+the tool is the live cell below, NOT RUN.
+
 `daemon -- <turn command>` still runs any other program, with the JSON line as input (step 7.19).
 
 **Assumption (plan §11 Q6 (f), still open):** the daemon drives a model through a CLI and has no SDK dependency, as

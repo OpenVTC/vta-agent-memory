@@ -16,6 +16,17 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::daemon::{TurnCommand, TurnInput};
+use crate::turn_memory::TurnMemory;
+
+/// How a CLI is made to use the memory server alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StrictMcp {
+    /// The flags before the path of an MCP configuration file; they make the CLI use that file alone.
+    File(&'static [&'static str]),
+    /// The flags that make the CLI ignore its own configuration and its MCP servers, then the memory server given
+    /// in line, as one `-c key=value` override per setting (a TOML value).
+    Inline(&'static [&'static str]),
+}
 
 /// One model CLI the daemon can drive, and how.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,9 +43,8 @@ pub struct Provider {
     pub needs_model: bool,
     /// The arguments after the model.
     pub trailing: &'static [&'static str],
-    /// How a turn is given the memory tools and nothing else: the arguments before the path of an MCP configuration,
-    /// which must make the CLI use that configuration alone. `None` for a CLI with no such flag.
-    pub strict_mcp: Option<&'static [&'static str]>,
+    /// How a turn is given the memory tools and no other MCP server. `None` for a CLI with no such route.
+    pub strict_mcp: Option<StrictMcp>,
     /// What it is, for `--help` and the error that lists the names.
     pub about: &'static str,
 }
@@ -49,11 +59,11 @@ pub const PROVIDERS: &[Provider] = &[
         needs_model: false,
         trailing: &[],
         // `--allowedTools`: print mode has no one to approve a tool call, so the memory server's are allowed.
-        strict_mcp: Some(&[
+        strict_mcp: Some(StrictMcp::File(&[
             "--strict-mcp-config",
             "--allowedTools=mcp__vta-memory",
             "--mcp-config",
-        ]),
+        ])),
         about: "Claude Code in print mode (`claude -p`)",
     },
     Provider {
@@ -63,7 +73,14 @@ pub const PROVIDERS: &[Provider] = &[
         model_flag: Some("-m"),
         needs_model: false,
         trailing: &["-"],
-        strict_mcp: None,
+        // `--ignore-user-config`: none of the owner's own MCP servers (`$CODEX_HOME/config.toml`; sign-in is kept).
+        // `-s read-only`: the model's own shell commands cannot write. The memory server then comes in line, with
+        // its tools approved, as nothing is there to approve a call in `exec`.
+        strict_mcp: Some(StrictMcp::Inline(&[
+            "--ignore-user-config",
+            "-s",
+            "read-only",
+        ])),
         about: "OpenAI Codex CLI, non-interactive (`codex exec -`, the prompt from stdin)",
     },
     Provider {
@@ -113,13 +130,13 @@ impl Provider {
     }
 
     /// The arguments the CLI is run with when the turn is given the memory tools: [`Self::argv`] with the strict MCP
-    /// flags and `mcp_config` before the model. An error for a CLI that has no strict MCP flag.
+    /// route before the model. An error for a CLI that has no such route.
     pub fn argv_with_memory(
         &self,
         model: Option<&str>,
-        mcp_config: &std::path::Path,
+        memory: &TurnMemory,
     ) -> anyhow::Result<Vec<String>> {
-        let Some(flags) = self.strict_mcp else {
+        let Some(route) = self.strict_mcp else {
             anyhow::bail!(
                 "the `{}` provider has no strict MCP flag, so its turn cannot be given the memory tools without a \
                  second owner of the agent's mediator session",
@@ -129,8 +146,16 @@ impl Provider {
         let base = self.argv(model)?;
         let at = self.args.len();
         let mut argv: Vec<String> = base[..at].to_vec();
-        argv.extend(flags.iter().map(|a| a.to_string()));
-        argv.push(mcp_config.display().to_string());
+        match route {
+            StrictMcp::File(flags) => {
+                argv.extend(flags.iter().map(|a| a.to_string()));
+                argv.push(memory.mcp_json.display().to_string());
+            }
+            StrictMcp::Inline(flags) => {
+                argv.extend(flags.iter().map(|a| a.to_string()));
+                argv.extend(memory.inline_overrides());
+            }
+        }
         argv.extend(base[at..].iter().cloned());
         Ok(argv)
     }
@@ -140,12 +165,12 @@ impl Provider {
         &self,
         model: Option<&str>,
         timeout: Duration,
-        mcp_config: &std::path::Path,
+        memory: &TurnMemory,
     ) -> anyhow::Result<(TurnCommand, TurnInput)> {
         Ok((
             TurnCommand {
                 program: PathBuf::from(self.program),
-                args: self.argv_with_memory(model, mcp_config)?,
+                args: self.argv_with_memory(model, memory)?,
                 timeout,
             },
             TurnInput::Prompt,
@@ -212,7 +237,11 @@ mod tests {
 
     #[test]
     fn claude_gets_a_strict_mcp_config_before_the_model_and_the_others_say_they_cannot() {
-        let cfg = std::path::Path::new("/c/daemon-turn/mcp.json");
+        let cfg = &TurnMemory {
+            exe: "/bin/vam".into(),
+            config_path: "/c/config.json".into(),
+            mcp_json: "/c/daemon-turn/mcp.json".into(),
+        };
         let argv = by_name("claude")
             .unwrap()
             .argv_with_memory(Some("sonnet"), cfg)
@@ -231,7 +260,7 @@ mod tests {
                 "sonnet"
             ]
         );
-        for name in ["codex", "ollama", "llm"] {
+        for name in ["ollama", "llm"] {
             let e = by_name(name)
                 .unwrap()
                 .argv_with_memory(Some("m"), cfg)
@@ -247,6 +276,38 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|a| a.contains("mcp"))
+        );
+    }
+
+    #[test]
+    fn codex_gets_the_memory_server_in_line_and_none_of_the_owners_own_before_the_model() {
+        let mem = TurnMemory {
+            exe: "/bin/vam".into(),
+            config_path: "/c/config.json".into(),
+            mcp_json: "/c/daemon-turn/mcp.json".into(),
+        };
+        let argv = by_name("codex")
+            .unwrap()
+            .argv_with_memory(Some("gpt-5"), &mem)
+            .unwrap();
+        let mut want: Vec<String> = [
+            "exec",
+            "--skip-git-repo-check",
+            "--ignore-user-config",
+            "-s",
+            "read-only",
+        ]
+        .map(String::from)
+        .to_vec();
+        want.extend(mem.inline_overrides());
+        want.extend(["-m", "gpt-5", "-"].map(String::from));
+        assert_eq!(argv, want);
+        // The config file of the other route is not used: the server is in line, so nothing else names a path.
+        assert!(!argv.iter().any(|a| a.ends_with("mcp.json")));
+        // Without the memory tools it is as it was.
+        assert_eq!(
+            by_name("codex").unwrap().argv(None).unwrap(),
+            ["exec", "--skip-git-repo-check", "-"]
         );
     }
 

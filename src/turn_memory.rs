@@ -53,6 +53,57 @@ pub fn mcp_config(exe: &str, config_path: &Path) -> Value {
     })
 }
 
+/// What a provider adapter needs to give a turn the memory tools: the written MCP configuration for a CLI that reads
+/// a file, and the bridge's own command for one that takes its servers in line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnMemory {
+    /// The program that runs the bridge (this binary).
+    pub exe: PathBuf,
+    /// The agent's configuration file the bridge is run against.
+    pub config_path: PathBuf,
+    /// The MCP configuration written by [`write_mcp_config`].
+    pub mcp_json: PathBuf,
+}
+
+impl TurnMemory {
+    /// The turn's folder written for `exe` against `config_path`.
+    pub fn write(exe: &Path, config_path: &Path) -> anyhow::Result<Self> {
+        Ok(Self {
+            exe: exe.to_path_buf(),
+            config_path: config_path.to_path_buf(),
+            mcp_json: write_mcp_config(exe, config_path)?,
+        })
+    }
+
+    /// The memory server as `-c key=value` overrides (TOML values), the same server [`mcp_config`] names: the bridge
+    /// alone, in the turn role, its tools approved ahead (a headless turn has no one to approve a call).
+    pub fn inline_overrides(&self) -> Vec<String> {
+        // A JSON string is a valid TOML basic string.
+        let q = |s: &str| serde_json::to_string(s).expect("a string serializes");
+        let key = format!("mcp_servers.{SERVER}");
+        let args = [
+            "memory-bridge".to_string(),
+            "--config".to_string(),
+            self.config_path.display().to_string(),
+        ];
+        let args = args.iter().map(|a| q(a)).collect::<Vec<_>>().join(",");
+        let mut out = Vec::new();
+        for (field, value) in [
+            ("command", q(&self.exe.display().to_string())),
+            ("args", format!("[{args}]")),
+            (
+                "env",
+                format!("{{{}={}}}", crate::room_server::ROLE_ENV, q(TURN_ROLE)),
+            ),
+            ("default_tools_approval_mode", q("approve")),
+        ] {
+            out.push("-c".to_string());
+            out.push(format!("{key}.{field}={value}"));
+        }
+        out
+    }
+}
+
 /// Write the turn's MCP configuration (owner only) and return its path.
 pub fn write_mcp_config(exe: &Path, config_path: &Path) -> anyhow::Result<PathBuf> {
     let d = dir(config_path);
@@ -153,6 +204,34 @@ mod tests {
         assert_eq!(args, ["memory-bridge", "--config", "/c/config.json"]);
         assert!(!args.contains(&"serve"));
         assert_eq!(s["env"][crate::room_server::ROLE_ENV], TURN_ROLE);
+    }
+
+    #[test]
+    fn the_inline_overrides_name_the_same_bridge_as_the_config_file() {
+        let m = TurnMemory {
+            exe: "/bin/vam".into(),
+            config_path: "/c/config.json".into(),
+            mcp_json: "/c/daemon-turn/mcp.json".into(),
+        };
+        assert_eq!(
+            m.inline_overrides(),
+            [
+                "-c",
+                "mcp_servers.vta-memory.command=\"/bin/vam\"",
+                "-c",
+                "mcp_servers.vta-memory.args=[\"memory-bridge\",\"--config\",\"/c/config.json\"]",
+                "-c",
+                "mcp_servers.vta-memory.env={VTA_AGENT_MEMORY_ROLE=\"daemon-turn\"}",
+                "-c",
+                "mcp_servers.vta-memory.default_tools_approval_mode=\"approve\"",
+            ]
+        );
+        // A path with a quote or a backslash is escaped, not broken.
+        let odd = TurnMemory {
+            exe: "/b\"in/v\\am".into(),
+            ..m
+        };
+        assert!(odd.inline_overrides()[1].ends_with("=\"/b\\\"in/v\\\\am\""));
     }
 
     #[test]
