@@ -12,7 +12,7 @@
 //! the agent, and what the agent does on an owner mention is limited to replying in that same room.
 //!
 //! **Dropped before any matching**, each with its reason: a retracted record (a tombstone, no body); one with no
-//! open body; one whose host recorded no author; the agent's own records; a record whose current version names an
+//! open body; a reaction (`kind: reaction`); one whose host recorded no author; the agent's own records; a record whose current version names an
 //! `author` other than `createdBy` (another member's words under the first author's name); a body whose text is not
 //! a string or is longer than the inbox takes from the owner's chat ([`super::inbox::MAX_TEXT_BYTES`]), dropped rather
 //! than cut so the agent never acts on part of a message.
@@ -76,6 +76,9 @@ pub enum DropReason {
     /// A reply (by the reply link only) to the agent's own record that is itself an agent's fixed reply
     /// ([`FIXED_REPLY_KEY_PREFIX`]): two agents answering each other must not wake each other.
     AgentFixedReply,
+    /// A reaction (`kind: reaction`): an emoji on someone's message, never a message to the agent, so it neither
+    /// matches a mention nor counts as a reply to the agent's own record.
+    Reaction,
 }
 
 impl DropReason {
@@ -89,6 +92,7 @@ impl DropReason {
             Self::TextNotAString => "text-not-a-string",
             Self::TextTooLong => "text-too-long",
             Self::AgentFixedReply => "agent-fixed-reply",
+            Self::Reaction => "reaction",
         }
     }
 }
@@ -125,6 +129,9 @@ pub fn on_record(record: &RoomRecord, reader: &Reader<'_>) -> RoomEvent {
     let Some(body) = record.cleartext.as_ref() else {
         return RoomEvent::Dropped(DropReason::NoOpenBody);
     };
+    if body.get("kind").and_then(Value::as_str) == Some("reaction") {
+        return RoomEvent::Dropped(DropReason::Reaction);
+    }
     let Some(created_by) = record.created_by.as_deref() else {
         return RoomEvent::Dropped(DropReason::NoAuthor);
     };

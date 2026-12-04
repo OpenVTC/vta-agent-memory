@@ -596,3 +596,44 @@ async fn the_same_envelope_id_handed_over_again_is_not_kept_again() {
     assert!(pending(&paths).unwrap().is_empty());
     assert_eq!(read_events(&paths.inbox).unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn a_reaction_is_set_aside_and_a_message_after_it_is_still_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut inbox, config) = inbox(dir.path());
+    let k = keyring();
+    let reaction = message(
+        &k,
+        types::CHAT,
+        60,
+        "2026-11-20T11:58:00Z",
+        json!({ "profile": "keyring.chat/1", "eventId": "01JDQ7Z8XK3V0N5T2W9R4M6B1D", "type": "reaction",
+                "target": "01JDQ7Z8XK3V0N5T2W9R4M6B1C", "emoji": "\u{1F44D}" }),
+    )
+    .await;
+    assert_eq!(
+        inbox
+            .accept(&reaction, AGENT, Some(&k.did), now())
+            .await
+            .unwrap(),
+        Err(Dropped::Reaction)
+    );
+    // Nothing was kept, so nothing is waiting for the agent.
+    assert!(
+        read_events(&Paths::beside(&config).inbox)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(pending(&Paths::beside(&config)).unwrap().is_empty());
+    // A message after it is taken as the first line.
+    let next = message(&k, types::CHAT, 61, "2026-11-20T11:59:00Z", chat("hello")).await;
+    let Taken::Kept(event) = inbox
+        .accept(&next, AGENT, Some(&k.did), now())
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("not kept")
+    };
+    assert_eq!(event.seq, 1);
+}

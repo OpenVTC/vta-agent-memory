@@ -980,6 +980,12 @@ impl InboundSink for Owner {
                         "the mediator answered a wake request"
                     )
                 }
+                Ok(Handled::Dropped(Dropped::Reaction)) => {
+                    tracing::debug!(
+                        stage = "reaction",
+                        "a reaction was set aside, not shown to the agent"
+                    )
+                }
                 Ok(Handled::Dropped(d)) => tracing::warn!(dropped = ?d, "inbox: dropped"),
                 Ok(Handled::RoomOfferNotRecorded(e, why)) => {
                     tracing::warn!(seq = e.seq, %why, "inbox: kept a room offer, not yet recorded; it is applied again at the next start")

@@ -266,3 +266,30 @@ fn the_breaker_is_kept_per_room_and_across_restarts() {
     // Reply triggering resumes after the cool-down.
     assert!(admit(&cfg, ROOM, "after", at(10 + COOL_DOWN_SECS)));
 }
+
+#[test]
+fn a_reaction_in_a_room_is_dropped_even_on_the_agents_own_message_or_with_its_name() {
+    let mut a = agent("did:key:A", std::path::Path::new("."));
+    a.own.insert("mine".into());
+    for (by, text, reply_to) in [
+        (OWNER, "\u{1F44D}", Some("mine")),
+        (PERSON, "@did:key:A \u{1F44D}", Some("mine")),
+        (OWNER, "\u{1F44D}", None),
+    ] {
+        let mut r = rec("reaction-1", by, text, reply_to);
+        r.cleartext
+            .as_mut()
+            .unwrap()
+            .insert("kind".into(), json!("reaction"));
+        assert_eq!(
+            on_record(&r, &reader(&a)),
+            RoomEvent::Dropped(DropReason::Reaction)
+        );
+    }
+    // The same record without the kind is still a reply to the agent.
+    let r = rec("reply-1", OWNER, "\u{1F44D}", Some("mine"));
+    assert!(matches!(
+        on_record(&r, &reader(&a)),
+        RoomEvent::OwnerMention { .. }
+    ));
+}
