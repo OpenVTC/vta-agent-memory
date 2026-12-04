@@ -82,6 +82,9 @@ pub struct Opened {
     pub issued_at: DateTime<Utc>,
     /// The payload's minor version: above [`OWN_MINOR`], unknown members are ignored.
     pub minor: u64,
+    /// The type or the payload is of another major than this receiver reads. Only a verdict is opened so (R6: the
+    /// phone ends the request); every other message of another major is [`Dropped::Version`].
+    pub other_major: bool,
     pub payload: Map<String, Value>,
 }
 
@@ -104,6 +107,22 @@ fn parse_version(v: &str) -> Option<(u64, u64)> {
 /// envelope's rules: shape, type, proof, recipient, version. `issuer` is `None` only for a claim, whose issuer is
 /// not known before it is read: its payload then has to name the issuer as `claimant` (checked by [`Claim::read`]).
 pub async fn open(
+    doc: &Value,
+    base: &str,
+    issuer: Option<&str>,
+    recipient: &str,
+) -> Result<Opened, Dropped> {
+    let o = open_any_major(doc, base, issuer, recipient).await?;
+    if o.other_major {
+        return Err(Dropped::Version(format!(
+            "{base} at another major: this receiver reads major {OWN_MAJOR}"
+        )));
+    }
+    Ok(o)
+}
+
+/// [`open`], except that another major is reported in [`Opened::other_major`] instead of refused.
+async fn open_any_major(
     doc: &Value,
     base: &str,
     issuer: Option<&str>,
@@ -142,6 +161,17 @@ pub async fn open(
             "issued by {doc_issuer:?}, not {expected}"
         )));
     }
+    // The vector's rule: a DataIntegrityProof, eddsa-jcs-2022, proofPurpose assertionMethod, and no other.
+    let proof = doc.get("proof").and_then(Value::as_object);
+    let proof_text = |k: &str| proof.and_then(|p| p.get(k)).and_then(Value::as_str);
+    if proof_text("type") != Some("DataIntegrityProof")
+        || proof_text("cryptosuite") != Some("eddsa-jcs-2022")
+        || proof_text("proofPurpose") != Some("assertionMethod")
+    {
+        return Err(Dropped::Proof(
+            "the proof is not an eddsa-jcs-2022 assertionMethod DataIntegrityProof".to_string(),
+        ));
+    }
     match verify_trust_task_proof_value(doc, &TrustTaskVmResolver::did_key_only()).await {
         Ok(signer) if signer == doc_issuer => {}
         Ok(signer) => {
@@ -160,9 +190,10 @@ pub async fn open(
             "{kind} at version {version:?} is not <major>.<minor>"
         )));
     };
-    if tv.0 != OWN_MAJOR || pv.0 != OWN_MAJOR {
+    let other_major = tv.0 != OWN_MAJOR || pv.0 != OWN_MAJOR;
+    if tv != pv {
         return Err(Dropped::Version(format!(
-            "{kind} at {version}: this receiver reads major {OWN_MAJOR}"
+            "{kind}: payload.version {version} is not the type's version"
         )));
     }
     Ok(Opened {
@@ -170,6 +201,7 @@ pub async fn open(
         issuer: doc_issuer.to_string(),
         issued_at,
         minor: pv.1,
+        other_major,
         payload: payload.clone(),
     })
 }
@@ -622,7 +654,14 @@ pub async fn parse_verdict(
     issuer: &str,
     recipient: &str,
 ) -> Result<(Opened, ReadVerdict), Dropped> {
-    let o = open(doc, VERDICT_BASE, Some(issuer), recipient).await?;
+    let o = open_any_major(doc, VERDICT_BASE, Some(issuer), recipient).await?;
+    if o.other_major {
+        // R6: another major is an unknown verdict, not a dropped message.
+        return Ok((
+            o,
+            ReadVerdict::Unknown("a verdict of another major".to_string()),
+        ));
+    }
     let v = Verdict::read(&o)?;
     Ok((o, v))
 }

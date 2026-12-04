@@ -3,9 +3,6 @@
 
 use sha2::{Digest, Sha256};
 
-/// The longest host shown.
-pub const MAX_NAME_LEN: usize = 40;
-
 /// The first ten characters of the lowercase base32 (RFC 4648, no padding) of the SHA-256 of the DID's UTF-8 text,
 /// in two groups of five joined by a hyphen: `k3f9a-2pq7d`.
 pub fn fingerprint(did: &str) -> String {
@@ -31,15 +28,11 @@ fn host_of(did: &str) -> Option<&str> {
     .filter(|h| !h.is_empty())
 }
 
-/// What a screen shows for `did`: the host (at most [`MAX_NAME_LEN`] characters) or the fingerprint.
+/// What a screen shows for `did`: its full host, or the fingerprint. A long host is returned whole; how a screen
+/// shortens it is the screen's choice, not this module's.
 pub fn name_of(did: &str) -> String {
     match host_of(did) {
-        Some(host) => host
-            .replace("%3A", ":")
-            .replace("%3a", ":")
-            .chars()
-            .take(MAX_NAME_LEN)
-            .collect(),
+        Some(host) => host.replace("%3A", ":").replace("%3a", ":"),
         None => fingerprint(did),
     }
 }
@@ -83,6 +76,20 @@ mod tests {
         assert_eq!(name_of(key), fingerprint(key));
         assert_eq!(name_of("did:web:"), fingerprint("did:web:"));
         let long = format!("did:web:{}.org", "a".repeat(60));
-        assert_eq!(name_of(&long).len(), MAX_NAME_LEN);
+        assert_eq!(name_of(&long), format!("{}.org", "a".repeat(60)));
+    }
+
+    #[test]
+    fn every_case_of_the_shared_vector_is_named_as_it_shows() {
+        let v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/agent-connect/fingerprint.json"
+        ))
+        .unwrap();
+        let cases = v["cases"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        for c in cases {
+            let did = c["did"].as_str().unwrap();
+            assert_eq!(name_of(did), c["shown"].as_str().unwrap(), "{did}");
+        }
     }
 }

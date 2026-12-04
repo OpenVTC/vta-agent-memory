@@ -1028,6 +1028,20 @@ async fn an_unknown_verdict_ends_the_request_with_one_line_and_never_retries_a_n
     let (k_t, k_p) = (key(), key());
     let mut phone = PhoneHalf::new(k_p.clone(), &link(&k_t)).unwrap();
     phone.claim(t0()).await.unwrap();
+    let major = signed(
+        &k_t,
+        "keyring/agent/pair-verdict/2.0",
+        k_p.holder_did(),
+        json!({"version":"2.0","requestId":REQUEST,"result":"waiting"}),
+    )
+    .await;
+    assert!(matches!(
+        phone.receive(&major, t0()).await,
+        Received::CouldNotPair(_)
+    ));
+    let (k_t, k_p) = (key(), key());
+    let mut phone = PhoneHalf::new(k_p.clone(), &link(&k_t)).unwrap();
+    phone.claim(t0()).await.unwrap();
     let ok = signed(
         &k_t,
         "keyring/agent/pair-verdict/1.1",

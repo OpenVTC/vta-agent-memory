@@ -1,7 +1,7 @@
 //! The `_m` registry and the mediator forms (bam-5 R10, R11).
 //!
 //! The registry is a shared vector, `connected-agents/vectors/mediators.json` in Keyring's repository, copied
-//! unchanged to `tests/fixtures/agent-connect/mediators.json`. It maps an id to a host. A test holds the table below
+//! unchanged to `tests/fixtures/agent-connect/mediators.json`. Its `mediators` member maps an id to a host. A test holds the table below
 //! to that file, so adding an id is a change to the file in both repositories and then to this table.
 
 /// The registry, as the vector has it. 1.0 holds one entry: the wallet mailbox.
@@ -104,12 +104,41 @@ mod tests {
             "../../../tests/fixtures/agent-connect/mediators.json"
         ))
         .unwrap();
-        let map = vector.as_object().expect("an id-to-host map");
+        let map = vector["mediators"].as_object().expect("an id-to-host map");
         assert_eq!(map.len(), MEDIATORS.len());
         for (id, host) in MEDIATORS {
             assert_eq!(map[*id], *host);
         }
         assert_eq!(MEDIATORS[0].1, DEFAULT_HOST);
+    }
+
+    #[test]
+    fn every_link_case_of_the_shared_vector_resolves_as_recorded() {
+        let vector: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/agent-connect/mediators.json"
+        ))
+        .unwrap();
+        let links = vector["links"].as_array().unwrap();
+        assert!(!links.is_empty());
+        for case in links {
+            let m = case["_m"].as_str().unwrap();
+            match case["outcome"].as_str().unwrap() {
+                "host" => assert_eq!(
+                    resolve(m).as_deref(),
+                    Ok(case["host"].as_str().unwrap()),
+                    "{m}"
+                ),
+                "unknownId" => assert!(
+                    matches!(resolve(m), Err(MediatorError::UnknownId(_))),
+                    "{m}"
+                ),
+                "malformed" => assert!(
+                    matches!(resolve(m), Err(MediatorError::Malformed(_))),
+                    "{m}"
+                ),
+                other => panic!("an outcome this test does not know: {other}"),
+            }
+        }
     }
 
     #[test]

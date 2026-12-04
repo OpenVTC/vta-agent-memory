@@ -53,3 +53,17 @@ which wordings are reviewed; `tests/connect_others.rs` holds that only a reviewe
 `listed.body` is the record where the room's profile lists `delegation`, and `notListed.body` the plain name record
 where it does not. `tests/connect_profile.rs` holds the plugin's builder to it byte for byte. Keyring's
 `delegationRecord.ts` (`verifyDelegationRecord`) is its reader; the rolling plugin pin carries the file to Keyring.
+
+`pairing.json`, `fingerprint.json` and `mediators.json` are copied unchanged from the same repository
+(`packages/core/src/modules/connected-agents/vectors/`, as of `43b8acaa3` on `feat/agent-connect`, wallet pull request
+#1603), generated there by `scripts/agent-connect/pairing_vectors.py`. SHA-256 of each copy:
+
+- `pairing.json`: `a49ab2ee2afe14e3360d9b498796efc6cf8bdb206be7d3e487a9b910968b533b`
+- `fingerprint.json`: `cd3e1aa84ffe82d6b2524a54cb44d89092965c9c5a0881cde56354e194aae4d8`
+- `mediators.json`: `ad234ab4c9d3eb6e25a56efdf52a82db87f52af092b4d88e84e2bca3638cc7a7`
+
+`pairing.json` holds the three pairing messages (`pair-claim`, `pair-number`, `pair-verdict` at 1.0), signed with test keys
+only, the agent's verdicts for a typed number, and the entry rule for it; `src/connect/pair_protocol/vectors.rs` holds
+the agent's half to every case. `fingerprint.json` is held by a test in `src/connect/pair_protocol/names.rs` and
+`mediators.json` (the `_m` registry and its link cases) by tests in `src/connect/pair_protocol/registry.rs`. An earlier
+copy of `mediators.json` (the registry alone, without the link cases) is replaced by this one.
