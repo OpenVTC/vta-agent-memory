@@ -9,7 +9,9 @@
 //! socket and opens no connection to the VTA or the mediator. `--strict-mcp-config` keeps the plugin's own server
 //! out, and [`TURN_ROLE`] in the turn's environment keeps the plugin's `SessionStart` recall from connecting.
 //!
-//! Only the memory tools are served: no `reply` or `inbox` (the turn's stdout is the reply), no context query.
+//! The server is the same [`MemoryMcp`](crate::server::MemoryMcp) the plugin's own `serve` runs, so it offers the
+//! same tools, `reply` and `inbox` included. A client that connects and leaves before `initialize` (Codex probes
+//! each stdio server once and drops it) is normal and logged at debug.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -156,6 +158,10 @@ pub async fn serve_socket(listener: tokio::net::UnixListener, lazy: Arc<LazyStor
                 Ok(service) => {
                     let _ = service.waiting().await;
                 }
+                // A client that connects and closes before `initialize` (a discovery probe it then drops) is normal.
+                Err(rmcp::service::ServerInitializeError::ConnectionClosed(why)) => {
+                    tracing::debug!(%why, "a turn's memory connection closed before initialize");
+                }
                 Err(e) => tracing::warn!(error = %e, "a turn's memory session did not start"),
             }
         });
@@ -253,5 +259,64 @@ mod tests {
             std::fs::metadata(&p).unwrap().permissions().mode() & 0o077,
             0
         );
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Captured {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+        type Writer = Captured;
+        fn make_writer(&'a self) -> Captured {
+            self.clone()
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_probe_that_closes_before_initialize_is_not_a_warning() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let log = Captured::default();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_ansi(false)
+                .with_writer(log.clone())
+                .finish(),
+        );
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("m.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let lazy = Arc::new(LazyStore::new("/nonexistent/config.toml"));
+        let task = tokio::spawn(serve_socket(listener, lazy));
+
+        // The probe: connect, send nothing, close.
+        drop(tokio::net::UnixStream::connect(&sock).await.unwrap());
+
+        // A later session still initializes.
+        let mut c = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#;
+        c.write_all(format!("{init}\n").as_bytes()).await.unwrap();
+        let mut line = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            tokio::io::BufReader::new(&mut c).read_line(&mut line),
+        )
+        .await
+        .expect("the later session answers")
+        .unwrap();
+        assert!(line.contains("\"result\""), "unexpected reply: {line}");
+
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        task.abort();
+        let out = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(!out.contains("WARN"), "a warning was logged: {out}");
     }
 }
