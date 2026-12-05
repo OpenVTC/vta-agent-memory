@@ -301,6 +301,11 @@ of their text.
 
 - **With the channel** (an interactive session), messages arrive as channel events. Answer with the `reply` tool: it
   sends to the user's Keyring and nowhere else.
+- **Suggesting a note for the person's profile.** When the person says something they might want on their profile,
+  you may call `suggest_note(text, memoryKey?)`. It only suggests: the text goes to their Keyring app, and nothing is
+  saved or shared until they choose Share on their phone. Never say it was shared or saved; say you suggested it.
+  `text` is plain text, at most 2000 characters; `memoryKey` is optional. If the tool says it could not send, tell
+  the person so and do not try another route. It never writes to the person's profile or to the VTA.
 - **Without it** (a background session, where no channel registers), arm a Monitor on:
 
   ```

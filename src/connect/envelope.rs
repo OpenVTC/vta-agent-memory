@@ -43,6 +43,8 @@ pub mod types {
     pub const VDC_GRANT: &str = "keyring/agent/vdc-grant/1.0";
     pub const VDC_ACCEPTANCE: &str = "keyring/agent/vdc-acceptance/1.0";
     pub const HEARTBEAT: &str = "keyring/agent/heartbeat/1.0";
+    /// The agent's suggestion of a note for the person's profile. Sent only; Keyring reads it.
+    pub const SUGGEST_NOTE: &str = "keyring/agent/suggest-note/1.0";
 }
 
 /// The payload members a receiver needs of each type, by the type's name without its version: the same table as
@@ -416,6 +418,59 @@ pub async fn chat_reply(
     );
     let id = new_envelope_id()?;
     let doc = sign(key, types::CHAT, &id, chat_did, now, payload).await?;
+    Ok((id, doc))
+}
+
+/// The longest suggestion, in characters (after trimming).
+pub const MAX_SUGGESTION_CHARS: usize = 2000;
+/// The longest memory key a suggestion may name, in characters.
+pub const MAX_SUGGESTION_KEY_CHARS: usize = 200;
+
+/// A suggestion's text and memory key as they will be sent: both trimmed, the key left out when blank. A refusal is
+/// in words the model can pass on.
+pub fn check_suggestion(
+    text: &str,
+    memory_key: Option<&str>,
+) -> Result<(String, Option<String>), String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("The suggestion is empty. Give the note as text.".to_string());
+    }
+    let chars = text.chars().count();
+    if chars > MAX_SUGGESTION_CHARS {
+        return Err(format!(
+            "The suggestion is {chars} characters; the most is {MAX_SUGGESTION_CHARS}. Shorten it and try again."
+        ));
+    }
+    let key = memory_key.map(str::trim).filter(|k| !k.is_empty());
+    if let Some(k) = key
+        && k.chars().count() > MAX_SUGGESTION_KEY_CHARS
+    {
+        return Err(format!(
+            "The memory key is longer than {MAX_SUGGESTION_KEY_CHARS} characters."
+        ));
+    }
+    Ok((text.to_string(), key.map(str::to_string)))
+}
+
+/// The agent's suggestion to its owner: a `keyring/agent/suggest-note/1.0` envelope with payload
+/// `{ version, text, memoryKey? }`, signed by the agent's `key` to Keyring's chat identity `chat_did`, as the
+/// heartbeat is (DIDComm message type = the envelope type). Nothing is saved by sending it. `text` and `memory_key`
+/// are used as given: run them through [`check_suggestion`] first.
+pub async fn suggest_note(
+    key: &HolderKey,
+    chat_did: &str,
+    text: &str,
+    memory_key: Option<&str>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<(String, Value)> {
+    let mut payload = Map::new();
+    payload.insert("text".into(), json!(text));
+    if let Some(k) = memory_key {
+        payload.insert("memoryKey".into(), json!(k));
+    }
+    let id = new_envelope_id()?;
+    let doc = sign(key, types::SUGGEST_NOTE, &id, chat_did, now, payload).await?;
     Ok((id, doc))
 }
 

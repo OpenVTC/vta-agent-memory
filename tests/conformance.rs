@@ -705,7 +705,7 @@ fn serve_with_no_channel_pushes_nothing_and_the_inbox_poll_gets_the_owners_messa
     assert!(instructions.contains("`inbox` tool"), "{instructions}");
     assert!(!instructions.contains("channel"), "{instructions}");
     let tools = by_id(2)["result"]["tools"].as_array().unwrap().clone();
-    for name in ["reply", "inbox", "memory_recall"] {
+    for name in ["reply", "inbox", "suggest_note", "memory_recall"] {
         assert!(tools.iter().any(|t| t["name"] == name), "{name} is listed");
     }
     assert!(
