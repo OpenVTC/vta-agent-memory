@@ -211,6 +211,61 @@ pub struct RoomRead {
     pub refused: Vec<Refused>,
 }
 
+/// The rooms a paired agent was offered, read another way than as a member.
+///
+/// A member reads a room through its own VTA (`rooms/keys/browse`, `rooms/keys/read`), which needs `roomOpen`. A
+/// connected agent holds `room-present` only (plan §3.6), so for a room Keyring offered it the records come from the
+/// room's host instead, with a `read` leaf ([`crate::connect::room_read::FromHosts`], D53). `None` from either method:
+/// not an offered room, read as a member.
+pub trait OfferedRooms {
+    /// The host's `rooms/records/get/0.3` answers for an offered room's live records, newest first, at most
+    /// [`MAX_ROOM_RECORDS`].
+    fn read(
+        &self,
+        room_id: &str,
+    ) -> impl std::future::Future<Output = Option<anyhow::Result<Vec<Value>>>>;
+    /// One offered room's record by key; `Some(Ok(None))` when the host has none.
+    fn get(
+        &self,
+        room_id: &str,
+        key: &str,
+    ) -> impl std::future::Future<Output = Option<anyhow::Result<Option<Value>>>>;
+}
+
+/// No offered rooms: every room is read as a member (an agent set up by `init` or `setup`, the CLI).
+pub struct NoOffered;
+
+impl OfferedRooms for NoOffered {
+    async fn read(&self, _room_id: &str) -> Option<anyhow::Result<Vec<Value>>> {
+        None
+    }
+    async fn get(&self, _room_id: &str, _key: &str) -> Option<anyhow::Result<Option<Value>>> {
+        None
+    }
+}
+
+/// An offered room's host answers, checked as an open room's records are ([`check`]: host-reported authorship, a
+/// retracted or lapsed record left out).
+pub async fn read_offered(
+    source: &RoomSource,
+    answers: Vec<Value>,
+    resolver: &(dyn PurposeVmResolver + '_),
+) -> RoomRead {
+    let mut read = RoomRead::default();
+    for answer in answers {
+        let key = answer["key"].as_str().unwrap_or("?").to_string();
+        match check(source, &answer, None, resolver).await {
+            Ok(Some(record)) => read.records.push(record),
+            Ok(None) => {}
+            Err(reason) => read.refused.push(Refused {
+                key: format!("room {} / {key}", source.room_id),
+                reason,
+            }),
+        }
+    }
+    read
+}
+
 /// Read every record of `source` that can be recalled, checking each.
 ///
 /// `Err` only when the room could not be read at all (not a member, host
@@ -632,6 +687,19 @@ pub async fn recall(
     limit: usize,
     resolver: &(dyn PurposeVmResolver + '_),
 ) -> anyhow::Result<Recalled> {
+    recall_with(store, sources, query, kind, limit, resolver, &NoOffered).await
+}
+
+/// [`recall`], reading the rooms `offered` holds from their hosts ([`OfferedRooms`]) and every other room as a member.
+pub async fn recall_with(
+    store: &crate::store::Store,
+    sources: &Sources,
+    query: &str,
+    kind: Option<crate::record::MemoryType>,
+    limit: usize,
+    resolver: &(dyn PurposeVmResolver + '_),
+    offered: &impl OfferedRooms,
+) -> anyhow::Result<Recalled> {
     let mut out = Recalled::default();
     let mut found = Vec::new();
     if sources.personal {
@@ -649,7 +717,12 @@ pub async fn recall(
     if kind.is_none() {
         let terms = crate::record::query_terms(query);
         for source in &sources.rooms {
-            match read_room(store.client(), source, resolver).await {
+            let read = match offered.read(&source.room_id).await {
+                Some(Ok(answers)) => Ok(read_offered(source, answers, resolver).await),
+                Some(Err(e)) => Err(e),
+                None => read_room(store.client(), source, resolver).await,
+            };
+            match read {
                 Ok(read) => {
                     out.refused.extend(read.refused);
                     for record in read.records {
@@ -692,6 +765,31 @@ pub async fn get(
     key: &str,
     resolver: &(dyn PurposeVmResolver + '_),
 ) -> anyhow::Result<Option<RoomRecord>> {
+    get_with(client, source, key, resolver, &NoOffered).await
+}
+
+/// [`get`], reading a room `offered` holds from its host ([`OfferedRooms`]).
+pub async fn get_with(
+    client: &VtaClient,
+    source: &RoomSource,
+    key: &str,
+    resolver: &(dyn PurposeVmResolver + '_),
+    offered: &impl OfferedRooms,
+) -> anyhow::Result<Option<RoomRecord>> {
+    let refused = |why: String| {
+        anyhow::anyhow!(
+            "`{key}` in room `{}` is refused: {why}. It is not returned",
+            source.room_id
+        )
+    };
+    if let Some(found) = offered.get(&source.room_id, key).await {
+        let Some(answer) = found? else {
+            return Ok(None);
+        };
+        return check(source, &answer, None, resolver)
+            .await
+            .map_err(refused);
+    }
     let answer = client
         .room_read_batch(
             &source.room_id,

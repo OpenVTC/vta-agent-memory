@@ -25,10 +25,11 @@ use crate::lazy::LazyStore;
 use crate::lifecycle::{Status, normalise_date};
 use crate::provenance::{Basis, Evidence};
 use crate::record::{MemoryKey, MemoryRecord, MemoryType};
-use crate::rooms::{RoomSource, Sources, resolver_for as room_resolver};
+use crate::rooms::{OfferedRooms, RoomSource, Sources, resolver_for as room_resolver};
 use crate::slots::{SlotNames, Slots};
 use crate::store::SaveOutcome;
 use crate::store::Store;
+use vta_sdk::trust_task_sign::HolderKey;
 
 /// `memory_list` page size when the caller does not ask for one.
 const LIST_DEFAULT_LIMIT: usize = 50;
@@ -299,6 +300,81 @@ pub struct MemoryMcp {
     /// Whether a paired agent's events are pushed as channel events (the Claude Code front-end), or only listed by
     /// `inbox` for a host that polls it (any other MCP host, plan §3.18).
     channel: bool,
+}
+
+/// How recall reaches a paired agent's offered rooms ([`crate::rooms::OfferedRooms`]): from their hosts, or, when what
+/// that needs is missing, each offered room reported as not read (never read as a member, which an agent's
+/// `room-present` cannot do). Any other room, and every room of an unpaired agent, is read as a member.
+enum Offered<'a> {
+    Member,
+    FromHosts(
+        crate::connect::room_read::FromHosts<
+            'a,
+            vta_sdk::client::VtaClient,
+            crate::connect::room_write::NetworkHost,
+        >,
+    ),
+    Unreadable {
+        config_path: &'a std::path::Path,
+        why: String,
+    },
+}
+
+impl<'a> Offered<'a> {
+    fn for_call(
+        side: Option<&'a ConnectSide>,
+        vta: &'a vta_sdk::client::VtaClient,
+        parts: Option<
+            &'a Result<(crate::connect::room_write::NetworkHost, HolderKey, String), String>,
+        >,
+    ) -> Self {
+        match (side, parts) {
+            (Some(side), Some(Ok((host, key_a, agent_did)))) => {
+                Self::FromHosts(crate::connect::room_read::FromHosts {
+                    config_path: &side.config_path,
+                    vta,
+                    host,
+                    key_a,
+                    agent_did,
+                })
+            }
+            (Some(side), Some(Err(why))) => Self::Unreadable {
+                config_path: &side.config_path,
+                why: why.clone(),
+            },
+            _ => Self::Member,
+        }
+    }
+
+    fn unreadable(config_path: &std::path::Path, room_id: &str) -> bool {
+        crate::connect::room_offer::current(config_path)
+            .iter()
+            .any(|r| r.room_id == room_id)
+    }
+}
+
+impl OfferedRooms for Offered<'_> {
+    async fn read(&self, room_id: &str) -> Option<anyhow::Result<Vec<serde_json::Value>>> {
+        match self {
+            Self::Member => None,
+            Self::FromHosts(f) => f.read(room_id).await,
+            Self::Unreadable { config_path, why } => Self::unreadable(config_path, room_id)
+                .then(|| Err(anyhow::anyhow!("the room's host was not read: {why}"))),
+        }
+    }
+
+    async fn get(
+        &self,
+        room_id: &str,
+        key: &str,
+    ) -> Option<anyhow::Result<Option<serde_json::Value>>> {
+        match self {
+            Self::Member => None,
+            Self::FromHosts(f) => f.get(room_id, key).await,
+            Self::Unreadable { config_path, why } => Self::unreadable(config_path, room_id)
+                .then(|| Err(anyhow::anyhow!("the room's host was not read: {why}"))),
+        }
+    }
 }
 
 /// What a paired agent's server shares with the owner of its mediator session.
@@ -633,6 +709,42 @@ impl MemoryMcp {
         }
     }
 
+    /// What reading the offered rooms from their hosts needs (D53): a host port, and `K_a`'s key and DID from the
+    /// session store, read on each call so a key the VTA rotated is used at once. `None` for an agent that is not
+    /// paired or was offered no room; `Some(Err)` when one of them is missing, which each offered room reports.
+    async fn offered_room_parts(
+        &self,
+    ) -> Option<Result<(crate::connect::room_write::NetworkHost, HolderKey, String), String>> {
+        let side = self.connect.as_ref()?;
+        if crate::connect::room_offer::current(&side.config_path).is_empty() {
+            return None;
+        }
+        Some(
+            async {
+                let cfg = self.lazy.config().await.map_err(|e| format!("{e:#}"))?;
+                let session = vta_sdk::session::SessionStore::new(
+                    &cfg.identity.service_name,
+                    cfg.identity.sessions_dir.clone(),
+                )
+                .loaded_session(&cfg.identity.session_key)
+                .ok_or_else(|| {
+                    format!(
+                        "no session `{}` in the session store",
+                        cfg.identity.session_key
+                    )
+                })?;
+                let key =
+                    HolderKey::from_did_key(&session.client_did, &session.private_key_multibase)
+                        .map_err(|e| format!("this agent's key cannot sign: {e}"))?;
+                let host = crate::connect::room_write::NetworkHost::new()
+                    .await
+                    .map_err(|e| format!("the room host port did not start: {e}"))?;
+                Ok::<_, String>((host, key, session.client_did))
+            }
+            .await,
+        )
+    }
+
     async fn recall_limit(&self) -> usize {
         self.lazy
             .config()
@@ -795,9 +907,13 @@ impl MemoryMcp {
             .map_err(|e| McpError::invalid_params(e, None))?;
         let store = self.store().await?;
         let resolver = room_resolver(&sources).await;
-        let recall = crate::rooms::recall(&store, &sources, &query, kind, limit, &resolver)
-            .await
-            .map_err(to_mcp)?;
+        // A paired agent's offered rooms are read from their hosts (D53): it holds `room-present`, never `room-open`.
+        let parts = self.offered_room_parts().await;
+        let offered = Offered::for_call(self.connect.as_deref(), store.client(), parts.as_ref());
+        let recall =
+            crate::rooms::recall_with(&store, &sources, &query, kind, limit, &resolver, &offered)
+                .await
+                .map_err(to_mcp)?;
         let slots = self.slots_of(&store).await;
         let items: Vec<_> = recall
             .found
@@ -860,7 +976,10 @@ impl MemoryMcp {
                 rooms: vec![source.clone()],
             })
             .await;
-            return match crate::rooms::get(store.client(), source, &p.key, &resolver)
+            let parts = self.offered_room_parts().await;
+            let offered =
+                Offered::for_call(self.connect.as_deref(), store.client(), parts.as_ref());
+            return match crate::rooms::get_with(store.client(), source, &p.key, &resolver, &offered)
                 .await
                 .map_err(to_mcp)?
             {
