@@ -5497,9 +5497,9 @@ dependencies = [
 
 [[package]]
 name = "vta-sdk"
-version = "0.94.0"
+version = "0.95.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "319afdccf424c7683899d2b2025180568c51fe8775e8d8b7d553d3e12f4e0460"
+checksum = "ecc4e68f4eba8b693fadf0339ce27562d95adcc91829ffc67fb885519461c538"
 dependencies = [
  "affinidi-crypto",
  "affinidi-data-integrity",
@@ -5566,9 +5566,9 @@ dependencies = [
 
 [[package]]
 name = "vti-common"
-version = "0.70.0"
+version = "0.71.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b9393a88dd15dc00ad8a2e41300c4cff9aa318b339236699a9aa07ad56cc6bf"
+checksum = "98f596af410857a7dcba06a7330236e32b6e17206c1280040a02fe40aaf558f4"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
  "affinidi-messaging-core",
@@ -5610,9 +5610,9 @@ dependencies = [
 
 [[package]]
 name = "vti-secrets"
-version = "0.43.0"
+version = "0.44.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "226f6e0a7cba590744386ee5a4ab4dd977bfc11dbb7bfcc7d779729837d63bba"
+checksum = "0000d83af709843695e731554451fe474f1c207e4e457a4b5a3960ead116930f"
 dependencies = [
  "aes-gcm",
  "argon2 0.6.0",
@@ -5632,9 +5632,9 @@ dependencies = [
 
 [[package]]
 name = "vti-specs"
-version = "0.17.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea9b2c93c9bd5f7d2a0c655870568b031af888f5ccbbb01fb633bcd1c3ce4716"
+checksum = "f841b0deddf1d44fd8009926b910754ee6bd698e2dc044ecd01289aafbc4de9e"
 dependencies = [
  "trust-tasks-rs",
  "vti-specs-core",
@@ -5676,9 +5676,9 @@ dependencies = [
 
 [[package]]
 name = "vti-specs-vtc"
-version = "0.8.1"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fa7be798f65c1cc2c2f4ec9eef16a0cb434b843b515b1be2064ae11160920407"
+checksum = "5c210b948b2668bbcf3809245d439303a4462c3087209c0c81cb85aa04d8b67c"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
