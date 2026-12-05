@@ -1756,6 +1756,44 @@ mod tests {
         (mcp, contexts)
     }
 
+    /// A memory granted after pairing (`crate::bound`): recall does not reach it while the agent is bound to the memory
+    /// it paired with, and does once the same connection is rebound to both.
+    #[tokio::test]
+    async fn recall_reaches_a_later_memory_once_the_store_is_rebound_to_it() {
+        let signer = crate::authorship::test_signer(crate::authorship::AuthorKind::Agent);
+        let contexts = Arc::new(Contexts::default());
+        let r = memory(MemoryType::Project, "beta deploys", "on fridays", vec![]);
+        let key = MemoryKey::new(r.kind, &r.name).unwrap();
+        let value = signer.sign(&r, "beta", &key).await.unwrap();
+        contexts
+            .entries
+            .lock()
+            .unwrap()
+            .insert(("beta".into(), key.to_string()), (value, 1));
+        let paired = Store::new(VtaClient::loopback(contexts.clone()), "alpha")
+            .with_signer(signer)
+            .with_bound(vec!["alpha".into()]);
+        let rebound = paired.rebound(vec!["alpha".into(), "beta".into()]);
+        let recall = |store: Store| async move {
+            let mcp = MemoryMcp::new(Arc::new(LazyStore::connected(store)));
+            unfence(
+                &mcp.memory_recall(Parameters(RecallParams {
+                    query: Some("deploys".into()),
+                    kind: None,
+                    limit: None,
+                    sources: None,
+                }))
+                .await
+                .unwrap(),
+            )
+        };
+        let before = recall(paired).await;
+        assert_eq!(before["count"], 0, "only alpha is read: {before}");
+        let after = recall(rebound).await;
+        assert_eq!(after["count"], 1, "{after}");
+        assert_eq!(after["memories"][0]["source"]["contextId"], "beta");
+    }
+
     #[tokio::test]
     async fn the_tools_span_every_bound_memory_and_save_into_the_one_named() {
         let (mcp, contexts) = bound_server().await;

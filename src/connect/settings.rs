@@ -42,6 +42,12 @@ pub struct Settings {
     /// plugin checks that where it picks the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_memory: Option<String>,
+    /// The agent's memories as the owner's phone names them (Keyring's `memories`). The entry also reaches a room's
+    /// persona contexts, and the VTA does not say which of its contexts are memories, so a memory granted after
+    /// pairing is read only when it is named here as well as granted ([`crate::bound`]). Absent: the phone has not
+    /// said, and no memory is added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memories: Option<Vec<String>>,
 }
 
 impl Default for Settings {
@@ -51,6 +57,7 @@ impl Default for Settings {
             locale: "en".into(),
             handle: None,
             default_memory: None,
+            memories: None,
         }
     }
 }
@@ -96,6 +103,23 @@ impl Settings {
                 .map(str::trim)
                 .filter(|m| !m.is_empty())
                 .map(str::to_string),
+            // The whole list each time, as for the rest: absent or not a list reads as "not said". Entries that are
+            // not strings, or are blank, are left out; the rest are trimmed, sorted and taken once.
+            memories: payload
+                .get("memories")
+                .and_then(Value::as_array)
+                .map(|list| {
+                    let mut ids: Vec<String> = list
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|m| !m.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    ids.sort();
+                    ids.dedup();
+                    ids
+                }),
         }
     }
 }
@@ -156,6 +180,40 @@ mod tests {
         // A file written before the member existed still loads.
         std::fs::write(&path, r#"{"answersOthers":true,"locale":"fr"}"#).unwrap();
         assert_eq!(Settings::load(&path).default_memory, None);
+    }
+
+    #[test]
+    fn memories_are_the_whole_list_each_time_and_absent_means_not_said() {
+        let doc = |v: Value| v.as_object().unwrap().clone();
+        let s = Settings::default().applied(&doc(json!({
+            "answersOthers": false,
+            "memories": [" ctx-b ", "ctx-a", "ctx-b", "", 7, null],
+        })));
+        assert_eq!(
+            s.memories,
+            Some(vec!["ctx-a".to_string(), "ctx-b".to_string()])
+        );
+        // A later settings without the list does not keep the old one: the phone has not said.
+        assert_eq!(
+            s.applied(&doc(json!({ "answersOthers": false }))).memories,
+            None
+        );
+        assert_eq!(
+            s.applied(&doc(json!({ "answersOthers": false, "memories": "ctx-a" })))
+                .memories,
+            None
+        );
+        // An empty list is said: no memories.
+        assert_eq!(
+            s.applied(&doc(json!({ "answersOthers": false, "memories": [] })))
+                .memories,
+            Some(Vec::new())
+        );
+        // Kept across a save and load.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connect-settings.json");
+        s.save(&path).unwrap();
+        assert_eq!(Settings::load(&path), s);
     }
 
     #[test]

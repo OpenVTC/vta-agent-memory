@@ -162,6 +162,24 @@ impl Store {
         self
     }
 
+    /// The bound set this store reads ([`with_bound`](Self::with_bound)); empty for a store bound to `context_id`
+    /// alone.
+    pub fn bound(&self) -> &[String] {
+        &self.bound
+    }
+
+    /// The same client, signer, purpose and `context_id`, bound to `bound` instead: for a grant that changed while
+    /// connected ([`crate::bound`]). Nothing is reconnected.
+    pub fn rebound(&self, bound: Vec<String>) -> Store {
+        Store {
+            client: self.client.clone(),
+            context_id: self.context_id.clone(),
+            purpose: self.purpose.clone(),
+            signer: self.signer.clone(),
+            bound,
+        }
+    }
+
     /// The memories reads span: `context_id` first, then the rest of the bound
     /// set in its order.
     pub fn memories(&self) -> Vec<&str> {

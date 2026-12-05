@@ -544,10 +544,14 @@ async fn main() -> anyhow::Result<()> {
 /// An operator-login config is refused before connecting unless the
 /// environment opts in (see `Identity::ensure_permitted`).
 async fn open(config_path: &std::path::Path) -> anyhow::Result<(Config, Store)> {
-    let cfg = Config::load(config_path)?;
+    let mut cfg = Config::load(config_path)?;
     cfg.identity
         .ensure_permitted(operator_login_allowed_by_env())?;
     let client = cfg.connect_without_mailbox().await?;
+    // A paired agent reads the memories its entry reaches now, not only those of the day it paired.
+    if let Some(next) = vta_agent_memory::bound::refresh(&client, config_path).await {
+        cfg.bound_contexts = next;
+    }
     // After connecting, which is what rotates a freshly enrolled key.
     let signer = match cfg.signer() {
         Ok(s) => s,

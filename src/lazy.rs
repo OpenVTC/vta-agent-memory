@@ -44,6 +44,8 @@ pub struct LazyStore {
     allow_operator_login: bool,
     /// Whether the connect keeps the mediator inbox rather than flushing it ([`LazyStore::keep_inbox`]).
     keep_inbox: std::sync::atomic::AtomicBool,
+    /// When a paired agent asks the VTA again which memories its entry reaches ([`crate::bound`]).
+    bound_due: crate::bound::Due,
 }
 
 impl LazyStore {
@@ -56,6 +58,7 @@ impl LazyStore {
             store: tokio::sync::RwLock::new(None),
             allow_operator_login: crate::config::operator_login_allowed_by_env(),
             keep_inbox: std::sync::atomic::AtomicBool::new(false),
+            bound_due: crate::bound::Due::new(),
         }
     }
 
@@ -78,6 +81,7 @@ impl LazyStore {
             store: tokio::sync::RwLock::new(Some(std::sync::Arc::new(store))),
             allow_operator_login: false,
             keep_inbox: std::sync::atomic::AtomicBool::new(false),
+            bound_due: crate::bound::Due::new(),
         }
     }
 
@@ -129,8 +133,9 @@ impl LazyStore {
     /// Errors are **not** cached: `get_or_try_init` only stores a success, so a
     /// transient failure is retried on the next call.
     pub async fn store(&self) -> anyhow::Result<std::sync::Arc<Store>> {
-        if let Some(store) = self.store.read().await.as_ref() {
-            return Ok(store.clone());
+        let held = self.store.read().await.as_ref().cloned();
+        if let Some(store) = held {
+            return Ok(self.rebound_if_due(store).await);
         }
         let mut slot = self.store.write().await;
         // Another caller may have connected while this one waited for the lock.
@@ -142,6 +147,14 @@ impl LazyStore {
             let context_id = cfg.context_id.clone();
             let bound = cfg.bound_contexts.clone();
             let purpose = cfg.purpose();
+            // A paired agent asks the VTA what its entry reaches now as part of connecting ([`crate::bound`]); that
+            // counts as asked for the next minute.
+            let ask_bound = !bound.is_empty()
+                && self.bound_due.take(
+                    &crate::bound::watched(&self.config_path),
+                    std::time::Instant::now(),
+                );
+            let config_path = self.config_path.clone();
             // The chat-owning session keeps the agent's mailbox through its own connect; every other session (a
             // standby `serve`, the room and turn sessions, a tool run with no pairing) reaches the VTA without
             // touching it.
@@ -160,7 +173,7 @@ impl LazyStore {
             // shares one across an rmcp handler). `block_on` from the
             // blocking pool is supported — what is forbidden is blocking
             // inside an async task, which this deliberately is not.
-            let (client, signer) = tokio::task::spawn_blocking(move || {
+            let (client, signer, rebound) = tokio::task::spawn_blocking(move || {
                 let client = tokio::runtime::Handle::current().block_on(async {
                     if keep_inbox {
                         cfg.to_agent_connect_keeping_inbox().connect().await
@@ -168,12 +181,18 @@ impl LazyStore {
                         cfg.connect_without_mailbox().await
                     }
                 })?;
+                let rebound = if ask_bound {
+                    tokio::runtime::Handle::current()
+                        .block_on(crate::bound::refresh(&client, &config_path))
+                } else {
+                    None
+                };
                 // After connecting: the first connect of a freshly enrolled
                 // identity rotates its key, and records are signed with the
                 // one that survives. A session store read, so it belongs on
                 // this blocking thread too.
                 match cfg.signer() {
-                    Ok(signer) => Ok((client, signer)),
+                    Ok(signer) => Ok((client, signer, rebound)),
                     Err(e) => {
                         tokio::runtime::Handle::current().block_on(client.shutdown());
                         Err(e)
@@ -182,6 +201,11 @@ impl LazyStore {
             })
             .await
             .map_err(|e| anyhow::anyhow!("the VTA connection task failed: {e}"))??;
+            // The config on disk now holds the new bound set: read it again rather than keep the old one.
+            if rebound.is_some() {
+                *self.config.write().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+            let bound = rebound.unwrap_or(bound);
 
             std::sync::Arc::new(
                 Store::new(client, context_id)
@@ -192,6 +216,33 @@ impl LazyStore {
         };
         *slot = Some(connected.clone());
         Ok(connected)
+    }
+
+    /// `store` as it is, or, when a paired agent is due to ask again ([`crate::bound::Due`]) and its entry now reaches
+    /// other memories, the same connection bound to them. The new store replaces `store` in the slot unless a
+    /// reconnect replaced it meanwhile (that one read the config afresh). The VTA not answering keeps `store`.
+    async fn rebound_if_due(&self, store: std::sync::Arc<Store>) -> std::sync::Arc<Store> {
+        if store.bound().is_empty()
+            || !self.bound_due.take(
+                &crate::bound::watched(&self.config_path),
+                std::time::Instant::now(),
+            )
+        {
+            return store;
+        }
+        let Some(next) = crate::bound::refresh(store.client(), &self.config_path).await else {
+            return store;
+        };
+        *self.config.write().unwrap_or_else(|e| e.into_inner()) = None;
+        let rebound = std::sync::Arc::new(store.rebound(next));
+        let mut slot = self.store.write().await;
+        if slot
+            .as_ref()
+            .is_some_and(|s| std::sync::Arc::ptr_eq(s, &store))
+        {
+            *slot = Some(rebound.clone());
+        }
+        rebound
     }
 
     /// Whether a connection has actually been established and is held now. A connect under way holds the slot's write

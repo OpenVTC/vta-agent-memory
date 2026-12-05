@@ -1413,6 +1413,7 @@ fn a_re_pair_resets_the_connect_settings_and_a_first_pair_leaves_none() {
         locale: "fr".into(),
         handle: Some("old-agent".into()),
         default_memory: None,
+        memories: None,
     }
     .save(&settings_path)
     .unwrap();

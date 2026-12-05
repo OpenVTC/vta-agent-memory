@@ -11,6 +11,7 @@
 //! design decisions live. [`store`] is the only module that talks to a VTA.
 
 pub mod authorship;
+pub mod bound;
 pub mod bundle;
 pub mod channel;
 pub mod cli_inbox;
