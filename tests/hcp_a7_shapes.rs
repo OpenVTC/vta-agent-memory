@@ -341,11 +341,15 @@ async fn a_domain_operator_reaches_a_configured_client_operator_under_it() {
 #[tokio::test]
 async fn an_unregistered_client_gets_only_directives_naming_no_operators() {
     let clock = vta_agent_memory::hcp::clock::ManualClock::at(hcp_v1::start());
-    let (vta, _end) = vta_a9::FakeVta::start(clock);
+    let (vta, _end) = vta_a9::FakeVta::start(clock.clone());
+    // Distinct createdAt values: the answer is oldest first, and equal times would fall back to the random id.
+    let tick = || clock.advance(Duration::from_secs(1));
     vta.set_directive(share("for everyone", None, None))
         .unwrap();
+    tick();
     vta.set_directive(share("for one operator", None, Some(&["did:key:z6Mkone"])))
         .unwrap();
+    tick();
     vta.set_directive(share("for a domain", None, Some(&["example.com"])))
         .unwrap();
     let texts = |ds: Vec<Value>| -> Vec<String> {
