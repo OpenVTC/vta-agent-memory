@@ -270,6 +270,14 @@ impl Config {
         }
     }
 
+    /// [`to_agent_connect`](Self::to_agent_connect) for a long-running session that owns the agent's chat (`serve`
+    /// with a pairing, the headless daemon): the DIDComm connect keeps the mediator inbox instead of flushing it, so
+    /// what was queued while the agent was away (the owner's introduction, a grant, a chat, a room offer) arrives
+    /// through the live stream. Without this, the SDK's connect deletes every queued message before the stream opens.
+    pub fn to_agent_connect_keeping_inbox(&self) -> vta_sdk::agent_connect::AgentConnect {
+        self.to_agent_connect().keep_inbox()
+    }
+
     /// The key this identity signs the memory records it saves with: the
     /// session's own `did:key` and private key, read from the session store.
     ///
@@ -404,6 +412,19 @@ mod tests {
         cfg.save(&path).unwrap();
         let err = Config::load(&path).unwrap_err();
         assert!(err.to_string().contains("upgrade the binary"), "{err}");
+    }
+
+    #[test]
+    fn only_the_chat_owning_connect_keeps_the_inbox() {
+        let cfg = agent_config();
+        assert!(cfg.to_agent_connect().connect_options.flush_inbox);
+        let keeping = cfg.to_agent_connect_keeping_inbox();
+        assert!(!keeping.connect_options.flush_inbox);
+        // Nothing else about the connect changes.
+        assert_eq!(
+            keeping.mode().unwrap(),
+            cfg.to_agent_connect().mode().unwrap()
+        );
     }
 
     #[test]

@@ -1140,15 +1140,6 @@ pub trait SessionSource {
     /// Wait `wait` before the next connect.
     fn sleep(&mut self, wait: std::time::Duration) -> impl std::future::Future<Output = ()>;
     fn now(&self) -> std::time::Instant;
-    /// Before each connect: read what is queued for the agent and hand it to `inbound` without deleting it, because the
-    /// SDK's connect deletes the whole inbox ([`super::prefetch`]). Best effort, bounded, and it never fails: nothing by
-    /// default (the tests' fakes).
-    fn keep_queued(
-        &mut self,
-        _inbound: &mut impl InboundSink,
-    ) -> impl std::future::Future<Output = ()> {
-        std::future::ready(())
-    }
 }
 
 /// `serve`'s owner loop: connect, run the owner until the session ends, then reset (a session that ran, never a failed
@@ -1174,9 +1165,6 @@ pub async fn run_reconnecting<S: SessionSource>(
         if stop() {
             return;
         }
-        // Every connect flushes the agent's mediator inbox (start, a rebuild after a drop, a new pairing): keep what is
-        // queued first. Before `started`, so the time it takes does not count as a session that held.
-        source.keep_queued(inbound).await;
         let started = source.now();
         let why = match source.connect().await {
             Ok((port, mediator_did)) => {

@@ -1,43 +1,51 @@
 # Keeping what is queued for the agent across a connect
 
-`serve` connects the agent's own mediator session (`vta-sdk`'s `DIDCommSession`). Every such connect first lists the
-agent DID's mediator inbox and **deletes all of it** (`finish_connect`, "Flush stale messages from the inbox"), before
-the websocket is enabled, so the live stream never carries those messages. For a CLI that connects per command that is
-tidy; for the long-lived owner session it is the agent's own mail: the owner's introduction, the VDC grant, settings,
-room offers and chats sent while `serve` was not connected. It happens at every connect: `serve` start, each rebuild of
-a session that dropped, and the reopen after a pairing changed on disk.
+`vta-sdk`'s `DIDCommSession` connect used to list the connecting DID's mediator inbox and **delete all of it** before
+the websocket was enabled, so the live stream never carried those messages. For a CLI that connects per command that is
+tidy; for the agent's long-lived owner session it is its own mail: the owner's introduction, the VDC grant, settings,
+room offers and chats sent while `serve` was not connected. It happened at every connect: `serve` start, each rebuild
+of a session that dropped, and the reopen after a pairing changed on disk.
 
 ## What the plugin does
 
-Immediately before each connect, `run_reconnecting` calls `SessionSource::keep_queued`. The real one
-(`connect::prefetch`) signs in on the mediator over REST as the agent's DID (no websocket, so it does not take the
-mediator's one-socket-per-DID slot), reads the queue with `fetch_messages` and `DoNotDelete`, unpacks each message to
-the same plaintext JSON the live stream's `receive_next` yields, and hands it to the owner's `InboundSink`. The flush
-that follows deletes copies the owner already has.
+`vta-sdk` 0.103 has `ConnectOptions` (VTI #3015). The default still flushes; `AgentConnect::keep_inbox()` does not.
+The plugin's `serve` (when it owns the agent's chat, i.e. is paired and holds the chat lock) and the headless daemon
+set `LazyStore::keep_inbox()` before the owner connects, and the store then connects with
+`Config::to_agent_connect_keeping_inbox()`. A standby `serve`, `recall`, `doctor` and the other CLI commands keep the
+default flush: nothing there would read what the stream delivers.
 
-- `start_id` is exclusive in the mediator's stores, and `msg` is the packed message (it is what the mediator's own
-  websocket redelivery sends), so paging by `receive_id` is exact. A message that will not unpack is skipped.
-- **Best effort.** A failed sign-in or fetch, a timeout, or an empty inbox never blocks the connect. The whole step is
-  bounded by 10 seconds (plus a 5 second close). Only the stage and the error's name are logged, never message bodies.
-  At most 500 messages are read; the rest is flushed as before.
-- **Duplicates.** The inbox's seen-id store (shared with the introduction check) refuses a second copy of a message, so
-  a message the prefetch kept and the live stream or a later rebuild delivers again takes effect once. A repeated
-  message id within one pass is also handed on once.
-- A grant's acceptance and other replies the owner queues while handling prefetched messages go out after the session
-  connects, with the owner's other outgoing messages.
+With the flush off nothing is deleted at connect. Turning live delivery on makes the mediator deliver what is queued,
+through the same stream as everything after it, into the owner's receive loop. The SDK's dispatcher deletes each
+message once, as it hands it to the session's subscriber.
+
+The earlier workaround (a REST read of the queue before each connect, `keep_queued`) is removed: it left a window
+between its read and the SDK's flush in which a message was deleted unread, it cost a second mediator sign-in at every
+connect, and with the option it has nothing left to do. `connect::prefetch` keeps only the REST sign-in the wake
+check uses.
+
+## Duplicates
+
+The inbox's seen-id store (shared with the introduction check) refuses a second copy of a message, so a message the
+stream delivers again (a redelivery after a drop, a later rebuild) takes effect once. `tests/connect_keep_inbox.rs`
+holds that for an introduction and a chat. A reply to a request an earlier run made, which no waiter expects, also
+arrives as unsolicited inbound (the SDK's note); the owner dispatches by message type, so a type it does not act on is dropped.
 
 ## What it does not fix
 
-A message that lands between the prefetch's fetch and the SDK's list call (a second or two, with the VTA connect in
-between) is still deleted unread. The introduction has the phone's five-minute resend; a chat or a room offer in that
-window is lost. An sdk connect option that skips the flush would remove the race (default on, so CLI callers are
-unchanged). Until then the plugin keeps the window small by reading the queue as late as it can.
+The mediator copy is deleted when the SDK hands the message to the session's in-memory subscriber queue, **not** when
+the plugin has handled it. The SDK's inbox store is in memory, so if the process dies after that and before the owner
+has verified and written the message (the seen-id store and the chat inbox), the message is gone: the mediator no
+longer has it and nothing redelivers it. The window is the time a message waits in that queue (up to 256 are held)
+plus the owner's handling of those before it; a backlog arrives as a burst, so it is longest right after connect, in
+the seconds the owner takes to verify each document. The old pre-read persisted the backlog before the flush, so for
+a crash in that window it was safer; the introduction still has the phone's five-minute resend, a chat or room offer
+does not. Closing this needs a durable inbox store or a deferred ack in the SDK.
 
 ## Checking it live
 
-This needs a paired phone and the mediator, so the tests here use a fake queue. To check: pair, stop `serve`, send the
-introduction and a chat from the phone, start `serve`, and expect `inbox prefetch: kept messages queued before the
-session connected` (with a count) followed by the introduction and the chat being processed, with no wait for the
-phone's resend. Restart `serve` again: the same messages are read again and nothing is kept twice (the log shows the
-count but no second `inbox: kept` line for the same message). Kill the session (or drop the network) and send a message
-meanwhile: it is kept at the rebuild.
+This needs a paired phone and a VTA and mediator built from vta-sdk 0.103 or later; a mediator
+at an older version is fine, the change is client side, but the plugin binary must be built with the new SDK. To
+check: pair, stop `serve`, send the introduction and a chat from the phone, start `serve`, and expect both to be
+processed with no wait for the phone's resend and no `flushing stale queued messages from inbox` line in the log.
+Restart `serve` again: nothing is kept twice. Kill the session (or drop the network) and send a message meanwhile: it
+arrives at the rebuild.

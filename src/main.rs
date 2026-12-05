@@ -656,6 +656,11 @@ async fn serve(config_path: &std::path::Path, channel: bool) -> anyhow::Result<(
     } else {
         None
     };
+    // This serve owns the agent's chat: its mediator session keeps what was queued while it was away (before the
+    // owner connects, and before any memory call can open the session without it).
+    if paired.is_some() {
+        lazy.keep_inbox();
+    }
     // One outbox for the owner and `reply`: a refusal the owner hears stops `reply` too.
     let outbox = Arc::new(std::sync::Mutex::new(
         vta_agent_memory::connect::mediator::Outbox::new(),
@@ -762,6 +767,8 @@ async fn daemon(
         ),
     };
     let lazy = Arc::new(vta_agent_memory::lazy::LazyStore::new(config_path));
+    // The headless daemon owns the agent's chat (paired, checked above): keep what was queued while it was away.
+    lazy.keep_inbox();
     let outbox = Arc::new(std::sync::Mutex::new(
         vta_agent_memory::connect::mediator::Outbox::new(),
     ));
@@ -1059,39 +1066,6 @@ impl vta_agent_memory::connect::owner::SessionSource for ServeSession<'_> {
     }
     fn now(&self) -> std::time::Instant {
         std::time::Instant::now()
-    }
-    async fn keep_queued(
-        &mut self,
-        inbound: &mut impl vta_agent_memory::connect::mediator::InboundSink,
-    ) {
-        use vta_agent_memory::connect::prefetch;
-        // The same session the SDK is about to connect with, read from the store again (a new pairing replaces it).
-        let Ok(cfg) = self.lazy.config().await else {
-            return;
-        };
-        let Some(session) = vta_sdk::session::SessionStore::new(
-            &cfg.identity.service_name,
-            cfg.identity.sessions_dir.clone(),
-        )
-        .loaded_session(&cfg.identity.session_key) else {
-            return;
-        };
-        // After the VTA's DID is resolved and immediately before the connect, to keep the window to the flush small.
-        let Ok(Ok((mediator_did, _))) = tokio::time::timeout(
-            prefetch::BUDGET,
-            setup::discover_didcomm_endpoint(&self.vta_did, None, None),
-        )
-        .await
-        else {
-            return;
-        };
-        prefetch::keep_queued_for(
-            &session.client_did,
-            &session.private_key_multibase,
-            &mediator_did,
-            inbound,
-        )
-        .await;
     }
 }
 

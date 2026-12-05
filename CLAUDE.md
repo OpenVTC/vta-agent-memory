@@ -246,9 +246,8 @@ safe thing for a user to ask*, which it cannot be if account state lives here.
 
 `vta_sdk::agent_connect::AgentConnect` is the shared connect ladder (did:webvh
 bundle → scoped did:key → bearer token → `pnm` session). It lives in
-OpenVTC/verifiable-trust-infrastructure and is pulled via a `[patch.crates-io]`
-git dependency until it ships in a released `vta-sdk`. Removing that patch block
-is the only change needed once it does.
+OpenVTC/verifiable-trust-infrastructure and comes from the released `vta-sdk`
+(0.103) on crates.io; there is no `[patch.crates-io]` block.
 
 Do not add a fifth way to authenticate here. If a new one is needed, it belongs
 in `agent_connect` where `vta-mcp` gets it too.

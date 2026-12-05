@@ -42,6 +42,8 @@ pub struct LazyStore {
     ///
     /// [`Identity::ensure_permitted`]: crate::config::Identity::ensure_permitted
     allow_operator_login: bool,
+    /// Whether the connect keeps the mediator inbox rather than flushing it ([`LazyStore::keep_inbox`]).
+    keep_inbox: std::sync::atomic::AtomicBool,
 }
 
 impl LazyStore {
@@ -53,7 +55,17 @@ impl LazyStore {
             config: std::sync::RwLock::new(None),
             store: tokio::sync::RwLock::new(None),
             allow_operator_login: crate::config::operator_login_allowed_by_env(),
+            keep_inbox: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// From the next connect on, keep the agent's mediator inbox instead of flushing it: for the process that owns the
+    /// agent's chat, whose queued messages (introduction, grant, chats, room offers) must reach it. Not for a process
+    /// without the owner (a standby `serve`, a CLI command): nothing would read what the stream delivers. Set before
+    /// the owner connects; a session already open keeps the choice it connected with.
+    pub fn keep_inbox(&self) {
+        self.keep_inbox
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// A store that is already connected. Lets the MCP tools be exercised
@@ -65,6 +77,7 @@ impl LazyStore {
             config: std::sync::RwLock::new(None),
             store: tokio::sync::RwLock::new(Some(std::sync::Arc::new(store))),
             allow_operator_login: false,
+            keep_inbox: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -129,6 +142,11 @@ impl LazyStore {
             let context_id = cfg.context_id.clone();
             let bound = cfg.bound_contexts.clone();
             let purpose = cfg.purpose();
+            let connect = if self.keep_inbox.load(std::sync::atomic::Ordering::Acquire) {
+                cfg.to_agent_connect_keeping_inbox()
+            } else {
+                cfg.to_agent_connect()
+            };
 
             // The connect future is **not `Send`**: the session rung goes
             // through `SessionStore::connect_with_transport`, which returns
@@ -144,8 +162,7 @@ impl LazyStore {
             // blocking pool is supported — what is forbidden is blocking
             // inside an async task, which this deliberately is not.
             let (client, signer) = tokio::task::spawn_blocking(move || {
-                let client =
-                    tokio::runtime::Handle::current().block_on(cfg.to_agent_connect().connect())?;
+                let client = tokio::runtime::Handle::current().block_on(connect.connect())?;
                 // After connecting: the first connect of a freshly enrolled
                 // identity rotates its key, and records are signed with the
                 // one that survives. A session store read, so it belongs on
