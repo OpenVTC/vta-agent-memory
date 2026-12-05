@@ -142,11 +142,10 @@ impl LazyStore {
             let context_id = cfg.context_id.clone();
             let bound = cfg.bound_contexts.clone();
             let purpose = cfg.purpose();
-            let connect = if self.keep_inbox.load(std::sync::atomic::Ordering::Acquire) {
-                cfg.to_agent_connect_keeping_inbox()
-            } else {
-                cfg.to_agent_connect()
-            };
+            // The chat-owning session keeps the agent's mailbox through its own connect; every other session (a
+            // standby `serve`, the room and turn sessions, a tool run with no pairing) reaches the VTA without
+            // touching it.
+            let keep_inbox = self.keep_inbox.load(std::sync::atomic::Ordering::Acquire);
 
             // The connect future is **not `Send`**: the session rung goes
             // through `SessionStore::connect_with_transport`, which returns
@@ -162,7 +161,13 @@ impl LazyStore {
             // blocking pool is supported — what is forbidden is blocking
             // inside an async task, which this deliberately is not.
             let (client, signer) = tokio::task::spawn_blocking(move || {
-                let client = tokio::runtime::Handle::current().block_on(connect.connect())?;
+                let client = tokio::runtime::Handle::current().block_on(async {
+                    if keep_inbox {
+                        cfg.to_agent_connect_keeping_inbox().connect().await
+                    } else {
+                        cfg.connect_without_mailbox().await
+                    }
+                })?;
                 // After connecting: the first connect of a freshly enrolled
                 // identity rotates its key, and records are signed with the
                 // one that survives. A session store read, so it belongs on

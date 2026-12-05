@@ -409,10 +409,10 @@ pub async fn discover_didcomm_endpoint(
 /// chosen context. A successful `whoami` proves the key authenticates and
 /// nothing about whether it can reach the memories.
 pub async fn verify(cfg: &Config) -> anyhow::Result<usize> {
-    let client =
-        cfg.to_agent_connect().connect().await.with_context(|| {
-            format!("connecting as the {} just configured", cfg.identity.label())
-        })?;
+    let client = cfg
+        .connect_without_mailbox()
+        .await
+        .with_context(|| format!("connecting as the {} just configured", cfg.identity.label()))?;
     // Loaded after connecting, which is what rotates a freshly enrolled key: a
     // session that cannot sign memory records fails setup, not every save.
     let signer = match cfg.signer() {

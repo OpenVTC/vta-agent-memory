@@ -49,3 +49,12 @@ check: pair, stop `serve`, send the introduction and a chat from the phone, star
 processed with no wait for the phone's resend and no `flushing stale queued messages from inbox` line in the log.
 Restart `serve` again: nothing is kept twice. Kill the session (or drop the network) and send a message meanwhile: it
 arrives at the rebuild.
+
+## Commands, hooks and tools that do not own the chat
+
+Only the session that owns the agent's chat (`serve` holding the chat lock, the headless daemon) opens the mediator
+session that keeps the inbox. Everything else that only needs the VTA's memory API (`recall` in the SessionStart hook,
+`list`, `forget`, `export`, `import`, `doctor`, the check at the end of `setup`, a standby `serve`, the room and turn
+sessions) connects through `Config::connect_without_mailbox`: over REST first, which opens no mediator session, and,
+when the VTA advertises no REST endpoint, over the mediator session that keeps the inbox. None of them uses the
+connect that lists the mailbox and removes what it finds (`tests/mailbox_left_alone.rs` checks the source for it).

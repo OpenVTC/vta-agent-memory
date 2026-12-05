@@ -278,6 +278,35 @@ impl Config {
         self.to_agent_connect().keep_inbox()
     }
 
+    /// The connect attempts for a command, hook or tool that only needs the VTA's memory API and does not own the
+    /// agent's chat (`recall`, `list`, `export`, `doctor`, a standby `serve`), in the order they are tried.
+    ///
+    /// First over REST: no mediator session is opened, so the agent's mailbox is left as it is and the running
+    /// `serve`'s socket is not replaced. Then, for a VTA that advertises no REST endpoint, the mediator session that
+    /// keeps the inbox. Neither flushes it.
+    pub fn mailbox_free_attempts(&self) -> [vta_sdk::agent_connect::AgentConnect; 2] {
+        [
+            self.to_agent_connect()
+                .transport(vta_sdk::session::TransportChoice::Rest),
+            self.to_agent_connect_keeping_inbox(),
+        ]
+    }
+
+    /// Connect for the memory API only, leaving the agent's mailbox alone
+    /// ([`mailbox_free_attempts`](Self::mailbox_free_attempts)).
+    pub async fn connect_without_mailbox(
+        &self,
+    ) -> Result<vta_sdk::client::VtaClient, vta_sdk::error::VtaError> {
+        let [rest, didcomm] = self.mailbox_free_attempts();
+        match rest.connect().await {
+            Ok(client) => Ok(client),
+            Err(e) => {
+                tracing::info!(error = %e, "no REST connection to the VTA; using the mediator session that keeps the inbox");
+                didcomm.connect().await
+            }
+        }
+    }
+
     /// The key this identity signs the memory records it saves with: the
     /// session's own `did:key` and private key, read from the session store.
     ///
@@ -425,6 +454,17 @@ mod tests {
             keeping.mode().unwrap(),
             cfg.to_agent_connect().mode().unwrap()
         );
+    }
+
+    #[test]
+    fn a_connect_that_does_not_own_the_chat_leaves_the_mailbox_alone() {
+        use vta_sdk::session::TransportChoice;
+        let [first, second] = agent_config().mailbox_free_attempts();
+        // REST first: no mediator session at all.
+        assert_eq!(first.transport, TransportChoice::Rest);
+        // The fallback is a mediator session, and it keeps the inbox.
+        assert!(!second.connect_options.flush_inbox);
+        assert_eq!(first.mode().unwrap(), second.mode().unwrap());
     }
 
     #[test]

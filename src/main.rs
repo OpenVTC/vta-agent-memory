@@ -547,7 +547,7 @@ async fn open(config_path: &std::path::Path) -> anyhow::Result<(Config, Store)> 
     let cfg = Config::load(config_path)?;
     cfg.identity
         .ensure_permitted(operator_login_allowed_by_env())?;
-    let client = cfg.to_agent_connect().connect().await?;
+    let client = cfg.connect_without_mailbox().await?;
     // After connecting, which is what rotates a freshly enrolled key.
     let signer = match cfg.signer() {
         Ok(s) => s,
@@ -1415,7 +1415,7 @@ async fn doctor(config_path: &std::path::Path) -> anyhow::Result<()> {
     cfg.identity
         .ensure_permitted(operator_login_allowed_by_env())?;
 
-    let client = cfg.to_agent_connect().connect().await?;
+    let client = cfg.connect_without_mailbox().await?;
     println!("transport   {:?}", client.trust_task_transport());
 
     let signer = match cfg.signer() {
