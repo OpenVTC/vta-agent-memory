@@ -540,3 +540,78 @@ fn if_the_old_entry_cannot_be_removed_the_notice_names_it() {
     }));
     assert!(matches!(out, Retired::Left(l) if l.contains(AGENT) && l.contains("no route")));
 }
+
+// --- the old agent's name and day in the notice ------------------------------------------------------------------
+
+fn record_old(dir: &std::path::Path) {
+    // 2026-12-05 12:00:00 UTC
+    vta_agent_memory::connect::pair::record_pairing(
+        dir,
+        &session_key_for_pairing(VTA),
+        "my-agent",
+        1_796_472_000,
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_new_pairing_records_its_name_and_utc_day() {
+    let dir = tempfile::tempdir().unwrap();
+    record_old(dir.path());
+    let note =
+        vta_agent_memory::connect::pair::pairing_note(dir.path(), &session_key_for_pairing(VTA))
+            .unwrap();
+    assert_eq!(note.name.as_deref(), Some("my-agent"));
+    assert_eq!(note.paired.as_deref(), Some("2026-12-05"));
+}
+
+#[test]
+fn the_refusal_and_the_fallback_notice_name_the_old_agent_and_day() {
+    let dir = tempfile::tempdir().unwrap();
+    let mem = Mem::default();
+    seed_finished_pairing(&mem);
+    record_old(dir.path());
+    let err = begin_mem(&mem, args(dir.path()), dir.path())
+        .err()
+        .expect("refused")
+        .to_string();
+    assert!(err.contains("my-agent (paired 2026-12-05), "), "{err}");
+    assert!(err.contains(AGENT), "{err}");
+
+    let replaced = forced_replacement(&mem, dir.path());
+    let vta = Arc::new(RevokeVta {
+        refuse: true,
+        ..Default::default()
+    });
+    let out =
+        block_on(replaced.retire(
+            &mem_store(&mem),
+            || async move { Ok(VtaClient::loopback(vta)) },
+        ));
+    match out {
+        Retired::Left(l) => assert!(
+            l.contains(&format!("my-agent (paired 2026-12-05), {AGENT}")) && l.contains("Keyring"),
+            "{l}"
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn an_old_pairing_without_a_record_prints_the_did_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let mem = Mem::default();
+    seed_finished_pairing(&mem);
+    let err = begin_mem(&mem, args(dir.path()), dir.path())
+        .err()
+        .expect("refused")
+        .to_string();
+    assert!(err.contains(&format!("(the agent {AGENT})")), "{err}");
+    assert!(!err.contains("paired "), "{err}");
+    let replaced = forced_replacement(&Mem::default(), dir.path());
+    assert!(replaced.note.is_none());
+    assert_eq!(replaced.describe(), AGENT);
+    // A notes file from before either field existed still loads.
+    std::fs::write(dir.path().join("pairing-notes.json"), "{\"x\":{}}").unwrap();
+    assert!(vta_agent_memory::connect::pair::pairing_note(dir.path(), "x").is_none());
+}

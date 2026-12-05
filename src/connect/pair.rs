@@ -88,6 +88,8 @@ pub struct Started {
 pub struct Replaced {
     /// The old agent's DID.
     pub did: String,
+    /// Its name and the day it was paired, when the pairing recorded them (older ones did not).
+    pub note: Option<PairingNote>,
     /// Where the copy of its key waits.
     pub stash_key: String,
 }
@@ -100,7 +102,87 @@ pub enum Retired {
     Left(String),
 }
 
+/// What is kept about a finished pairing beside its key, so the person can tell it apart in Keyring's list. Both
+/// fields are optional: a pairing made before this was recorded has neither.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PairingNote {
+    /// The agent's display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The UTC day it was paired, `YYYY-MM-DD`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired: Option<String>,
+}
+
+const NOTES_FILE: &str = "pairing-notes.json";
+
+type Notes = std::collections::BTreeMap<String, PairingNote>;
+
+fn load_notes(sessions_dir: &Path) -> Notes {
+    std::fs::read_to_string(sessions_dir.join(NOTES_FILE))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// The UTC day of `secs` since the epoch, `YYYY-MM-DD`.
+pub fn utc_date(secs: u64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp(secs as i64, 0)
+        .unwrap_or_default()
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+/// Record the name and day of a pairing that is now confirmed, under its session slot. Call it once the new pairing
+/// is saved.
+pub fn record_pairing(
+    sessions_dir: &Path,
+    session_key: &str,
+    name: &str,
+    now: u64,
+) -> anyhow::Result<()> {
+    let mut notes = load_notes(sessions_dir);
+    notes.insert(
+        session_key.to_string(),
+        PairingNote {
+            name: Some(name.to_string()),
+            paired: Some(utc_date(now)),
+        },
+    );
+    crate::config::write_owner_only(
+        &sessions_dir.join(NOTES_FILE),
+        &serde_json::to_string_pretty(&notes)?,
+    )
+}
+
+/// What was recorded for the pairing in `session_key`'s slot, if anything.
+pub fn pairing_note(sessions_dir: &Path, session_key: &str) -> Option<PairingNote> {
+    load_notes(sessions_dir)
+        .remove(session_key)
+        .filter(|n| n.name.is_some() || n.paired.is_some())
+}
+
+/// The agent as the person can recognise it: `<name> (paired <day>), <did>`, or just the DID when nothing else was
+/// recorded.
+pub fn describe_agent(did: &str, note: Option<&PairingNote>) -> String {
+    let Some(n) = note else {
+        return did.to_string();
+    };
+    let label = match (&n.name, &n.paired) {
+        (Some(name), Some(day)) => format!("{name} (paired {day}), "),
+        (Some(name), None) => format!("{name}, "),
+        (None, Some(day)) => format!("paired {day}, "),
+        (None, None) => String::new(),
+    };
+    format!("{label}{did}")
+}
+
 impl Replaced {
+    /// The old agent as described by [`describe_agent`].
+    pub fn describe(&self) -> String {
+        describe_agent(&self.did, self.note.as_ref())
+    }
+
     /// Remove the old agent's own entry on the VTA, signed in with the old key (`open` connects with it). Best
     /// effort: a failure to connect or a refusal leaves the old entry and returns the line telling the person to
     /// remove it in Keyring. Call this only once the new pairing is confirmed. The copy of the old key is dropped
@@ -127,7 +209,7 @@ impl Replaced {
             Err(why) => Retired::Left(format!(
                 "The old agent {} could not be removed from your VTA ({why}). The new pairing works; remove the old \
                  entry in Keyring.",
-                self.did
+                self.describe()
             )),
         }
     }
@@ -150,6 +232,7 @@ pub fn finished_pairing_in(
 /// key is copied aside (see [`Replaced`]) and the caller goes on to take the slot.
 pub fn claim_slot(
     config_path: &Path,
+    sessions_dir: &Path,
     store: &SessionStore,
     vta_did: &str,
     session_key: &str,
@@ -158,12 +241,14 @@ pub fn claim_slot(
     let Some(did) = finished_pairing_in(config_path, store, session_key) else {
         return Ok(None);
     };
+    let note = pairing_note(sessions_dir, session_key);
     if !force {
         bail!(
-            "this machine already has a finished pairing with {vta_did} (the agent {did}). Pairing again would give \
+            "this machine already has a finished pairing with {vta_did} (the agent {}). Pairing again would give \
              it a new key and the agent that works now could no longer sign in. Nothing was changed. Run \
              `vta-agent-memory pair --force` to replace it, or `vta-agent-memory pair --name <other name>` to add a \
-             second agent."
+             second agent.",
+            describe_agent(&did, note.as_ref())
         );
     }
     let old = store
@@ -180,7 +265,11 @@ pub fn claim_slot(
         .map_err(|e| {
             anyhow::anyhow!("keeping the old key until the new pairing is confirmed: {e}")
         })?;
-    Ok(Some(Replaced { did, stash_key }))
+    Ok(Some(Replaced {
+        did,
+        note,
+        stash_key,
+    }))
 }
 
 /// Refuses to start over a pairing still under way, unless `force`: a link nobody can use any more, never granted,
@@ -274,6 +363,7 @@ impl OpenStarted {
             super::keys::session_key_for_agent(vta_did, agent_name.unwrap_or_default());
         let replaced = claim_slot(
             config_path,
+            &sessions_dir,
             &SessionStore::new(crate::enrol::SERVICE_NAME, sessions_dir.clone()),
             vta_did,
             &session_key,
@@ -327,6 +417,7 @@ pub fn begin_in(
     // Before anything is written: a finished pairing in this slot is kept unless the person says to replace it.
     let replaced = claim_slot(
         &args.config_path,
+        &sessions_dir,
         &open_store(&sessions_dir),
         &args.vta_did,
         &session_key,

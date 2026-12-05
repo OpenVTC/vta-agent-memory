@@ -1982,6 +1982,14 @@ async fn pair_d63(c: PairCommand) -> anyhow::Result<()> {
         vta_agent_memory::connect::agent_enrol::agent_config(&pending, &granted, previous.as_ref());
     cfg.save(&c.config_path)?;
     std::fs::remove_file(&pending_path).ok();
+    if let Err(e) = vta_agent_memory::connect::pair::record_pairing(
+        &pending.sessions_dir,
+        &pending.session_key,
+        &c.name,
+        unix_now(),
+    ) {
+        eprintln!("Could not record this agent's name and date: {e}");
+    }
     let shown = chrono::DateTime::<chrono::Utc>::from_timestamp(
         pending.link_exp.saturating_sub(c.lifetime) as i64,
         0,
@@ -2169,6 +2177,14 @@ async fn pair_v1(c: PairCommand) -> anyhow::Result<()> {
         vta_agent_memory::connect::agent_enrol::agent_config(&pending, &granted, previous.as_ref());
     cfg.save(&c.config_path)?;
     std::fs::remove_file(&pending_path).ok();
+    if let Err(e) = vta_agent_memory::connect::pair::record_pairing(
+        &pending.sessions_dir,
+        &pending.session_key,
+        &c.name,
+        unix_now(),
+    ) {
+        eprintln!("Could not record this agent's name and date: {e}");
+    }
     let shown = chrono::DateTime::<chrono::Utc>::from_timestamp(
         pending.link_exp.saturating_sub(c.lifetime) as i64,
         0,
@@ -2226,7 +2242,7 @@ async fn retire_replaced(
         sessions_dir.to_path_buf(),
         old.stash_key.clone(),
     );
-    let did = old.did.clone();
+    let did = old.describe();
     let outcome = old
         .retire(onboarding.session_store(), || async {
             onboarding
