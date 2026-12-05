@@ -109,6 +109,11 @@ jobs:
       - name: Test
         run: cargo test --locked --all-features
 
+      # `hcp` is off by default (the agent-connect plan's D43: with it off, nothing changes). The steps above build
+      # with every feature on, so this builds, lints and tests the default build too.
+      - name: Test, default features (hcp off)
+        run: cargo clippy --locked --all-targets && cargo test --locked
+
       # The memory quality evaluation (#35) already ran as part of `cargo test`
       # above, where a failed hard check fails the build. This runs it again —
       # it is already built and takes well under a second — to put the scored
