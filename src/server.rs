@@ -472,11 +472,12 @@ impl MemoryMcp {
     /// task is sent; a name not found is looked up once more first, in case the person renamed a memory.
     async fn store_for(&self, memory: Option<&str>) -> Result<(Store, Slots), McpError> {
         let base = self.store().await?;
-        let mut slots = self.slot_names.slots(&base, false).await;
+        let pref = self.preferred_default();
+        let mut slots = self.slot_names.slots(&base, false, pref.as_deref()).await;
         let id = match slots.resolve(memory) {
             Ok(id) => id.to_string(),
             Err(_) => {
-                slots = self.slot_names.slots(&base, true).await;
+                slots = self.slot_names.slots(&base, true, pref.as_deref()).await;
                 slots
                     .resolve(memory)
                     .map(str::to_string)
@@ -491,7 +492,18 @@ impl MemoryMcp {
 
     /// The names of the bound memories, for tools that read across all of them.
     async fn slots_of(&self, store: &Store) -> Slots {
-        self.slot_names.slots(store, false).await
+        self.slot_names
+            .slots(store, false, self.preferred_default().as_deref())
+            .await
+    }
+
+    /// The memory the owner chose as the default in Keyring's settings (`defaultMemory`), if one was sent.
+    fn preferred_default(&self) -> Option<String> {
+        let side = self.connect.as_ref()?;
+        crate::connect::settings::Settings::load(&crate::connect::settings::path_beside(
+            &side.config_path,
+        ))
+        .default_memory
     }
 
     /// Change a memory's status and report the outcome.
@@ -550,7 +562,7 @@ impl MemoryMcp {
                        shown as such in every later session. \
                        Refused if the name is over 120 characters, the description over 300, the \
                        body over 16 KiB, or there are more than 32 links or a link over 120 \
-                       characters. Saves into the default memory (the one named General if there is one); an \
+                       characters. Saves into the default memory (the one the person chose in Keyring, else the one named General if there is one); an \
                        agent bound to several names another as `memory`, by the name the person \
                        gave it. Always refer to memories by name, never print an id, and tell the \
                        person which memory a save went to (the result's `message`). If they name \
@@ -935,7 +947,11 @@ impl MemoryMcp {
         );
         let slots = match &held {
             Some(store) => self.slots_of(store).await,
-            None => self.slot_names.peek(&ids).await,
+            None => {
+                self.slot_names
+                    .peek(&ids, self.preferred_default().as_deref())
+                    .await
+            }
         };
         out["memories"] = serde_json::Value::Array(slots.listing());
         out["newMemoriesGoTo"] = slots.describe(slots.default_id());
@@ -1762,6 +1778,70 @@ mod tests {
             .await
             .unwrap();
         assert!(held(&contexts).contains(&("beta".into(), "project/two".into())));
+    }
+
+    /// Keyring's settings for the agent, as the plugin keeps them beside its configuration.
+    fn write_settings(dir: &std::path::Path, default_memory: Option<&str>) {
+        let doc =
+            json!({ "answersOthers": false, "locale": "en", "defaultMemory": default_memory });
+        std::fs::write(dir.join("connect-settings.json"), doc.to_string()).unwrap();
+    }
+
+    /// `named_server` with a paired side whose configuration is in `dir`.
+    async fn paired_named_server(
+        dir: &std::path::Path,
+        names: &[(&str, &str)],
+    ) -> (MemoryMcp, Arc<Contexts>) {
+        let (mcp, contexts) = named_server(Some(names)).await;
+        let side = ConnectSide {
+            config_path: dir.join("config.json"),
+            outbox: Arc::new(std::sync::Mutex::new(
+                crate::connect::mediator::Outbox::new(),
+            )),
+        };
+        (mcp.with_connect(Arc::new(side)), contexts)
+    }
+
+    async fn default_save(mcp: &MemoryMcp, key: &str) -> Value {
+        serde_json::from_str(
+            &mcp.memory_save(Parameters(save_params(key, "d", "b", vec![])))
+                .await
+                .unwrap()
+                .content[0]
+                .as_text()
+                .unwrap()
+                .text,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_owners_default_memory_beats_general_and_a_later_setting_clears_it() {
+        let dir = tempfile::tempdir().unwrap();
+        // General is beta; the owner chose alpha.
+        let (mcp, contexts) =
+            paired_named_server(dir.path(), &[("alpha", "Work"), ("beta", "General")]).await;
+        write_settings(dir.path(), Some("alpha"));
+        let v = default_save(&mcp, "one").await;
+        assert_eq!(v["message"], "Saved to Work.");
+        assert!(held(&contexts).contains(&("alpha".into(), "project/one".into())));
+
+        // Newer settings without it: back to General.
+        write_settings(dir.path(), None);
+        let v = default_save(&mcp, "two").await;
+        assert_eq!(v["message"], "Saved to General.");
+        assert!(held(&contexts).contains(&("beta".into(), "project/two".into())));
+    }
+
+    #[tokio::test]
+    async fn an_owner_default_that_is_not_bound_falls_to_the_name_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mcp, contexts) =
+            paired_named_server(dir.path(), &[("alpha", "Work"), ("beta", "General")]).await;
+        write_settings(dir.path(), Some("gamma"));
+        let v = default_save(&mcp, "one").await;
+        assert_eq!(v["message"], "Saved to General.");
+        assert!(held(&contexts).contains(&("beta".into(), "project/one".into())));
     }
 
     #[tokio::test]

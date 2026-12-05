@@ -25,7 +25,7 @@ their Keyring app. Tool results carry `memory: { name, id }` and a `message` in 
 
 - Always call a memory by its **name**. Never print, quote or ask for an id; the `id` field is for the tools only.
 - Pass the name as the `memory` argument ("School"). It is matched ignoring case and spaces at the ends.
-- With no `memory`, a save goes to the memory named "General" if there is one, otherwise the first by name. After
+- With no `memory`, a save goes to the default memory (`memory_context` marks it `isDefault`): the one the person chose in Keyring, otherwise the one named "General", otherwise the first by name. After
   **every** save, tell the user which memory it went to ("Saved to School."), using the result's `message`.
 - If the user names a memory that does not exist (the error lists the names you can use), do not pick another one
   yourself: ask which one they mean, or tell them it can be added in Keyring.

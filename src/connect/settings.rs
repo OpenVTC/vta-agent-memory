@@ -1,5 +1,5 @@
 //! The owner's settings for the agent, as Keyring last sent them (`keyring/agent/settings/1.0`, al-5 finding 5;
-//! plan §3.13): `{ version, answersOthers, locale, handle }`, kept in the plugin's own owner-only file.
+//! plan §3.13): `{ version, answersOthers, locale, handle, defaultMemory }`, kept in the plugin's own owner-only file.
 //!
 //! With no file, "Answers other people" is **off** and the locale is `en`. The envelope decides what is applied: a
 //! document of another major is refused there (`version-mismatch`) and never reaches this file, so the last good
@@ -38,6 +38,10 @@ pub struct Settings {
     /// The agent's handle as Keyring derived and stored it, matched whole in a room.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<String>,
+    /// The context id of the memory the owner chose as the default save slot. Only a bound memory counts; the
+    /// plugin checks that where it picks the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_memory: Option<String>,
 }
 
 impl Default for Settings {
@@ -46,6 +50,7 @@ impl Default for Settings {
             answers_others: false,
             locale: "en".into(),
             handle: None,
+            default_memory: None,
         }
     }
 }
@@ -84,6 +89,13 @@ impl Settings {
                 .filter(|h| handle_allowed(h))
                 .map(str::to_string)
                 .or_else(|| self.handle.clone()),
+            // Absent, blank or not a string clears it: the newest settings are the whole truth about it.
+            default_memory: payload
+                .get("defaultMemory")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_string),
         }
     }
 }
@@ -112,6 +124,38 @@ mod tests {
         assert!(!with(json!(false)));
         // Control: the boolean true turns it on.
         assert!(with(json!(true)));
+    }
+
+    #[test]
+    fn default_memory_is_taken_trimmed_and_cleared_by_later_settings() {
+        let doc = |v: Value| v.as_object().unwrap().clone();
+        let s = Settings::default().applied(&doc(
+            json!({ "answersOthers": false, "defaultMemory": " ctx-1 ", "futureKey": 1 }),
+        ));
+        assert_eq!(s.default_memory.as_deref(), Some("ctx-1"));
+        // Settings without it clear it; so do a blank or non-string value.
+        for later in [
+            json!({ "answersOthers": false }),
+            json!({ "answersOthers": false, "defaultMemory": "  " }),
+            json!({ "answersOthers": false, "defaultMemory": 7 }),
+        ] {
+            assert_eq!(s.applied(&doc(later)).default_memory, None);
+        }
+    }
+
+    #[test]
+    fn default_memory_survives_a_save_and_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connect-settings.json");
+        let s = Settings {
+            default_memory: Some("ctx-1".into()),
+            ..Settings::default()
+        };
+        s.save(&path).unwrap();
+        assert_eq!(Settings::load(&path), s);
+        // A file written before the member existed still loads.
+        std::fs::write(&path, r#"{"answersOthers":true,"locale":"fr"}"#).unwrap();
+        assert_eq!(Settings::load(&path).default_memory, None);
     }
 
     #[test]

@@ -67,7 +67,13 @@ pub struct Slots {
 
 impl Slots {
     /// `ids` are the bound contexts, the store's own context first; `names` maps context id to name, when read.
-    pub fn build(ids: &[&str], names: Option<&BTreeMap<String, String>>) -> Self {
+    /// `preferred` is the context id the owner chose as the default in Keyring's settings; it counts only when it is
+    /// one of `ids`.
+    pub fn build(
+        ids: &[&str],
+        names: Option<&BTreeMap<String, String>>,
+        preferred: Option<&str>,
+    ) -> Self {
         let slots: Vec<Slot> = ids
             .iter()
             .map(|id| Slot {
@@ -79,7 +85,7 @@ impl Slots {
             })
             .collect();
         let names_known = !slots.is_empty() && slots.iter().all(|s| s.name.is_some());
-        let default = Self::pick_default(&slots);
+        let default = Self::pick_default(&slots, preferred);
         Self {
             slots,
             names_known,
@@ -87,8 +93,14 @@ impl Slots {
         }
     }
 
-    /// "General" if a slot has that name, else the first by name (not by id); with no names, the store's own context.
-    fn pick_default(slots: &[Slot]) -> String {
+    /// The owner's chosen slot if it is bound, else "General" if a slot has that name, else the first by name (not by
+    /// id); with no names, the store's own context.
+    fn pick_default(slots: &[Slot], preferred: Option<&str>) -> String {
+        if let Some(p) = preferred.map(str::trim)
+            && let Some(s) = slots.iter().find(|s| s.id == p)
+        {
+            return s.id.clone();
+        }
         let named = || slots.iter().filter(|s| s.name.is_some());
         if let Some(g) = named().find(|s| {
             s.name
@@ -237,7 +249,7 @@ pub struct SlotNames {
 impl SlotNames {
     /// The store's bound slots with their names. `refresh` reads the names again whatever the cache holds (a name
     /// the caller used was not found: it may have been renamed). Never fails: unreadable names give slots without.
-    pub async fn slots(&self, store: &Store, refresh: bool) -> Slots {
+    pub async fn slots(&self, store: &Store, refresh: bool, preferred: Option<&str>) -> Slots {
         let ids = store.memories();
         let mut cache = self.cache.lock().await;
         let covers = |c: &BTreeMap<String, String>| ids.iter().all(|id| c.contains_key(*id));
@@ -246,13 +258,13 @@ impl SlotNames {
             && at.elapsed() < NAMES_TTL
             && covers(names)
         {
-            return Slots::build(&ids, Some(names));
+            return Slots::build(&ids, Some(names), preferred);
         }
         match store.client().list_contexts().await {
             Ok(list) => {
                 let names: BTreeMap<String, String> =
                     list.contexts.into_iter().map(|c| (c.id, c.name)).collect();
-                let slots = Slots::build(&ids, Some(&names));
+                let slots = Slots::build(&ids, Some(&names), preferred);
                 *cache = Some((Instant::now(), names));
                 slots
             }
@@ -262,17 +274,17 @@ impl SlotNames {
                 }
                 // Names read earlier still serve a rename-only staleness; nothing new is cached.
                 match cache.as_ref() {
-                    Some((_, names)) if covers(names) => Slots::build(&ids, Some(names)),
-                    _ => Slots::build(&ids, None),
+                    Some((_, names)) if covers(names) => Slots::build(&ids, Some(names), preferred),
+                    _ => Slots::build(&ids, None, preferred),
                 }
             }
         }
     }
 
     /// The slots for `ids` from what is already cached, without calling the VTA.
-    pub async fn peek(&self, ids: &[&str]) -> Slots {
+    pub async fn peek(&self, ids: &[&str], preferred: Option<&str>) -> Slots {
         let cache = self.cache.lock().await;
-        Slots::build(ids, cache.as_ref().map(|(_, n)| n))
+        Slots::build(ids, cache.as_ref().map(|(_, n)| n), preferred)
     }
 }
 
@@ -289,7 +301,7 @@ mod tests {
 
     fn slots(pairs: &[(&str, &str)]) -> Slots {
         let ids: Vec<&str> = pairs.iter().map(|(i, _)| *i).collect();
-        Slots::build(&ids, Some(&names(pairs)))
+        Slots::build(&ids, Some(&names(pairs)), None)
     }
 
     #[test]
@@ -348,6 +360,47 @@ mod tests {
     }
 
     #[test]
+    fn the_owners_chosen_id_wins_over_general_only_when_it_is_bound() {
+        let pairs = [
+            ("keyring-memory-a", "Work"),
+            ("keyring-memory-z", "General"),
+        ];
+        let ids: Vec<&str> = pairs.iter().map(|(i, _)| *i).collect();
+        let n = names(&pairs);
+        let with = |p: Option<&str>| Slots::build(&ids, Some(&n), p);
+        assert_eq!(
+            with(Some("keyring-memory-a")).default_id(),
+            "keyring-memory-a"
+        );
+        assert_eq!(
+            with(Some(" keyring-memory-a ")).default_id(),
+            "keyring-memory-a"
+        );
+        // Not bound, or a name rather than an id: the name rule stands.
+        assert_eq!(
+            with(Some("keyring-memory-q")).default_id(),
+            "keyring-memory-z"
+        );
+        assert_eq!(with(Some("Work")).default_id(), "keyring-memory-z");
+        assert_eq!(with(None).default_id(), "keyring-memory-z");
+        // It also holds when the names could not be read.
+        let unnamed = Slots::build(&ids, None, Some("keyring-memory-z"));
+        assert_eq!(unnamed.default_id(), "keyring-memory-z");
+        // The listing (and so memory_context's isDefault and newMemoriesGoTo) follows the chosen one.
+        let chosen = with(Some("keyring-memory-a"));
+        let l = chosen.listing();
+        assert_eq!(
+            l[0],
+            json!({ "name": "General", "isDefault": false, "id": "keyring-memory-z" })
+        );
+        assert_eq!(
+            l[1],
+            json!({ "name": "Work", "isDefault": true, "id": "keyring-memory-a" })
+        );
+        assert_eq!(chosen.describe(chosen.default_id())["name"], "Work");
+    }
+
+    #[test]
     fn without_general_the_default_is_first_by_name_not_by_id() {
         // The id order is the reverse of the name order.
         let s = slots(&[("keyring-memory-a", "Work"), ("keyring-memory-z", "School")]);
@@ -356,7 +409,7 @@ mod tests {
 
     #[test]
     fn without_names_the_first_bound_slot_is_the_default_and_names_are_unavailable() {
-        let s = Slots::build(&["keyring-memory-q", "keyring-memory-a"], None);
+        let s = Slots::build(&["keyring-memory-q", "keyring-memory-a"], None, None);
         assert_eq!(s.default_id(), "keyring-memory-q");
         assert!(!s.names_known());
         // The id still resolves; a name never does.
@@ -394,7 +447,7 @@ mod tests {
         assert_eq!(out["memory"]["name"], "Work");
         assert!(out.get("memoryNamesNote").is_none());
         let mut out = json!({});
-        Slots::build(&["keyring-memory-a"], None).stamp(&mut out, "keyring-memory-a");
+        Slots::build(&["keyring-memory-a"], None, None).stamp(&mut out, "keyring-memory-a");
         assert_eq!(out["memory"]["name"], Value::Null);
         assert!(
             out["memoryNamesNote"]
