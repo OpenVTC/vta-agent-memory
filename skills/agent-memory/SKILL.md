@@ -18,6 +18,21 @@ memories" always means "the memories in this context". If the user seems to be
 talking about memories you cannot see, run `memory_context` and say which
 context you are looking at rather than concluding they have none.
 
+## Memories have names: use them
+
+The user may keep several memories (for example "General", "School", "Work"), each with the name they gave it in
+their Keyring app. Tool results carry `memory: { name, id }` and a `message` in plain words.
+
+- Always call a memory by its **name**. Never print, quote or ask for an id; the `id` field is for the tools only.
+- Pass the name as the `memory` argument ("School"). It is matched ignoring case and spaces at the ends.
+- With no `memory`, a save goes to the memory named "General" if there is one, otherwise the first by name. After
+  **every** save, tell the user which memory it went to ("Saved to School."), using the result's `message`.
+- If the user names a memory that does not exist (the error lists the names you can use), do not pick another one
+  yourself: ask which one they mean, or tell them it can be added in Keyring.
+- If a result says memory names are unavailable (`memoryNamesNote`), do not guess and do not print identifiers: ask
+  the user which memory they mean.
+- `memory_context` lists the memories you can use by name and says which one new saves go to.
+
 ## The recall pattern
 
 `memory_recall` is the cheap call and `memory_get` is the expensive one. Recall

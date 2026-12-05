@@ -26,6 +26,7 @@ use crate::lifecycle::{Status, normalise_date};
 use crate::provenance::{Basis, Evidence};
 use crate::record::{MemoryKey, MemoryRecord, MemoryType};
 use crate::rooms::{RoomSource, Sources, resolver_for as room_resolver};
+use crate::slots::{SlotNames, Slots};
 use crate::store::SaveOutcome;
 use crate::store::Store;
 
@@ -75,36 +76,48 @@ fn fenced_json(value: impl serde::Serialize) -> Result<CallToolResult, McpError>
 /// A save's outcome as tool output. A conflict is not an error: it carries
 /// what is stored now, which the caller needs to merge — fenced, since it is
 /// stored text somebody else wrote.
-fn outcome_json(store: &Store, outcome: SaveOutcome) -> Result<CallToolResult, McpError> {
+fn outcome_json(
+    store: &Store,
+    slots: &Slots,
+    outcome: SaveOutcome,
+) -> Result<CallToolResult, McpError> {
     match outcome {
         SaveOutcome::Saved {
             key,
             version,
             superseded,
-        } => ok_json(serde_json::json!({
-            "key": key.to_string(),
-            "contextId": store.context_id(),
-            "saved": true,
-            "version": version,
-            "supersededVersion": superseded,
-        })),
+        } => {
+            let mut out = serde_json::json!({
+                "key": key.to_string(),
+                "contextId": store.context_id(),
+                "saved": true,
+                "message": format!("Saved to {}.", slots.phrase(store.context_id())),
+                "version": version,
+                "supersededVersion": superseded,
+            });
+            slots.stamp(&mut out, store.context_id());
+            ok_json(out)
+        }
         SaveOutcome::Conflict { key, conflict } => {
             let current = match &conflict.current {
                 Some(Ok(entry)) => entry.full(),
                 Some(Err(refused)) => serde_json::json!({ "refused": refused.to_json() }),
                 None => serde_json::Value::Null,
             };
-            fenced_json(serde_json::json!({
+            let mut out = serde_json::json!({
                 "key": key.to_string(),
                 "contextId": store.context_id(),
                 "saved": false,
+                "message": format!("Nothing was saved to {}: it changed under you.", slots.phrase(store.context_id())),
                 "conflict": conflict.reason,
                 "currentVersion": conflict.current_version,
                 "current": current,
                 "next": "Nothing was overwritten. Read `current`, merge if it still makes sense, \
                          and save again with `expectedVersion` set to `currentVersion` — or tell \
                          the user the memory changed under you.",
-            }))
+            });
+            slots.stamp(&mut out, store.context_id());
+            fenced_json(out)
         }
     }
 }
@@ -178,8 +191,9 @@ pub struct SaveParams {
     /// recall flags it `stale`. For preferences that drift.
     #[serde(default, rename = "reviewAfter")]
     pub review_after: Option<String>,
-    /// Which of your bound memories to save into: a `contextId` that `memory_recall`
-    /// or `memory_list` returned. Omit for the default memory.
+    /// Which of your bound memories to save into: its name as the person knows it (for example
+    /// "School"), as `memory_context`, `memory_recall` or `memory_list` show it. Omit for the
+    /// default memory. Always use names, never print ids.
     #[serde(default)]
     pub memory: Option<String>,
 }
@@ -193,8 +207,9 @@ pub struct StatusParams {
     /// The `version` you read, so a change made since is not overridden.
     #[serde(default, rename = "expectedVersion")]
     pub expected_version: Option<u64>,
-    /// Which of your bound memories to use: a `contextId` that `memory_recall`
-    /// or `memory_list` returned. Omit for the default memory.
+    /// Which of your bound memories to use: its name as the person knows it (for example
+    /// "School"), as `memory_context`, `memory_recall` or `memory_list` show it. Omit for the
+    /// default memory. Always use names, never print ids.
     #[serde(default)]
     pub memory: Option<String>,
 }
@@ -232,8 +247,9 @@ pub struct GetParams {
     /// `key` is then the room record's key.
     #[serde(default)]
     pub room: Option<String>,
-    /// Which of your bound memories to use: a `contextId` that `memory_recall`
-    /// or `memory_list` returned. Omit for the default memory.
+    /// Which of your bound memories to use: its name as the person knows it (for example
+    /// "School"), as `memory_context`, `memory_recall` or `memory_list` show it. Omit for the
+    /// default memory. Always use names, never print ids.
     #[serde(default)]
     pub memory: Option<String>,
 }
@@ -242,8 +258,9 @@ pub struct GetParams {
 pub struct ForgetParams {
     /// The memory's key, as returned by `memory_recall`.
     pub key: String,
-    /// Which of your bound memories to use: a `contextId` that `memory_recall`
-    /// or `memory_list` returned. Omit for the default memory.
+    /// Which of your bound memories to use: its name as the person knows it (for example
+    /// "School"), as `memory_context`, `memory_recall` or `memory_list` show it. Omit for the
+    /// default memory. Always use names, never print ids.
     #[serde(default)]
     pub memory: Option<String>,
 }
@@ -275,6 +292,8 @@ pub struct ListParams {
 #[derive(Clone)]
 pub struct MemoryMcp {
     lazy: Arc<LazyStore>,
+    /// The names of the bound memories, read from the VTA on first use.
+    slot_names: Arc<SlotNames>,
     /// Set for a paired agent: the channel, `reply` and `inbox`.
     connect: Option<Arc<ConnectSide>>,
     /// Whether a paired agent's events are pushed as channel events (the Claude Code front-end), or only listed by
@@ -300,6 +319,7 @@ impl MemoryMcp {
     pub fn new(lazy: Arc<LazyStore>) -> Self {
         Self {
             lazy,
+            slot_names: Arc::new(SlotNames::default()),
             connect: None,
             channel: true,
         }
@@ -447,14 +467,31 @@ impl MemoryMcp {
         self.lazy.store().await.map_err(to_mcp)
     }
 
-    /// The store for the bound memory `memory` names, or the default one. A
-    /// memory outside the bound set is the caller's mistake, refused before
-    /// any memory task is sent.
-    async fn store_for(&self, memory: Option<&str>) -> Result<Store, McpError> {
-        self.store()
-            .await?
-            .in_memory(memory)
-            .map_err(|e| McpError::invalid_params(format!("{e:#}"), None))
+    /// The store for the bound memory `memory` names (by name or id), or the default one, with the names of the
+    /// bound memories. A name that matches no single bound memory is the caller's mistake, refused before any memory
+    /// task is sent; a name not found is looked up once more first, in case the person renamed a memory.
+    async fn store_for(&self, memory: Option<&str>) -> Result<(Store, Slots), McpError> {
+        let base = self.store().await?;
+        let mut slots = self.slot_names.slots(&base, false).await;
+        let id = match slots.resolve(memory) {
+            Ok(id) => id.to_string(),
+            Err(_) => {
+                slots = self.slot_names.slots(&base, true).await;
+                slots
+                    .resolve(memory)
+                    .map(str::to_string)
+                    .map_err(|e| McpError::invalid_params(e.message(), None))?
+            }
+        };
+        let store = base
+            .in_memory(Some(&id))
+            .map_err(|e| McpError::invalid_params(format!("{e:#}"), None))?;
+        Ok((store, slots))
+    }
+
+    /// The names of the bound memories, for tools that read across all of them.
+    async fn slots_of(&self, store: &Store) -> Slots {
+        self.slot_names.slots(store, false).await
     }
 
     /// Change a memory's status and report the outcome.
@@ -466,12 +503,12 @@ impl MemoryMcp {
         let key =
             MemoryKey::parse(&p.key).map_err(|e| McpError::invalid_params(e.to_string(), None))?;
         crate::lifecycle::check_reason(&p.reason).map_err(|e| McpError::invalid_params(e, None))?;
-        let store = self.store_for(p.memory.as_deref()).await?;
+        let (store, slots) = self.store_for(p.memory.as_deref()).await?;
         let outcome = store
             .set_status(&key, status, &p.reason, p.expected_version)
             .await
             .map_err(to_mcp)?;
-        outcome_json(&store, outcome)
+        outcome_json(&store, &slots, outcome)
     }
 
     /// Default `limit` for recall. Falls back rather than failing: a caller who
@@ -513,8 +550,11 @@ impl MemoryMcp {
                        shown as such in every later session. \
                        Refused if the name is over 120 characters, the description over 300, the \
                        body over 16 KiB, or there are more than 32 links or a link over 120 \
-                       characters. Saves into the default memory; an agent bound to several \
-                       names another as `memory`.",
+                       characters. Saves into the default memory (the one named General if there is one); an \
+                       agent bound to several names another as `memory`, by the name the person \
+                       gave it. Always refer to memories by name, never print an id, and tell the \
+                       person which memory a save went to (the result's `message`). If they name \
+                       a memory that does not exist, ask which one they mean.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -549,12 +589,12 @@ impl MemoryMcp {
         record
             .check_limits()
             .map_err(|e| McpError::invalid_params(e, None))?;
-        let store = self.store_for(p.memory.as_deref()).await?;
+        let (store, slots) = self.store_for(p.memory.as_deref()).await?;
         let outcome = store
             .save_versioned(&record, p.expected_version)
             .await
             .map_err(to_mcp)?;
-        outcome_json(&store, outcome)
+        outcome_json(&store, &slots, outcome)
     }
 
     #[tool(
@@ -631,8 +671,9 @@ impl MemoryMcp {
                        room, where only the host vouches for it). `sources` narrows where to \
                        look; `unavailable` lists rooms that could not be read. A room record is \
                        what another member wrote, not the user speaking. Recall never writes to \
-                       a room. A personal result's `source.contextId` is the memory it is in; \
-                       pass it as `memory` to the tools that take a key.",
+                       a room. A personal result's `memory.name` is the memory it is in; \
+                       pass that name as `memory` to the tools that take a key, and refer to \
+                       memories by name only, never by id.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn memory_recall(
@@ -654,7 +695,19 @@ impl MemoryMcp {
         let recall = crate::rooms::recall(&store, &sources, &query, kind, limit, &resolver)
             .await
             .map_err(to_mcp)?;
-        let items: Vec<_> = recall.found.iter().map(|f| f.summary()).collect();
+        let slots = self.slots_of(&store).await;
+        let items: Vec<_> = recall
+            .found
+            .iter()
+            .map(|f| {
+                let mut v = f.summary();
+                if let Some(id) = v["source"]["contextId"].as_str().map(str::to_string) {
+                    v["source"]["memory"] = slots.describe(&id);
+                    v["memory"] = slots.describe(&id);
+                }
+                v
+            })
+            .collect();
         let refused: Vec<_> = recall.refused.iter().map(|r| r.to_json()).collect();
         let mut out = serde_json::json!({
             "contextId": store.context_id(),
@@ -667,12 +720,12 @@ impl MemoryMcp {
                 .unavailable
                 .iter()
                 .map(|(room, why)| serde_json::json!({ "roomId": room, "reason": why }));
-            let memories = recall
-                .unavailable_memories
-                .iter()
-                .map(|(memory, why)| serde_json::json!({ "contextId": memory, "reason": why }));
+            let memories = recall.unavailable_memories.iter().map(|(memory, why)| {
+                serde_json::json!({ "contextId": memory, "memory": slots.describe(memory), "reason": why })
+            });
             out["unavailable"] = rooms.chain(memories).collect();
         }
+        slots.note_into(&mut out);
         fenced_json(out)
     }
 
@@ -717,10 +770,11 @@ impl MemoryMcp {
         }
         let key =
             MemoryKey::parse(&p.key).map_err(|e| McpError::invalid_params(e.to_string(), None))?;
-        let store = self.store_for(p.memory.as_deref()).await?;
+        let (store, slots) = self.store_for(p.memory.as_deref()).await?;
         match store.get(&key).await.map_err(to_mcp)? {
             Some(entry) => {
                 let mut v = entry.full();
+                slots.stamp(&mut v, store.context_id());
                 if p.history {
                     let history = store.history(&key).await.map_err(to_mcp)?;
                     v["history"] =
@@ -729,7 +783,7 @@ impl MemoryMcp {
                 fenced_json(v)
             }
             None => Err(McpError::invalid_params(
-                format!("no memory `{key}` in context `{}`", store.context_id()),
+                format!("no memory `{key}` in {}", slots.phrase(store.context_id())),
                 None,
             )),
         }
@@ -751,13 +805,16 @@ impl MemoryMcp {
     ) -> Result<CallToolResult, McpError> {
         let key =
             MemoryKey::parse(&p.key).map_err(|e| McpError::invalid_params(e.to_string(), None))?;
-        let store = self.store_for(p.memory.as_deref()).await?;
+        let (store, slots) = self.store_for(p.memory.as_deref()).await?;
         store.forget(&key).await.map_err(to_mcp)?;
-        ok_json(serde_json::json!({
+        let mut out = serde_json::json!({
             "key": key.to_string(),
             "contextId": store.context_id(),
             "forgotten": true,
-        }))
+            "message": format!("Deleted from {}.", slots.phrase(store.context_id())),
+        });
+        slots.stamp(&mut out, store.context_id());
+        ok_json(out)
     }
 
     #[tool(
@@ -769,8 +826,8 @@ impl MemoryMcp {
                        `refused` lists records that failed their signature check. Unlike recall, \
                        it includes retracted and expired memories, with their `status`; \
                        `stale: true` lists only those due for review or expired. Each summary's \
-                       `contextId` is the memory it is in; pass it as `memory` to the tools that \
-                       take a key.",
+                       `memory.name` is the memory it is in; pass that name as `memory` to the \
+                       tools that take a key, and refer to memories by name only, never by id.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn memory_list(
@@ -785,6 +842,7 @@ impl MemoryMcp {
         let offset = p.offset.unwrap_or(0);
         let store = self.store().await?;
         let spanned = store.list_bound(kind).await.map_err(to_mcp)?;
+        let slots = self.slots_of(&store).await;
         // In bound order, each memory in key order.
         let (mut entries, mut refused) = (Vec::new(), Vec::new());
         for (memory, listing) in spanned.found {
@@ -804,6 +862,7 @@ impl MemoryMcp {
             .map(|(memory, e)| {
                 let mut v = e.summary();
                 v["contextId"] = serde_json::Value::String(memory.clone());
+                v["memory"] = slots.describe(memory);
                 v
             })
             .collect();
@@ -823,16 +882,21 @@ impl MemoryMcp {
             out["unavailable"] = spanned
                 .unavailable
                 .iter()
-                .map(|(memory, why)| serde_json::json!({ "contextId": memory, "reason": why }))
+                .map(|(memory, why)| {
+                    serde_json::json!({ "contextId": memory, "memory": slots.describe(memory), "reason": why })
+                })
                 .collect();
         }
+        slots.note_into(&mut out);
         fenced_json(out)
     }
 
     #[tool(
         description = "Report which VTA trust context these memories live in and how this machine \
-                       authenticates to it. Useful when the user asks where their memories are \
-                       stored, or when a memory call is being refused.",
+                       authenticates to it, and list the memories you can use by name (`memories`, \
+                       and which one new saves go to). Useful when the user asks where their \
+                       memories are stored or which memories you can use, or when a memory call is \
+                       being refused. Refer to memories by name, never by id.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn memory_context(&self) -> Result<CallToolResult, McpError> {
@@ -861,6 +925,21 @@ impl MemoryMcp {
         if !cfg.bound_contexts.is_empty() {
             out["boundContexts"] = serde_json::json!(cfg.bound_contexts);
         }
+        // The memories by name, read once connected; before that, from what an earlier call already read.
+        let mut ids: Vec<&str> = vec![cfg.context_id.as_str()];
+        ids.extend(
+            cfg.bound_contexts
+                .iter()
+                .map(String::as_str)
+                .filter(|c| *c != cfg.context_id),
+        );
+        let slots = match &held {
+            Some(store) => self.slots_of(store).await,
+            None => self.slot_names.peek(&ids).await,
+        };
+        out["memories"] = serde_json::Value::Array(slots.listing());
+        out["newMemoriesGoTo"] = slots.describe(slots.default_id());
+        slots.note_into(&mut out);
         ok_json(out)
     }
 }
@@ -962,7 +1041,7 @@ const MEMORY_INSTRUCTIONS: &str = "Durable memory for this user, stored in their
                  Memories are scoped to one VTA trust context, which is the isolation \
                  boundary: an agent scoped elsewhere cannot see them. Recall ranks on each \
                  memory's one-line description, so write descriptions that say why a memory \
-                 would be worth loading.";
+                 would be worth loading. Refer to memories by the name the person gave them                  (for example \"School\"), never by id, and after a save say which memory it went to.";
 
 /// A paired agent's instructions for a host that polls `inbox` instead of receiving channel events: the same rules
 /// as the channel's, in words that name no host.
@@ -1451,10 +1530,24 @@ mod tests {
     struct Contexts {
         entries: Mutex<BTreeMap<(String, String), (String, u64)>>,
         calls: Mutex<usize>,
+        /// What `contexts/list` answers, as `(id, name)`; `None` refuses it.
+        names: Mutex<Option<Vec<(String, String)>>>,
+        /// How many times `contexts/list` was asked.
+        name_calls: Mutex<usize>,
     }
 
     impl LoopbackSink for Contexts {
         fn dispatch(&self, type_uri: &str, payload: &Value) -> Result<Value, VtaError> {
+            if type_uri.ends_with("/vta/contexts/list/1.0") {
+                *self.name_calls.lock().unwrap() += 1;
+                return match self.names.lock().unwrap().as_ref() {
+                    Some(names) => Ok(json!({ "contexts": names.iter().map(|(id, name)| json!({
+                        "id": id, "name": name, "basePath": format!("/{id}"),
+                        "createdAt": "2026-11-09T00:00:00Z", "updatedAt": "2026-11-09T00:00:00Z",
+                    })).collect::<Vec<_>>() })),
+                    None => Err(VtaError::Validation("permission denied".into())),
+                };
+            }
             *self.calls.lock().unwrap() += 1;
             let ctx = payload["contextId"]
                 .as_str()
@@ -1609,6 +1702,219 @@ mod tests {
             *contexts.calls.lock().unwrap(),
             before,
             "nothing reached the VTA"
+        );
+    }
+
+    /// The bound server, with `contexts/list` answering `names` (`None` refuses it). Ids sort the reverse of names.
+    async fn named_server(names: Option<&[(&str, &str)]>) -> (MemoryMcp, Arc<Contexts>) {
+        let (mcp, contexts) = bound_server().await;
+        *contexts.names.lock().unwrap() = names.map(|n| {
+            n.iter()
+                .map(|(i, n)| (i.to_string(), n.to_string()))
+                .collect()
+        });
+        (mcp, contexts)
+    }
+
+    fn held(contexts: &Contexts) -> Vec<(String, String)> {
+        contexts.entries.lock().unwrap().keys().cloned().collect()
+    }
+
+    #[tokio::test]
+    async fn a_save_by_name_lands_in_that_memory_and_says_so_by_name() {
+        let (mcp, contexts) = named_server(Some(&[("alpha", "Work"), ("beta", "School")])).await;
+        let saved = mcp
+            .memory_save(Parameters(SaveParams {
+                memory: Some("  school ".into()),
+                ..save_params("note", "d", "b", vec![])
+            }))
+            .await
+            .unwrap();
+        assert!(held(&contexts).contains(&("beta".into(), "project/note".into())));
+        let out = saved.content[0].as_text().unwrap().text.clone();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["message"], "Saved to School.");
+        assert_eq!(v["memory"], json!({ "name": "School", "id": "beta" }));
+        // The human text carries no id.
+        assert!(!v["message"].as_str().unwrap().contains("beta"));
+    }
+
+    #[tokio::test]
+    async fn a_save_with_no_memory_goes_to_general_else_the_first_by_name() {
+        // General exists: it wins although its id sorts last.
+        let (mcp, contexts) = named_server(Some(&[("alpha", "Work"), ("beta", "General")])).await;
+        let v: Value = serde_json::from_str(
+            &mcp.memory_save(Parameters(save_params("one", "d", "b", vec![])))
+                .await
+                .unwrap()
+                .content[0]
+                .as_text()
+                .unwrap()
+                .text,
+        )
+        .unwrap();
+        assert_eq!(v["message"], "Saved to General.");
+        assert!(held(&contexts).contains(&("beta".into(), "project/one".into())));
+
+        // No General: the first by name (School), not by id (alpha).
+        let (mcp, contexts) = named_server(Some(&[("alpha", "Work"), ("beta", "School")])).await;
+        mcp.memory_save(Parameters(save_params("two", "d", "b", vec![])))
+            .await
+            .unwrap();
+        assert!(held(&contexts).contains(&("beta".into(), "project/two".into())));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_name_is_refused_naming_the_available_memories_without_ids() {
+        let (mcp, contexts) = named_server(Some(&[("alpha", "Work"), ("beta", "School")])).await;
+        let before = *contexts.calls.lock().unwrap();
+        let err = mcp
+            .memory_save(Parameters(SaveParams {
+                memory: Some("Holidays".into()),
+                ..save_params("note", "d", "b", vec![])
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{err:?}");
+        assert!(err.message.contains("School, Work"), "{}", err.message);
+        assert!(!err.message.contains("alpha") && !err.message.contains("beta"));
+        assert_eq!(*contexts.calls.lock().unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn two_memories_with_one_name_are_ambiguous() {
+        let (mcp, _) = named_server(Some(&[("alpha", "School"), ("beta", "school")])).await;
+        let err = mcp
+            .memory_save(Parameters(SaveParams {
+                memory: Some("SCHOOL".into()),
+                ..save_params("note", "d", "b", vec![])
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("more than one"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn an_id_is_still_accepted_as_the_memory() {
+        let (mcp, contexts) = named_server(Some(&[("alpha", "Work"), ("beta", "School")])).await;
+        mcp.memory_save(Parameters(SaveParams {
+            memory: Some("beta".into()),
+            ..save_params("by id", "d", "b", vec![])
+        }))
+        .await
+        .unwrap();
+        assert!(held(&contexts).contains(&("beta".into(), "project/by-id".into())));
+    }
+
+    #[tokio::test]
+    async fn a_rename_is_picked_up_when_a_name_is_not_found() {
+        let (mcp, contexts) = named_server(Some(&[("alpha", "Work"), ("beta", "School")])).await;
+        mcp.memory_save(Parameters(SaveParams {
+            memory: Some("school".into()),
+            ..save_params("before", "d", "b", vec![])
+        }))
+        .await
+        .unwrap();
+        *contexts.names.lock().unwrap() = Some(vec![
+            ("alpha".into(), "Work".into()),
+            ("beta".into(), "College".into()),
+        ]);
+        mcp.memory_save(Parameters(SaveParams {
+            memory: Some("college".into()),
+            ..save_params("renamed", "d", "b", vec![])
+        }))
+        .await
+        .unwrap();
+        assert!(held(&contexts).contains(&("beta".into(), "project/renamed".into())));
+    }
+
+    #[tokio::test]
+    async fn when_names_cannot_be_read_memory_calls_still_work_and_say_so() {
+        let (mcp, contexts) = named_server(None).await;
+        // The default is the store's own memory, as before; ids still work.
+        let v: Value = serde_json::from_str(
+            &mcp.memory_save(Parameters(save_params("plain", "d", "b", vec![])))
+                .await
+                .unwrap()
+                .content[0]
+                .as_text()
+                .unwrap()
+                .text,
+        )
+        .unwrap();
+        assert!(held(&contexts).contains(&("alpha".into(), "project/plain".into())));
+        assert_eq!(v["memory"]["name"], Value::Null);
+        assert!(!v["message"].as_str().unwrap().contains("alpha"));
+        assert!(
+            v["memoryNamesNote"]
+                .as_str()
+                .unwrap()
+                .contains("ask the person"),
+            "{v}"
+        );
+        mcp.memory_save(Parameters(SaveParams {
+            memory: Some("beta".into()),
+            ..save_params("by id", "d", "b", vec![])
+        }))
+        .await
+        .unwrap();
+        assert!(held(&contexts).contains(&("beta".into(), "project/by-id".into())));
+        // A name cannot be matched, and the refusal says to ask.
+        let err = mcp
+            .memory_save(Parameters(SaveParams {
+                memory: Some("School".into()),
+                ..save_params("x", "d", "b", vec![])
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("ask the person"), "{}", err.message);
+        assert!(!err.message.contains("alpha") && !err.message.contains("beta"));
+        // Nothing was cached: each memory call asks again.
+        assert!(*contexts.name_calls.lock().unwrap() >= 3);
+    }
+
+    #[tokio::test]
+    async fn names_are_read_once_while_they_are_fresh() {
+        let (mcp, contexts) = named_server(Some(&[("alpha", "Work"), ("beta", "School")])).await;
+        for n in ["a", "b", "c"] {
+            mcp.memory_save(Parameters(save_params(n, "d", "b", vec![])))
+                .await
+                .unwrap();
+        }
+        assert_eq!(*contexts.name_calls.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn recall_and_list_show_names_beside_the_ids() {
+        let (mcp, _) = named_server(Some(&[("alpha", "Work"), ("beta", "School")])).await;
+        let recalled = unfence(
+            &mcp.memory_recall(Parameters(RecallParams {
+                query: Some("deploys".into()),
+                kind: None,
+                limit: None,
+                sources: None,
+            }))
+            .await
+            .unwrap(),
+        );
+        assert_eq!(recalled["memories"][0]["memory"]["name"], "School");
+        assert_eq!(
+            recalled["memories"][0]["source"]["memory"]["name"],
+            "School"
+        );
+        let listed = unfence(
+            &mcp.memory_list(Parameters(ListParams {
+                kind: None,
+                limit: None,
+                offset: None,
+                stale: false,
+            }))
+            .await
+            .unwrap(),
+        );
+        assert_eq!(
+            listed["memories"][0]["memory"],
+            json!({ "name": "School", "id": "beta" })
         );
     }
 }
