@@ -67,3 +67,9 @@ only, the agent's verdicts for a typed number, and the entry rule for it; `src/c
 the agent's half to every case. `fingerprint.json` is held by a test in `src/connect/pair_protocol/names.rs` and
 `mediators.json` (the `_m` registry and its link cases) by tests in `src/connect/pair_protocol/registry.rs`. An earlier
 copy of `mediators.json` (the registry alone, without the link cases) is replaced by this one.
+
+`settings-memories.json` is written in this repository (it is not copied from Keyring): the `memories` and
+`defaultMemory` members of the `settings` payload, each as present, absent, blank, not a string, not bound, and beside an
+unknown key, with what the plugin keeps and the slot a save goes to. Keyring copies it unchanged into its own vectors
+and checks its sender against it. `tests/connect_settings_vector.rs` drives this crate's settings parser and slot
+resolution from it.
