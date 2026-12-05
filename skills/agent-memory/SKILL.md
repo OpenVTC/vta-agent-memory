@@ -286,8 +286,11 @@ the number or the link to anyone.
 
 - On a host with no visible terminal, the user runs `pair --notice-file <path>` themselves and reads the link and
   number from that file.
-- An already-paired machine keeps its VTA and administrator. Use `pair --force` only if the user agrees to replace
-  them; it still needs the number.
+- An already-paired machine keeps its VTA and administrator. Running `pair` again for a VTA that already has a
+  working pairing stops and changes nothing, because a new pairing would take the working agent's key. Use
+  `pair --force` only if the user agrees to replace that agent (its old entry on the VTA is removed once the new
+  pairing is confirmed; if that fails the output names the entry for the user to remove in Keyring), or
+  `pair --name <other name>` to add a second agent (give it its own `--config`). It still needs the number.
 - `--pair-mediator <id-or-host>` picks the mediator the pairing messages use (default: Keyring's own).
 - If it says the code expired, the number was wrong, or the VTA or administrator differs from the pin, say so
   plainly and offer to run it again. Do not work around a refusal.

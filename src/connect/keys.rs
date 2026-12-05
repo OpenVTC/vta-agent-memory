@@ -31,6 +31,20 @@ pub fn session_key_for_pairing(vta_did: &str, link_id: &str) -> String {
     format!("connect:{vta_did}@{link_id}")
 }
 
+/// The name `pair` registers an agent under when `--name` is not given.
+pub const DEFAULT_AGENT_NAME: &str = "vta-agent-memory";
+
+/// The slot of the agent called `name` at `vta_did`. The default name keeps the original slot
+/// ([`session_key_for_pairing`]); any other name has a slot of its own, so two agents at one VTA do not share a key.
+pub fn session_key_for_agent(vta_did: &str, name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() || name == DEFAULT_AGENT_NAME {
+        session_key_for_pairing(vta_did)
+    } else {
+        format!("connect:{vta_did}#{name}")
+    }
+}
+
 /// What the agent asks for in the pairing link: the phone shows it on Approve as a starting choice the owner can
 /// change. Names only, never a key or a grant: what is granted is the owner's choice, written by the phone.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +106,13 @@ impl PendingPairing {
             sessions_dir,
             authenticated_at: None,
         }
+    }
+
+    /// The same pairing, kept in the slot `session_key` instead of the VTA's default one (a named agent's own slot).
+    #[must_use]
+    pub fn in_slot(mut self, session_key: String) -> Self {
+        self.session_key = session_key;
+        self
     }
 
     /// Where the record lives, beside the config it leads to.

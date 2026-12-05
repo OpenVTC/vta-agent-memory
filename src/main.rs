@@ -174,7 +174,9 @@ enum Command {
         /// other way round).
         #[arg(long)]
         light_terminal: bool,
-        /// The name this agent registers under, which your phone shows.
+        /// The name this agent registers under, which your phone shows. A name other than the default gives the agent
+        /// a key of its own, so a second agent can be added at the same VTA (point it at its own config with
+        /// `--config`) without replacing the first.
         #[arg(long, default_value = "vta-agent-memory")]
         name: String,
         /// The DID that granted this agent's access (the administrator key on
@@ -198,7 +200,9 @@ enum Command {
         /// registry id or a host. The default is Keyring's own.
         #[arg(long, value_name = "ID_OR_HOST", default_value = "wm")]
         pair_mediator: String,
-        /// Replace a pairing still under way.
+        /// Replace a pairing still under way, or one that already works for this VTA and name (the old agent's entry
+        /// on the VTA is then removed once the new pairing is confirmed; if that fails you are told which entry to
+        /// remove in Keyring). Without it, `pair` stops and changes nothing when this VTA already has a pairing.
         #[arg(long)]
         force: bool,
         /// Also write the pairing link, and then its outcome, to this file (readable by you only): the way to see
@@ -1890,7 +1894,14 @@ async fn pair_d63(c: PairCommand) -> anyhow::Result<()> {
     let (mediator_hint, url) =
         setup::discover_didcomm_endpoint(&vta_did, c.mediator_did.clone(), c.url.clone()).await?;
     let sessions_dir = vta_agent_memory::enrol::sessions_dir()?;
-    let pending = started.park(&vta_did, requested, &c.config_path, sessions_dir)?;
+    let (pending, replaced) = started.park(
+        &vta_did,
+        requested,
+        &c.config_path,
+        sessions_dir,
+        Some(&c.name),
+        c.force,
+    )?;
     println!("\nWaiting for your approval on the phone.");
 
     let onboarding = vti_secrets::onboarding::IntegrationOnboarding::with_default_backend(
@@ -2002,6 +2013,13 @@ async fn pair_d63(c: PairCommand) -> anyhow::Result<()> {
         );
     }
     println!("  config      {}", c.config_path.display());
+    retire_replaced(
+        replaced,
+        &pending.sessions_dir,
+        url.as_deref(),
+        mediator_hint.as_str(),
+    )
+    .await;
     Ok(())
 }
 
@@ -2047,11 +2065,13 @@ async fn pair_v1(c: PairCommand) -> anyhow::Result<()> {
             lifetime_secs: c.lifetime,
             config_path: c.config_path.clone(),
             force: c.force,
+            agent_name: Some(c.name.clone()),
         },
         unix_now(),
         vta_agent_memory::enrol::sessions_dir()?,
     )?;
     let pending = started.pending;
+    let replaced = started.replaced;
     println!("Scan this with Keyring on your phone, or open the link there:\n");
     println!("{}", pair::terminal_qr(&started.link, !c.light_terminal)?);
     println!("  {}\n", started.link);
@@ -2180,7 +2200,45 @@ async fn pair_v1(c: PairCommand) -> anyhow::Result<()> {
         );
     }
     println!("  config      {}", c.config_path.display());
+    retire_replaced(
+        replaced,
+        &pending.sessions_dir,
+        url.as_deref(),
+        mediator_did.as_str(),
+    )
+    .await;
     Ok(())
+}
+
+/// After a `--force` re-pair is confirmed and its configuration saved: remove the old agent's own entry on the VTA,
+/// signed in with the old key. Best effort; when it fails the new pairing stands and the person is told which entry to
+/// remove in Keyring.
+async fn retire_replaced(
+    replaced: Option<vta_agent_memory::connect::pair::Replaced>,
+    sessions_dir: &std::path::Path,
+    url: Option<&str>,
+    mediator_did: &str,
+) {
+    use vta_agent_memory::connect::pair::Retired;
+    let Some(old) = replaced else { return };
+    let onboarding = vti_secrets::onboarding::IntegrationOnboarding::with_default_backend(
+        vta_agent_memory::enrol::SERVICE_NAME,
+        sessions_dir.to_path_buf(),
+        old.stash_key.clone(),
+    );
+    let did = old.did.clone();
+    let outcome = old
+        .retire(onboarding.session_store(), || async {
+            onboarding
+                .connect(url, Some(mediator_did))
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        })
+        .await;
+    match outcome {
+        Retired::Removed => println!("\nThe old agent {did} was removed from your VTA."),
+        Retired::Left(line) => println!("\n{line}"),
+    }
 }
 
 fn print_pending(p: &vta_agent_memory::enrol::PendingEnrolment) {
