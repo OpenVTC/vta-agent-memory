@@ -168,7 +168,7 @@ fn an_inbox_line_becomes_a_channel_event_and_the_cursor_moves_after() {
     );
     assert_eq!(
         event["params"]["meta"],
-        json!({ "seq": 1, "id": line["id"], "kind": "keyring/chat/1.0" })
+        json!({ "seq": "1", "id": line["id"], "kind": "keyring/chat/1.0" })
     );
     // The cursor moved to the line sent.
     assert_eq!(vta_agent_memory::connect::inbox::read_cursor(&paths), 1);
@@ -281,4 +281,57 @@ fn the_inbox_tools_answer_is_the_views_of_the_pending_lines_and_moves_the_cursor
     assert!(shown[1]["content"].as_str().unwrap().contains("hello"));
     assert_eq!(read_cursor(&paths), 2);
     assert!(take_pending_views(&paths).unwrap().is_empty());
+}
+
+fn chat_event(seq: u64) -> vta_agent_memory::connect::inbox::Event {
+    vta_agent_memory::connect::inbox::Event {
+        seq,
+        received_at: "2026-11-28T12:00:00Z".into(),
+        id: "urn:uuid:00000000-0000-4000-8000-000000000001".into(),
+        kind: "keyring/chat/1.0".into(),
+        issuer: "did:key:z6MkChat".into(),
+        issued_at: None,
+        text: Some("hi".into()),
+        payload: None,
+    }
+}
+
+#[test]
+fn every_meta_value_of_a_channel_event_is_a_json_string() {
+    use vta_agent_memory::channel::notification_for;
+    let meta = notification_for(&chat_event(7)).params.unwrap()["meta"].clone();
+    assert_eq!(meta["seq"], json!("7"));
+    for (k, v) in meta.as_object().unwrap() {
+        assert!(v.is_string(), "meta.{k} must be a string for the host");
+    }
+}
+
+#[tokio::test]
+async fn a_line_stays_pending_when_the_connection_drops_after_the_send() {
+    use vta_agent_memory::channel::deliver_pending_settled;
+    use vta_agent_memory::connect::inbox::{Paths, pending, read_cursor};
+    let dir = tempfile::tempdir().unwrap();
+    let config = paired_config(dir.path());
+    let paths = Paths::beside(&config);
+    let line = serde_json::to_value(chat_event(1)).unwrap();
+    std::fs::write(&paths.inbox, format!("{line}\n")).unwrap();
+    // The send returns, then the host refuses it and the connection is gone.
+    let r = deliver_pending_settled(&paths, |_| async { Ok(()) }, || async { false }).await;
+    assert!(r.is_err());
+    assert_eq!(read_cursor(&paths), 0);
+    assert_eq!(pending(&paths).unwrap().len(), 1);
+    // A send that fails outright leaves it pending too.
+    let r = deliver_pending_settled(
+        &paths,
+        |_| async { Err(anyhow::anyhow!("closed")) },
+        || async { true },
+    )
+    .await;
+    assert!(r.is_err());
+    assert_eq!(read_cursor(&paths), 0);
+    // A send that stands moves the cursor.
+    let n = deliver_pending_settled(&paths, |_| async { Ok(()) }, || async { true })
+        .await
+        .unwrap();
+    assert_eq!((n, read_cursor(&paths)), (1, 1));
 }

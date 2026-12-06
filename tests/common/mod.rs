@@ -54,6 +54,11 @@ pub struct FakeMemoryKeyspace {
     pub rooms: Mutex<BTreeMap<String, Vec<Value>>>,
     /// Rooms whose host cannot be reached.
     pub unreachable: Mutex<Vec<String>>,
+    /// The memory contexts the caller's ACL entry is bound to; `None` is every context. A call naming another is
+    /// `permissionDenied`, as the VTA's ACL check answers it (plan D31).
+    pub bound: Mutex<Option<Vec<String>>>,
+    /// The caller's ACL entry was removed (Revoke): every later call is refused.
+    pub revoked: Mutex<bool>,
 }
 
 impl FakeMemoryKeyspace {
@@ -110,6 +115,23 @@ impl LoopbackSink for FakeMemoryKeyspace {
         }
 
         let context_id = field(payload, "contextId")?;
+        let op = type_uri.rsplit('/').nth(1).unwrap_or_default().to_string();
+        if *self.revoked.lock().unwrap() {
+            return Err(VtaError::Rejected {
+                code: format!("vta/memory/{op}:permissionDenied"),
+                message: "no ACL entry for this DID".into(),
+                details: None,
+            });
+        }
+        if let Some(bound) = self.bound.lock().unwrap().as_ref()
+            && !bound.iter().any(|c| c == context_id)
+        {
+            return Err(VtaError::Rejected {
+                code: format!("vta/memory/{op}:permissionDenied"),
+                message: "the ACL entry does not allow this context".into(),
+                details: None,
+            });
+        }
         if let Some(granted) = self.granted.lock().unwrap().as_ref() {
             let purpose = payload.get("purpose").and_then(Value::as_str);
             let ok = match purpose {
@@ -117,7 +139,6 @@ impl LoopbackSink for FakeMemoryKeyspace {
                 None => granted.len() == 1,
             };
             if !ok {
-                let op = type_uri.rsplit('/').nth(1).unwrap_or_default().to_string();
                 return Err(VtaError::Rejected {
                     code: format!("vta/memory/{op}:purposeNotGranted"),
                     message: "this entry does not grant the purpose".into(),

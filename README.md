@@ -66,6 +66,47 @@ whichever real binary `cargo install` produced. That is what makes a
 marketplace install work, where the plugin directory is a fresh clone with no
 build artifacts in it. Override the lookup with `$VTA_AGENT_MEMORY_BIN`.
 
+### Chat push needs this flag
+
+Messages from Keyring reach the Claude Code session as pushed events only when Claude Code is started with the
+development-channels flag, naming this plugin:
+
+```bash
+claude --dangerously-load-development-channels plugin:vta-agent-memory@vta-agent-memory
+```
+
+The value is `plugin:<plugin>@<marketplace>`, the same name as the `claude plugin install` line above (checked against
+Claude Code 2.1.334, whose `--help` does not list the flag but whose binary accepts it). Without it Claude Code logs
+`Channel notifications skipped ... not in --channels list for this session` (in its own name for the server,
+`plugin:vta-agent-memory:vta-memory`), nothing is pushed, and messages are only seen when the model calls the `inbox`
+tool or you run `vta-agent-memory inbox`. Memory tools and `reply` are unaffected.
+
+It is a *development* channel because Claude Code only lets a plugin push into a session if the plugin is on its
+approved channels list, and this one is not (Claude Code's own message: "not on the approved channels allowlist (use
+--dangerously-load-development-channels for local dev)"). The flag is the per-session override for a
+plugin you chose to run. An organisation can approve the plugin instead (the `allowedChannelPlugins` and
+`channelsEnabled` settings in managed settings); no other approval route is known here.
+
+### One serve per agent: install at project scope
+
+Installed at user scope, every Claude Code session on the machine starts its own `serve` as the same agent. Only one
+can own the agent's chat, so the first holds it and every later one goes to standby: its memory tools work, but it
+starts no chat and prints `another serve already holds this agent's chat (started <time>, pid N); this one will not
+run chat.` `vta-agent-memory status` shows the holder as `chatHeldBy`. A holder that dies releases the chat at once;
+the next `serve` to start takes it.
+
+To have chat in exactly the session you want, install the plugin at project scope in one folder instead of user scope:
+
+```bash
+cd ~/path/to/the-one-folder
+claude plugin marketplace add OpenVTC/vta-agent-memory
+claude plugin install vta-agent-memory@vta-agent-memory --scope project
+claude --dangerously-load-development-channels plugin:vta-agent-memory@vta-agent-memory
+```
+
+If you already installed at user scope, remove that first: `claude plugin uninstall vta-agent-memory@vta-agent-memory
+--scope user`.
+
 ### Enrol this machine
 
 Two phases, because **the machine holding your memories should not also hold an
@@ -327,6 +368,11 @@ vault, gated on different capabilities on purpose.
 vta-agent-memory setup [--vta <did:… | pnm-name>] [--context <id>] [--use-session] [--force]
 vta-agent-memory serve                       # MCP over stdio (the default)
 vta-agent-memory serve --room                # the room-only session's server: room_inbox and room_reply only
+vta-agent-memory serve --no-channel          # for an MCP host other than Claude Code: nothing pushed; poll `inbox`, answer with `reply`
+vta-agent-memory status                      # what this machine's agent-connect state is, and which serve holds the chat (`chatHeldBy`)
+vta-agent-memory daemon [--turn-timeout S] -- <turn command> [args]   # headless: each message from Keyring is one turn
+vta-agent-memory daemon --provider NAME [--model M]   # headless, with a model CLI as the turn: claude, codex, ollama, llm
+vta-agent-memory pair --notice-file FILE     # also write the pairing link and its outcome to FILE (owner-only), for a headless host
 vta-agent-memory room-session [--print] [-- <claude args>]   # start the room-only session (a paired agent's rooms)
 vta-agent-memory recall [--query Q] [--type T] [--limit N] [--full] [--format text|json]
 vta-agent-memory list [--type T]
@@ -341,6 +387,26 @@ vta-agent-memory doctor
 memory tools, no memories loaded, room events only. **It signs in on its own.** It has a Claude Code configuration
 folder of its own, so its first run asks you to log in. A sign-in held in your environment (an `ANTHROPIC_*` key or
 an OAuth token variable) is not passed to it. `--print` shows the command, starting with `env -i`, without running it.
+
+`daemon` runs a paired agent with no terminal and no MCP host (agent connect step 7.19). It owns the agent's
+mediator session as `serve` does, so run one or the other for an agent, never both. Each message from your Keyring
+that the sender gate accepts becomes one turn of the **turn command**: any program that runs one model turn. It reads
+one JSON line on stdin (`kind`, `senderRole`, `fromDid`, `content`, the fenced message, and `instructions`) and writes
+its answer on stdout. A non-empty answer to your own chat message goes back to your Keyring, as the `reply` tool
+would send it. The daemon contains no model SDK and reads no sign-in; the turn command brings its own. Each message
+is handed on at most once: a turn that fails, or runs past `--turn-timeout` (300 s by default), is logged and not
+run again. A turn command cannot have its tools denied, so another room member's mention is never handed to it, even
+with "Answers other people" on. Rooms are not read by the daemon. To keep it running across logouts and reboots, run
+it under a service manager, for example a systemd user unit with
+`ExecStart=/path/to/vta-agent-memory daemon -- /path/to/turn-command` and `Restart=on-failure` (with
+`loginctl enable-linger`). To pair a headless host, run `pair --notice-file FILE` there and read the link from FILE;
+the approval stays on your phone.
+
+`daemon --provider NAME` runs a model CLI in print mode as the turn command, in place of one you write (agent connect
+step 7.25): `claude` (`claude -p`), `codex` (`codex exec -`), `ollama` (`ollama run MODEL`, which needs `--model`) or
+`llm` (`llm -m MODEL`). The CLI must be on `PATH` and signed in on its own. It reads the message as a plain prompt on
+stdin and its stdout is the answer. Which hosts and providers pass the conformance suite, offline and live, and on
+which versions, is recorded in [`docs/host-matrix.md`](docs/host-matrix.md).
 
 `recall --format json` emits the `hookSpecificOutput.additionalContext` envelope
 Claude Code reads from a `SessionStart` hook. That is why this is a CLI as well

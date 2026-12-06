@@ -115,6 +115,10 @@ pub enum Dropped {
     NotJson,
     /// JSON, but no envelope in its `body`, or the message and envelope disagree on the type.
     NotAnEnvelope(String),
+    /// A DIDComm problem report that is not from the mediator this session signed in through (the owner takes that
+    /// mediator's own reports as refusals before the inbox sees anything). Its code and comment, for the log, and who
+    /// it says it is from: not a chat message, and not an envelope that failed a check.
+    ProblemReport { from: String, detail: String },
     /// The agent has not been introduced to Keyring's chat identity yet.
     NotIntroduced,
     /// A type the inbox does not take from Keyring.
@@ -183,6 +187,20 @@ impl Inbox {
         let Ok(message) = serde_json::from_str::<Value>(raw) else {
             return Ok(Err(Dropped::NotJson));
         };
+        if message.get("type").and_then(Value::as_str) == Some(super::mediator::PROBLEM_REPORT) {
+            let from: String = message
+                .get("from")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .chars()
+                .take(120)
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            return Ok(Err(Dropped::ProblemReport {
+                from,
+                detail: super::mediator::report_detail(&message),
+            }));
+        }
         let Some(doc) = message.get("body").filter(|b| b.is_object()) else {
             return Ok(Err(Dropped::NotAnEnvelope(
                 "the message has no body".into(),
@@ -194,9 +212,18 @@ impl Inbox {
             .unwrap_or_default()
             .to_string();
         if message.get("type").and_then(Value::as_str) != Some(kind.as_str()) {
-            return Ok(Err(Dropped::NotAnEnvelope(
-                "the message's type is not its envelope's".into(),
-            )));
+            // The message's own type goes in the log (cut and cleaned: it is the sender's), so a drop can be told apart.
+            let got: String = message
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .chars()
+                .take(120)
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            return Ok(Err(Dropped::NotAnEnvelope(format!(
+                "the message's type is not its envelope's (message type: {got:?})"
+            ))));
         }
         // P1's wire contract: the DIDComm `id` is the envelope's too, as Keyring's carrier sends it.
         if message.get("id").and_then(Value::as_str).is_none() || message.get("id") != doc.get("id")

@@ -1,0 +1,71 @@
+# The provider and host matrix (agent connect step 7.25)
+
+The Keyring agent-connect plan (§3.18, step 7.25, test `agent-connect-p2-matrix`) asks for provider adapters on the
+headless daemon, and for at least three host or model combinations that pass the conformance suite of step 7.24. The
+combinations tested, and their versions, are recorded here.
+
+The suite is in `tests/conformance.rs`: pairing, chat in, a non-owner message dropped, chat out, a memory refused
+outside the bound set, and revoke refused on the next call. Each combination runs the whole suite. Only the
+front-end changes between them. The core (the owner process, sender gate, inbox, reply and store) is the same in
+every cell.
+
+## Provider adapters
+
+`vta-agent-memory daemon --provider NAME [--model MODEL]` runs a model CLI in print mode as the turn command
+(`src/provider.rs`). The CLI must be on `PATH` and signed in on its own; the daemon reads no key and links no vendor
+library. The event is given to the CLI as a plain prompt on stdin: the instructions, the header lines `kind:`,
+`senderRole:` and `fromDid:`, then the fenced message. Its stdout is the answer. Only an answer to the owner's own
+chat is sent back to Keyring.
+
+| Name | Runs | Model |
+|---|---|---|
+| `claude` | `claude -p --output-format text [--model M]` | optional |
+| `codex` | `codex exec --skip-git-repo-check [-m M] -` | optional |
+| `ollama` | `ollama run M` | required |
+| `llm` | `llm [-m M]` (any model its plugins reach) | optional |
+
+`daemon -- <turn command>` still runs any other program, with the JSON line as input (step 7.19).
+
+**Assumption (plan §11 Q6 (f), still open):** the daemon drives a model through a CLI and has no SDK dependency, as
+step 7.19 assumed. An in-process SDK binding, if the maintainers choose one, would be another `HostContract`
+implementation behind a feature, and would get its own rows here.
+
+## Offline (CI)
+
+Each row runs the whole suite in CI on every push, on macOS, with `--all-features`.
+Keyring, the mediator and the VTA are in-process doubles. In the provider rows, the CLI is a stand-in run by
+`/bin/sh` with the adapter's own arguments. It keeps its argv and the prompt it read, and prints a fixed answer. So the
+row checks the adapter's command line, the prompt's header and fence, and that the answer to the owner's chat, and
+nothing else, goes back as the reply. No model runs in these rows.
+
+| Host | Front-end | Model | Result | Test |
+|---|---|---|---|---|
+| Claude Code | `serve` (channel notifications) | the host's | PASS (CI) | `the_claude_code_channel_passes_the_conformance_suite` |
+| Generic MCP client | `serve --no-channel` (polls `inbox`) | the host's | PASS (CI) | `a_generic_mcp_client_polling_the_inbox_passes_the_conformance_suite` |
+| Headless daemon | `daemon -- <turn command>` (JSON line) | the command's | PASS (CI) | `the_headless_daemon_passes_the_conformance_suite` |
+| Headless daemon | `--provider claude` (stand-in CLI) | none | PASS (CI) | `the_daemon_with_the_claude_provider_passes_the_conformance_suite` |
+| Headless daemon | `--provider codex` (stand-in CLI) | none | PASS (CI) | `the_daemon_with_the_codex_provider_passes_the_conformance_suite` |
+| Headless daemon | `--provider ollama` (stand-in CLI) | none | PASS (CI) | `the_daemon_with_the_ollama_provider_passes_the_conformance_suite` |
+| Headless daemon | `--provider llm` (stand-in CLI) | none | PASS (CI) | `the_daemon_with_the_llm_provider_passes_the_conformance_suite` |
+
+Recorded at `vta-agent-memory` 0.8.3. "PASS (CI)" means CI was green on the commit that added the row.
+`the_matrix_record_has_a_row_for_every_host_and_provider` fails if an adapter has no row here.
+
+## Live
+
+A live cell runs the P0 exit demo on the lab with a real host or CLI and a real model. Record the date, the CLI's
+version (`--version`), the model, and the `vta-agent-memory` commit. None has been run yet. A cell stays NOT RUN until
+a lab run fills it, and the test above refuses a PASS with no version.
+
+| Host | Front-end | CLI version | Model | Result | Date and commit |
+|---|---|---|---|---|---|
+| Claude Code | `serve` | | | NOT RUN | |
+| Generic MCP client | `serve --no-channel` | | | NOT RUN | |
+| Headless daemon | `daemon --provider claude` | | | NOT RUN | |
+| Headless daemon | `daemon --provider codex` | | | NOT RUN | |
+| Headless daemon | `daemon --provider ollama` | | | NOT RUN | |
+| Headless daemon | `daemon --provider llm` | | | NOT RUN | |
+
+The exit of step 7.25 ("the model-agnostic claim is evidenced on three combinations") is met offline by the rows
+above. The live claim waits for at least three of these cells. Out of the claim, as in §3.18: the quality of a
+model's answers, and the host-specific tool-denying hook.

@@ -27,6 +27,9 @@ pub const NOTIFICATION: &str = "notifications/claude/channel";
 /// How often the inbox is looked at for new lines.
 pub const WATCH_EVERY: Duration = Duration::from_secs(2);
 
+/// How long the connection must stand after a push before the line counts as taken in by the host.
+pub const SETTLE: Duration = Duration::from_millis(500);
+
 /// The protocol versions this server speaks: every one rmcp knows with an `initialize` handshake, and not 2026-07-28.
 pub const SUPPORTED: [ProtocolVersion; 4] = [
     ProtocolVersion::V_2024_11_05,
@@ -81,7 +84,8 @@ pub fn event_view(event: &Event) -> Value {
 /// One inbox line as a channel notification: [`event_view`]'s `content`, and its identifiers in `meta`.
 pub fn notification_for(event: &Event) -> CustomNotification {
     let view = event_view(event);
-    let mut meta = json!({ "seq": view["seq"], "id": view["id"], "kind": view["kind"] });
+    // The host's channel schema takes every `meta` value as a string (a number is refused and drops the connection).
+    let mut meta = json!({ "seq": event.seq.to_string(), "id": view["id"], "kind": view["kind"] });
     if let Some(role) = view.get("senderRole") {
         meta["senderRole"] = role.clone();
     }
@@ -115,12 +119,21 @@ pub fn refusal_notification(refusal: &crate::connect::mediator::SendRefusal) -> 
     CustomNotification::new(
         NOTIFICATION,
         Some(json!({
-            "content": format!(
-                "This agent's last reply to Keyring may not have arrived. {}",
-                refusal.line()
-            ),
+            "content": refusal_content(refusal),
             "meta": { "kind": SEND_REFUSED },
         })),
+    )
+}
+
+/// The same refusal as the `inbox` tool lists it for a host with no channel: its kind and the same fixed words.
+pub fn refusal_view(refusal: &crate::connect::mediator::SendRefusal) -> Value {
+    json!({ "kind": SEND_REFUSED, "content": refusal_content(refusal) })
+}
+
+fn refusal_content(refusal: &crate::connect::mediator::SendRefusal) -> String {
+    format!(
+        "This agent's last reply to Keyring may not have arrived. {}",
+        refusal.line()
     )
 }
 
@@ -137,10 +150,27 @@ fn control_line(kind: &str) -> &'static str {
 
 /// Send every line after the cursor, in order, moving the cursor after each one sent. Stops at the first that could
 /// not be sent, so it is sent again next time. Returns how many were sent.
-pub async fn deliver_pending<F, Fut>(paths: &Paths, mut send: F) -> anyhow::Result<usize>
+pub async fn deliver_pending<F, Fut>(paths: &Paths, send: F) -> anyhow::Result<usize>
 where
     F: FnMut(CustomNotification) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    deliver_pending_settled(paths, send, || async { true }).await
+}
+
+/// [`deliver_pending`], moving the cursor only once `settled` says the connection still stands after the send. A host
+/// that refuses a push answers after the write has returned and then drops the connection, so a send that returned is
+/// not yet a line the session has: when `settled` is false the line stays pending and is sent again.
+pub async fn deliver_pending_settled<F, Fut, S, SFut>(
+    paths: &Paths,
+    mut send: F,
+    settled: S,
+) -> anyhow::Result<usize>
+where
+    F: FnMut(CustomNotification) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+    S: Fn() -> SFut,
+    SFut: std::future::Future<Output = bool>,
 {
     let mut sent = 0;
     for event in pending(paths)? {
@@ -150,6 +180,12 @@ where
             continue;
         }
         send(notification_for(&event)).await?;
+        if !settled().await {
+            anyhow::bail!(
+                "the connection dropped after line {} was sent; it stays pending",
+                event.seq
+            );
+        }
         advance_cursor(paths, event.seq)?;
         sent += 1;
     }
@@ -174,14 +210,24 @@ pub async fn watch(
         {
             tracing::warn!(error = %e, "the channel could not report a refused send");
         }
-        let delivered = deliver_pending(&paths, |n| {
-            let peer = peer.clone();
-            async move {
-                peer.send_notification(ServerNotification::CustomNotification(n))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))
-            }
-        })
+        let delivered = deliver_pending_settled(
+            &paths,
+            |n| {
+                let peer = peer.clone();
+                async move {
+                    peer.send_notification(ServerNotification::CustomNotification(n))
+                        .await
+                        .map_err(|e| anyhow::anyhow!("{e}"))
+                }
+            },
+            || {
+                let peer = peer.clone();
+                async move {
+                    tokio::time::sleep(SETTLE).await;
+                    !peer.is_transport_closed()
+                }
+            },
+        )
         .await;
         if let Err(e) = delivered {
             tracing::warn!(error = %e, "the channel could not deliver an event; it is tried again");

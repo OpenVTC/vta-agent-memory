@@ -137,6 +137,8 @@ pub fn status(config_path: &Path) -> Value {
         "granter": granter,
         "inbox": { "lines": events.len(), "notYetShown": events.iter().filter(|e| e.seq > cursor).count() },
         "settings": load(&paths.settings),
+        "chatHeldBy": crate::connect::holder::current(&crate::connect::holder::path_beside(config_path))
+            .map(|h| json!({ "pid": h.pid, "startedAt": h.started_at, "summary": format!("serve (pid {}) holds this agent's chat, started {}", h.pid, h.started_at.format("%Y-%m-%d %H:%M:%S UTC")) })),
         "note": "Read from this machine's files; nothing was contacted. The session that owns the agent's mediator socket is `serve`.",
     })
 }

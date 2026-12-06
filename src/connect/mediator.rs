@@ -14,7 +14,8 @@
 //!
 //! **The mediator's refusals of a send** come back as a DIDComm problem report (`e.p.<code>`), threaded by `pthid`
 //! to a message id the SDK does not return, so they are classified by their code alone ([`SendRefusal`]):
-//! `authorization.send_forwarded` (no self-grant), `authorization.send` (a deny default), and `limits.queue.*` (the
+//! `authorization.send_forwarded` (no self-grant), `authorization.send` (a deny default), `delivery.refused` (the next
+//! hop has no account there, likely: Keyring is not accepting relayed messages yet), and `limits.queue.*` (the
 //! recipient's queue is full; the starter mediator refuses the 51st undelivered message, and over a socket there is
 //! no `Retry-After`, so [`QUEUE_FULL_WAIT`] is the plan's measured 30 s).
 //!
@@ -134,6 +135,20 @@ pub enum SendRefusal {
     SendNotAllowed,
     /// `limits.queue.*`: wait and try again; the send was not taken.
     QueueFull(QueueScope),
+    /// `delivery.refused` (`e.p.delivery.refused`, HTTP 403): the mediator would not carry a send to the next hop. On
+    /// the wallet mailbox this is measured (production probe, 2026-12-02: reproduced): the forward's next hop has no
+    /// account on that mediator. On another mediator that is the likely cause, not a measured one. Held like a full
+    /// queue: nothing changes on this side.
+    DeliveryRefused,
+    /// `websocket.duplicate-channel`: not a refusal of a send. The mediator allows one websocket per DID and tells the
+    /// socket it displaced that a newer one for the same DID replaced it (`handlers/websocket/reports.rs`,
+    /// `CloseReason::Replaced`). Something else on this machine, or another machine, connected as this agent: the
+    /// session-start memory hook and a second Claude Code session each connect as the agent (read from the code, not
+    /// measured). The session reconnects by itself; sends wait a moment so the two do not talk over each other.
+    SocketReplaced,
+    /// `websocket.duplicate-channel-refused`: the same, on a mediator that keeps the older socket and refuses the
+    /// newer one. This session is the newer one, and it is not connected until the other lets go.
+    SocketRefused,
     /// Any other problem report from the mediator, with its code (empty when it had none): held like a full queue,
     /// because whether it refused a send of ours is not known.
     Unclassified(String),
@@ -147,6 +162,24 @@ impl SendRefusal {
             Self::QueueFull(_) => {
                 "Your phone has too many of this agent's messages waiting. The next one goes when it has caught up."
             }
+            Self::DeliveryRefused => {
+                "Keyring isn't accepting relayed messages yet: the mediator refused delivery because the next hop (on \
+                 Keyring's own mailbox, Keyring's chat key) has no account there, or on another mediator most likely \
+                 for that reason. Update the Keyring app on the phone to the current build, then try again later. The \
+                 next message waits a moment before it goes."
+            }
+            Self::SocketReplaced => {
+                "Another connection for this agent's identity took over the mediator socket (a second Claude Code \
+                 session, another vta-agent-memory process, or the same agent on another machine). This session \
+                 reconnects by itself and the next message waits a moment. If it keeps happening, close the other \
+                 session or process that uses this agent."
+            }
+            Self::SocketRefused => {
+                "The mediator already has a live connection for this agent's identity, so this session's connection \
+                 was refused and nothing is sent from here until the other lets go. Close the other Claude Code \
+                 session or vta-agent-memory process that uses this agent (it may be on another machine), then try \
+                 again."
+            }
             Self::Unclassified(_) => {
                 "Your mediator turned down something this agent sent, for a reason this plugin doesn't know. The next \
                  message waits a moment before it goes."
@@ -158,7 +191,14 @@ impl SendRefusal {
     /// collects, so it counts as "not taken yet" rather than as a refusal, and the crate's rule of no retry after a
     /// refusal is kept. An unclassified report is held the same way, because a hold is the side that can be undone.
     pub fn is_temporary(&self) -> bool {
-        matches!(self, Self::QueueFull(_) | Self::Unclassified(_))
+        matches!(
+            self,
+            Self::QueueFull(_)
+                | Self::DeliveryRefused
+                | Self::SocketReplaced
+                | Self::SocketRefused
+                | Self::Unclassified(_)
+        )
     }
 }
 
@@ -184,8 +224,44 @@ pub fn send_refusal(message: &Value, mediator_did: &str) -> Option<SendRefusal> 
         "limits.queue.peer" => SendRefusal::QueueFull(QueueScope::Peer),
         "limits.queue.sender" => SendRefusal::QueueFull(QueueScope::Sender),
         "limits.queue.recipient" => SendRefusal::QueueFull(QueueScope::Recipient),
-        _ => SendRefusal::Unclassified(raw.to_string()),
+        "delivery.refused" => {
+            tracing::warn!(detail = %report_detail(message), "the mediator refused delivery of a send");
+            SendRefusal::DeliveryRefused
+        }
+        "duplicate-channel" => {
+            tracing::warn!(detail = %report_detail(message), "another connection for this agent replaced this session's mediator socket");
+            SendRefusal::SocketReplaced
+        }
+        "duplicate-channel-refused" => {
+            tracing::warn!(detail = %report_detail(message), "the mediator refused this session's socket: another one for this agent is live");
+            SendRefusal::SocketRefused
+        }
+        _ => {
+            // The terminal line cannot say why, so the log does: the code and the mediator's own comment.
+            tracing::warn!(detail = %report_detail(message), "a problem report from the mediator this plugin does not classify");
+            SendRefusal::Unclassified(raw.to_string())
+        }
     })
+}
+
+/// The code and comment of a problem report, for the log: `code=<code> comment=<comment>`, each as the mediator wrote
+/// it (a missing one shows as empty), the comment cut to 200 characters and control characters turned to spaces.
+pub fn report_detail(message: &Value) -> String {
+    let field = |pointer: &str| {
+        message
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .chars()
+            .take(200)
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect::<String>()
+    };
+    format!(
+        "code={} comment={}",
+        field("/body/code"),
+        field("/body/comment")
+    )
 }
 
 /// Where the owner hands every message that is not a refusal of its own sends: the inbox, which verifies each

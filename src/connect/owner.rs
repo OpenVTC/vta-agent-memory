@@ -55,6 +55,34 @@ pub fn introduction_path(config_path: &Path) -> PathBuf {
     config_path.with_file_name("connect-introduction.json")
 }
 
+/// What identifies the pairing `serve` is running on: the config and the granter file as their bytes, and the chat
+/// identity the introduction names. A new pairing rewrites the first two, and a re-pair to another chat identity
+/// changes the third, so a changed value means the running owner is for a pairing that is gone. A file that is not
+/// there counts as empty.
+///
+/// The introduction counts by its `chatDid` only, not its bytes: the running owner writes that file itself whenever
+/// Keyring introduces itself again, and a byte compare made every such re-introduction look like a new pairing, which
+/// tore the session down and reset the store under memory calls in flight.
+pub fn pairing_fingerprint(config_path: &Path) -> Vec<u8> {
+    let mut out = Vec::new();
+    for path in [config_path.to_path_buf(), granter_path(config_path)] {
+        out.extend(std::fs::read(&path).unwrap_or_default());
+        out.push(0);
+    }
+    let chat_did = std::fs::read(introduction_path(config_path))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .and_then(|v| {
+            v.get("chatDid")
+                .and_then(|d| d.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    out.extend(chat_did.into_bytes());
+    out.push(0);
+    out
+}
+
 /// The messages the owner has queued and not yet seen sent, kept so a restart sends them.
 ///
 /// **At least once, up to the mediator.** A message leaves the file only when the session reports it sent
@@ -681,6 +709,11 @@ impl InboundSink for Owner {
                         "inbox: kept a VDC grant, and did not accept it"
                     )
                 }
+                Ok(Handled::Dropped(Dropped::ProblemReport { from, detail })) => tracing::warn!(
+                    %from,
+                    %detail,
+                    "inbox: a problem report, not from the mediator this session signed in through; not a chat message"
+                ),
                 Ok(Handled::Dropped(d)) => tracing::warn!(dropped = ?d, "inbox: dropped"),
                 Ok(Handled::RoomOfferNotRecorded(e, why)) => {
                     tracing::warn!(seq = e.seq, %why, "inbox: kept a room offer, not yet recorded; it is applied again at the next start")
@@ -877,5 +910,54 @@ pub async fn run_reconnecting<S: SessionSource>(
         wait = next_backoff(wait, source.now().saturating_duration_since(started));
         tracing::warn!(%why, wait_secs = wait.as_secs(), "the agent's mediator session is down; reconnecting");
         source.sleep(wait).await;
+    }
+}
+
+#[cfg(test)]
+mod pairing_fingerprint_tests {
+    use super::*;
+
+    #[test]
+    fn changes_with_the_introduction_or_granter_and_not_otherwise() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.json");
+        std::fs::write(&cfg, "{}").unwrap();
+        let before = pairing_fingerprint(&cfg);
+        assert_eq!(
+            before,
+            pairing_fingerprint(&cfg),
+            "stable while nothing changes"
+        );
+        std::fs::write(introduction_path(&cfg), "{\"chatDid\":\"did:example:a\"}").unwrap();
+        let first = pairing_fingerprint(&cfg);
+        assert_ne!(before, first, "a new introduction is a new pairing");
+        std::fs::write(introduction_path(&cfg), "{\"chatDid\":\"did:example:b\"}").unwrap();
+        assert_ne!(
+            first,
+            pairing_fingerprint(&cfg),
+            "a re-pair to another chat identity"
+        );
+        std::fs::write(granter_path(&cfg), "{}").unwrap();
+        assert_ne!(first, pairing_fingerprint(&cfg));
+    }
+
+    #[test]
+    fn keyring_introducing_itself_again_is_not_a_new_pairing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.json");
+        std::fs::write(&cfg, "{}").unwrap();
+        std::fs::write(
+            introduction_path(&cfg),
+            "{\"chatDid\":\"did:example:a\",\"issuedAt\":\"2026-12-05T00:00:00Z\"}",
+        )
+        .unwrap();
+        let before = pairing_fingerprint(&cfg);
+        // The owner rewrites the file for the same chat identity: same pairing.
+        std::fs::write(
+            introduction_path(&cfg),
+            "{\"chatDid\":\"did:example:a\",\"issuedAt\":\"2026-12-06T00:00:00Z\"}",
+        )
+        .unwrap();
+        assert_eq!(before, pairing_fingerprint(&cfg));
     }
 }

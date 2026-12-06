@@ -10,6 +10,7 @@
 
 pub mod agent_enrol;
 pub mod envelope;
+pub mod holder;
 pub mod host;
 pub mod inbox;
 pub mod introduction;
