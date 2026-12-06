@@ -1,0 +1,28 @@
+# Agent connect fixtures
+
+`links-scopes.json` is copied unchanged from the Keyring wallet repository
+(`berkmancenter/keyring-wallet`, `tsp-reference/ref-25-agent-pairing/fixtures/links-scopes.json`,
+at commit `aaf1a5063`, wallet pull request #1067): the fallback pairing link's byte length for each scope an agent
+can ask for, measured by that repository's reference rung for a 56-byte `did:key`, a 22-character request id and a
+10-digit deadline. This crate's link builder is held to the same bytes, so the two encoders cannot drift.
+
+`control-messages.json` is copied unchanged from the same repository
+(`packages/core/src/modules/connected-agents/vectors/control-messages.json`, wallet pull request #1074, commit
+`5eb63c870`; draft until the plan owner's own confirmation). It is generated there by
+`scripts/agent-connect/control_message_vectors.py`, independent of both sides. `tests/connect_vectors_verify_upstream.rs`
+runs this crate's own Trust Task proof verifier (`vta-sdk`'s) over it: the second party to the proof construction.
+
+`introduction.json` is copied unchanged from the same repository
+(`packages/core/src/modules/connected-agents/vectors/introduction.json`, wallet pull request #1142,
+merged into `feat/agent-connect` as `43e7f34ad`; this copy is the file as of `904cb520d` on that branch, #1148's
+squash, which corrected the order's wording: blob `11f67d3a1455752406932255922e2406568cbb11`, so `git hash-object` against it is
+the whole check). It is generated there by `scripts/agent-connect/control_message_vectors.py --introduction`:
+Keyring's introduction to a paired agent, signed by the agent's ACL entry's granter (plan §11 Q7, option 3).
+`tests/connect_introduction.rs` holds this crate's check to every case.
+
+`vdc.json` is copied unchanged from the same repository (`packages/core/src/modules/connected-agents/vectors/vdc.json`,
+wallet pull request #1148, squashed into `feat/agent-connect` as `904cb520d`; blob `c1c36e1ef0a8b5541350ee875f2a000261e2e625`,
+so `git hash-object` against it is the whole check), generated there by
+`scripts/agent-connect/control_message_vectors.py --vdc`: the owner's VDC grant to a paired agent, its digest, the
+agent's acceptance, and what a receiver refuses. `tests/connect_vdc.rs` holds this crate's grant check and acceptance
+to it.

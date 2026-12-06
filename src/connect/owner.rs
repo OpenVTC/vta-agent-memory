@@ -1,0 +1,515 @@
+//! The owner of the agent's one mediator session, as `serve` runs it: everything that arrives for `K_a` goes either
+//! to the introduction check or to the inbox, and the mediator's refusals of the agent's sends go to the outbox and the
+//! log (al-5 finding 6, option (a); [`super::mediator`]).
+//!
+//! **The introduction first.** Until Keyring's introduction (plan §11 Q7, option 3; [`super::introduction`]) has been
+//! accepted, the agent does not know `chatDid`, and the inbox takes nothing. An introduction is accepted only from the
+//! entry's **granter**, and the agent has no VTA answer that names it today: `auth/whoami/0.1` carries no `createdBy`
+//! and `acl/show/0.3` is for managers only, at vta-service 0.84.0 and at 0.87.2. So the granter comes from
+//! `connect-granter.json`, written by `deviceEnrol`'s `redeem` once that path exists, or **declared by hand** (`pair
+//! --granter-did`), which a lab run records as a fixture deviation. With no granter, every introduction is refused and
+//! said so in the log.
+//!
+//! **The envelope rules the introduction check does not apply** are applied here, before and after it, as for every
+//! other document ([`super::envelope`]): the DIDComm `type` and `id` must be the document's (P1's wire contract), the
+//! id a `urn:uuid` (both before the proof, since each only refuses), and, once the proof has verified, the type's and
+//! the payload's version major 1. `introduction::check` keeps its own rules and their order (proof first).
+//!
+//! **Files**, all owner-only and beside the configuration: `connect-granter.json`, `connect-introduction.json` (the
+//! introduction last accepted), and the inbox's own ([`super::inbox::Paths`]).
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::inbox::{Dropped, Inbox, Taken};
+use super::introduction::{self, INTRODUCTION, Introduction, Receiver};
+use super::mediator::{InboundSink, Outbox, RefusalSink, SendRefusal};
+
+/// Where the granter came from: what a lab run has to say about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GranterSource {
+    /// The VTA said it: `redeem`'s `aclEntry` on `deviceEnrol`.
+    Vta,
+    /// Typed by the owner (`pair --granter-did`), because no VTA answer names it yet. A fixture deviation.
+    DeclaredByHand,
+}
+
+/// The entry's granter, as far as this agent knows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Granter {
+    pub did: String,
+    pub source: GranterSource,
+}
+
+pub fn granter_path(config_path: &Path) -> PathBuf {
+    config_path.with_file_name("connect-granter.json")
+}
+
+pub fn introduction_path(config_path: &Path) -> PathBuf {
+    config_path.with_file_name("connect-introduction.json")
+}
+
+fn load<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+}
+
+fn save<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
+    crate::config::write_owner_only(path, &serde_json::to_string_pretty(value)?)
+}
+
+pub fn save_granter(config_path: &Path, granter: &Granter) -> anyhow::Result<()> {
+    save(&granter_path(config_path), granter)
+}
+
+/// `pair --granter-did`, checked before anything is minted: `None` when none was given, else a DID.
+pub fn parse_granter_did(given: Option<&str>) -> anyhow::Result<Option<String>> {
+    match given.map(str::trim).filter(|g| !g.is_empty()) {
+        Some(did) => {
+            anyhow::ensure!(
+                did.starts_with("did:") && !did.chars().any(char::is_whitespace),
+                "`{did}` is not a DID, so nothing was started. Pass the granter's DID with --granter-did."
+            );
+            Ok(Some(did.to_string()))
+        }
+        None => Ok(None),
+    }
+}
+
+/// What a new pairing starts the agent's connect state with, the link having been shown at `link_shown_at`:
+/// - no granter but the one declared now: the last pairing's is removed **first**, so nothing below can leave it in
+///   place, and a value that is not a DID is refused before anything is written;
+/// - no introduction yet;
+/// - the seen-id store **kept** ([`super::seen::SeenIds::ensure`]): a re-pair keeps every seen id and every applied
+///   state, so it resets neither replay defence, and a `serve` still running holds its store untouched. Only a store
+///   that is missing is started, dated before the link was shown less the skew a phone's clock may have
+///   ([`super::seen::MAX_AHEAD`]), so Keyring's first documents, all sent after the scan, are not older than it.
+///
+/// Returns the granter recorded, if any. `pair` checks `--granter-did` with [`parse_granter_did`] before it mints
+/// anything; the check here is the same, for any other caller.
+pub fn start_after_pairing(
+    config_path: &Path,
+    link_shown_at: DateTime<Utc>,
+    granter_did: Option<&str>,
+) -> anyhow::Result<Option<Granter>> {
+    std::fs::remove_file(granter_path(config_path)).ok();
+    let declared = parse_granter_did(granter_did)?;
+    std::fs::remove_file(introduction_path(config_path)).ok();
+    super::seen::SeenIds::ensure(
+        &super::seen::path_beside(config_path),
+        link_shown_at - super::seen::MAX_AHEAD,
+    )?;
+    match declared {
+        Some(did) => {
+            let granter = Granter {
+                did,
+                source: GranterSource::DeclaredByHand,
+            };
+            save_granter(config_path, &granter)?;
+            Ok(Some(granter))
+        }
+        None => Ok(None),
+    }
+}
+
+/// The envelope rules an introduction must meet beside `introduction::check`'s own, before its proof: the DIDComm
+/// `type` and `id` are the document's, and the id is a `urn:uuid`. `None` when it meets them.
+fn introduction_wire_problem(message: &Value) -> Option<&'static str> {
+    let doc = &message["body"];
+    if message.get("type").and_then(Value::as_str).is_none()
+        || message.get("type") != doc.get("type")
+    {
+        return Some("the message's type is not its introduction's");
+    }
+    if message.get("id").and_then(Value::as_str).is_none() || message.get("id") != doc.get("id") {
+        return Some("the message's id is not its introduction's");
+    }
+    if !doc
+        .get("id")
+        .and_then(Value::as_str)
+        .is_some_and(super::envelope::is_urn_uuid)
+    {
+        return Some("the introduction's id is not a urn:uuid");
+    }
+    None
+}
+
+/// Once the proof has verified: the type's version and the payload's are both of major 1.
+fn introduction_version_problem(doc: &Value) -> Option<String> {
+    let major = |v: Option<&str>| {
+        v.and_then(|v| v.split_once('.'))
+            .and_then(|(major, minor)| {
+                Some((major.parse::<u64>().ok()?, minor.parse::<u64>().ok()?))
+            })
+            .map(|(major, _)| major)
+    };
+    let kind = doc.get("type").and_then(Value::as_str).unwrap_or_default();
+    let type_major = major(kind.rsplit_once('/').map(|(_, v)| v));
+    let payload_major = major(doc.pointer("/payload/version").and_then(Value::as_str));
+    match (type_major, payload_major) {
+        (Some(1), Some(1)) => None,
+        (t, p) => Some(format!(
+            "{kind} at payload version major {p:?} (type major {t:?}); this plugin reads major 1"
+        )),
+    }
+}
+
+/// What became of one message.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Handled {
+    Introduced(Introduction),
+    IntroductionRefused(String),
+    Taken(Taken),
+    Dropped(Dropped),
+    /// A `vdc-grant` the inbox kept, and what became of the grant.
+    Vdc(super::inbox::Event, VdcOutcome),
+}
+
+/// What became of a VDC grant the inbox kept (plan §11 Q7(b): the grant and its acceptance travel over the chat).
+#[derive(Debug, Clone, PartialEq)]
+pub enum VdcOutcome {
+    /// It passed `vdc::accept_grant`, and the acceptance is queued for `chatDid` only.
+    Accepted,
+    /// It failed a VDC rule, by its name.
+    Refused(String),
+    /// Its proof does not name the persona's own DID, so nothing was resolved or verified.
+    SignerNotPersona,
+    /// The persona cannot be resolved here (option 1a), in the words logged.
+    PersonaNotResolved(String),
+    /// This owner was opened without the agent's key, so it signs nothing.
+    NoKey,
+}
+
+/// The owner's inbound side.
+pub struct Owner {
+    config_path: PathBuf,
+    inbox: Inbox,
+    agent_did: String,
+    vta_did: String,
+    granter: Option<Granter>,
+    introduced: Option<Introduction>,
+    /// `K_a`'s key, for the VDC acceptance and its envelope; `None` for an owner that signs nothing.
+    agent_key: Option<vta_sdk::trust_task_sign::HolderKey>,
+    outgoing: std::collections::VecDeque<super::mediator::Outgoing>,
+}
+
+impl Owner {
+    /// Open the owner's files beside `config_path` for the agent `agent_did` (`K_a`) at its pinned `vta_did`.
+    pub fn open(
+        config_path: &Path,
+        agent_did: impl Into<String>,
+        vta_did: impl Into<String>,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            config_path: config_path.to_path_buf(),
+            inbox: Inbox::open(config_path, now)?,
+            agent_did: agent_did.into(),
+            vta_did: vta_did.into(),
+            granter: load(&granter_path(config_path)),
+            introduced: load(&introduction_path(config_path)),
+            agent_key: None,
+            outgoing: std::collections::VecDeque::new(),
+        })
+    }
+
+    /// The agent's key `K_a`, so this owner answers a VDC grant with a signed acceptance.
+    pub fn with_agent_key(mut self, key: vta_sdk::trust_task_sign::HolderKey) -> Self {
+        self.agent_key = Some(key);
+        self
+    }
+
+    pub fn introduced(&self) -> Option<&Introduction> {
+        self.introduced.as_ref()
+    }
+
+    pub fn inbox(&self) -> &Inbox {
+        &self.inbox
+    }
+
+    /// Handle one message at `now`.
+    pub async fn handle(&mut self, raw: &str, now: DateTime<Utc>) -> anyhow::Result<Handled> {
+        let message: Option<Value> = serde_json::from_str(raw).ok();
+        // By the type without its version, so an introduction of another major is refused here in its own words
+        // rather than passed to the inbox.
+        let is_introduction = message
+            .as_ref()
+            .and_then(|m| m.pointer("/body/type"))
+            .and_then(Value::as_str)
+            .map(super::envelope::base_type)
+            == Some(super::envelope::base_type(INTRODUCTION));
+        if let (true, Some(message)) = (is_introduction, message) {
+            if let Some(problem) = introduction_wire_problem(&message) {
+                return Ok(Handled::IntroductionRefused(format!(
+                    "malformed: {problem}"
+                )));
+            }
+            return self.introduce(&message["body"], now).await;
+        }
+        let chat_did = self.introduced.as_ref().map(|i| i.chat_did.clone());
+        Ok(
+            match self
+                .inbox
+                .accept(raw, &self.agent_did, chat_did.as_deref(), now)
+                .await?
+            {
+                Ok(Taken::Kept(event))
+                    if super::envelope::base_type(&event.kind) == "keyring/agent/vdc-grant" =>
+                {
+                    let outcome = self.answer_vdc_grant(&event, now).await?;
+                    Handled::Vdc(event, outcome)
+                }
+                Ok(taken) => Handled::Taken(taken),
+                Err(dropped) => Handled::Dropped(dropped),
+            },
+        )
+    }
+
+    /// Check a kept `vdc-grant` (its payload's `vdc`) against the introduced persona and, when it passes, queue the
+    /// acceptance, signed as `K_a`, in a `vdc-acceptance` envelope to `chatDid` only. The persona is resolved by
+    /// [`super::persona`]'s rule (option 1a): offline for a `did:key`, at the pinned VTA's own host for a `did:webvh`
+    /// there, and not at all otherwise.
+    async fn answer_vdc_grant(
+        &mut self,
+        event: &super::inbox::Event,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<VdcOutcome> {
+        let Some(key) = self.agent_key.clone() else {
+            return Ok(VdcOutcome::NoKey);
+        };
+        // The inbox takes nothing before the introduction, so it is here.
+        let Some(introduced) = self.introduced.clone() else {
+            return Ok(VdcOutcome::Refused("not-introduced".into()));
+        };
+        let grant = event
+            .payload
+            .as_ref()
+            .and_then(|p| p.get("vdc"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        // The persona's own rule first, with no network; then the grant's signer must be the persona before anything
+        // is resolved, so a resolver is built only for a grant whose proof names the persona's own DID.
+        if let super::persona::PersonaResolution::Refused(words) =
+            super::persona::persona_resolution(&introduced.owner_persona_did, &self.vta_did)
+        {
+            return Ok(VdcOutcome::PersonaNotResolved(words));
+        }
+        if !super::vdc::signed_by(&grant, &introduced.owner_persona_did) {
+            return Ok(VdcOutcome::SignerNotPersona);
+        }
+        let resolver = match super::persona::resolver_for(
+            &introduced.owner_persona_did,
+            &self.vta_did,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(words) => return Ok(VdcOutcome::PersonaNotResolved(words)),
+        };
+        let acceptance = match super::vdc::accept_grant(
+            &grant,
+            &introduced.owner_persona_did,
+            &key,
+            &resolver,
+            now,
+        )
+        .await?
+        {
+            Ok(a) => a,
+            Err(problem) => return Ok(VdcOutcome::Refused(problem.code().into())),
+        };
+        let mut payload = serde_json::Map::new();
+        payload.insert("vdc".into(), acceptance);
+        let id = super::envelope::new_envelope_id()?;
+        let kind = super::envelope::types::VDC_ACCEPTANCE;
+        let body =
+            super::envelope::sign(&key, kind, &id, &introduced.chat_did, now, payload).await?;
+        self.outgoing.push_back(super::mediator::Outgoing {
+            recipient: introduced.chat_did,
+            msg_type: kind.to_string(),
+            body,
+        });
+        Ok(VdcOutcome::Accepted)
+    }
+
+    async fn introduce(&mut self, doc: &Value, now: DateTime<Utc>) -> anyhow::Result<Handled> {
+        let Some(granter) = self.granter.clone() else {
+            return Ok(Handled::IntroductionRefused(
+                "this agent does not know its entry's granter: no VTA answer names it yet, so an introduction cannot \
+                 be checked (connect-granter.json)"
+                    .into(),
+            ));
+        };
+        let checked = {
+            let seen = &*self.inbox.seen_mut();
+            let is_seen = |id: &str| seen.is_seen(id, now);
+            let receiver = Receiver {
+                did: &self.agent_did,
+                granter: &granter.did,
+                vta_did: &self.vta_did,
+                now,
+                seen: &is_seen,
+                last_introduction: self.introduced.as_ref().map(|i| i.issued_at),
+            };
+            introduction::check(doc, &receiver).await
+        };
+        let introduced = match checked {
+            Ok(i) => i,
+            Err(refusal) => return Ok(Handled::IntroductionRefused(refusal.code().into())),
+        };
+        if let Some(problem) = introduction_version_problem(doc) {
+            return Ok(Handled::IntroductionRefused(format!(
+                "version-mismatch: {problem}"
+            )));
+        }
+        if self
+            .inbox
+            .seen_mut()
+            .claim(&introduced.id, introduced.issued_at, now)?
+            .is_err()
+        {
+            return Ok(Handled::IntroductionRefused("repeated".into()));
+        }
+        if let Err(e) = save(&introduction_path(&self.config_path), &introduced) {
+            // Not kept, so not acted on: release the id so the next copy is taken.
+            self.inbox.seen_mut().release(&introduced.id)?;
+            return Err(e);
+        }
+        self.introduced = Some(introduced.clone());
+        Ok(Handled::Introduced(introduced))
+    }
+}
+
+/// [`Owner`] as the session's sink: each message handled at the wall clock's now, each outcome logged.
+impl InboundSink for Owner {
+    fn accept(&mut self, raw: &str) -> impl std::future::Future<Output = ()> {
+        let raw = raw.to_string();
+        async move {
+            match self.handle(&raw, Utc::now()).await {
+                Ok(Handled::Introduced(i)) => {
+                    tracing::info!(chat = %i.chat_did, "introduced to Keyring's chat identity")
+                }
+                Ok(Handled::IntroductionRefused(why)) => {
+                    tracing::warn!(%why, "an introduction was refused")
+                }
+                Ok(Handled::Taken(Taken::Kept(e))) => {
+                    tracing::info!(seq = e.seq, kind = %e.kind, "inbox: kept")
+                }
+                Ok(Handled::Taken(Taken::Settings(_))) => tracing::info!("inbox: settings applied"),
+                Ok(Handled::Vdc(e, VdcOutcome::Accepted)) => {
+                    tracing::info!(
+                        seq = e.seq,
+                        "inbox: kept a VDC grant, and its acceptance is queued for Keyring"
+                    )
+                }
+                Ok(Handled::Vdc(e, outcome)) => {
+                    tracing::warn!(
+                        seq = e.seq,
+                        ?outcome,
+                        "inbox: kept a VDC grant, and did not accept it"
+                    )
+                }
+                Ok(Handled::Dropped(d)) => tracing::warn!(dropped = ?d, "inbox: dropped"),
+                // The message was not kept and its id, if any, released: the mediator's next copy is taken.
+                Err(e) => tracing::warn!(error = %e, "inbox: could not keep a message"),
+            }
+        }
+    }
+    fn take_outgoing(&mut self) -> Vec<super::mediator::Outgoing> {
+        self.outgoing.drain(..).collect()
+    }
+    fn hand_back(&mut self, unsent: Vec<super::mediator::Outgoing>) {
+        for o in unsent.into_iter().rev() {
+            self.outgoing.push_front(o);
+        }
+    }
+}
+
+/// The refusal side: the outbox learns of it, and the owner's terminal log carries the plan's line.
+pub struct Refusals(pub Arc<Mutex<Outbox>>);
+
+impl RefusalSink for Refusals {
+    fn refused(&mut self, refusal: SendRefusal) {
+        eprintln!("{}", refusal.line());
+        if let Ok(mut outbox) = self.0.lock() {
+            outbox.note(refusal, std::time::Instant::now());
+        }
+    }
+    fn may_send(&self) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|outbox| outbox.ready(std::time::Instant::now()).is_ok())
+    }
+}
+
+/// What `serve`'s reconnect loop needs from the outside: a connect of the owner's session, a reset of a dead one, a
+/// wait, and a clock. `main.rs` gives the real ones (the lazy store, `tokio::time::sleep`, `Instant::now`); the tests
+/// give fakes, so the loop's order is held without a mediator.
+pub trait SessionSource {
+    /// What the session receives and sends on.
+    type Port: super::mediator::MediatorPort;
+    /// One connect: the port, and the DID of the mediator it signs in through, whose refusals alone are believed.
+    fn connect(
+        &mut self,
+    ) -> impl std::future::Future<Output = anyhow::Result<(Self::Port, String)>>;
+    /// Close and forget the session, so the next connect starts afresh.
+    fn reset(&mut self) -> impl std::future::Future<Output = ()>;
+    /// Wait `wait` before the next connect.
+    fn sleep(&mut self, wait: std::time::Duration) -> impl std::future::Future<Output = ()>;
+    fn now(&self) -> std::time::Instant;
+}
+
+/// `serve`'s owner loop: connect, run the owner until the session ends, then reset (a session that ran, never a failed
+/// connect), wait and connect again, until
+/// `stop` says so. A dead session is rebuilt (the SDK reports one with an error, `didcomm_session.rs:905-922`).
+///
+/// - **After every successful connect the outbox is cleared**, and after no other step: a new session makes the
+///   self-grant again (the SDK's `acl-setup`), so what the mediator said about the last one's sends no longer stands,
+///   while a connect that failed changed nothing and keeps any refusal held. The outbox is the one `reply` shares.
+/// - **The waits** grow by [`super::mediator::next_backoff`]: 10 s first after a quick failure, doubling to 300 s,
+///   and 5 s after a session that held for [`super::mediator::RECONNECT_STEADY`].
+///
+/// This re-opens the socket; it retries no operation.
+pub async fn run_reconnecting<S: SessionSource>(
+    source: &mut S,
+    inbound: &mut impl InboundSink,
+    refusals: &mut Refusals,
+    mut stop: impl FnMut() -> bool,
+) {
+    use super::mediator::{RECONNECT_FIRST, Stopped, next_backoff, run_owner};
+    let mut wait = RECONNECT_FIRST;
+    loop {
+        if stop() {
+            return;
+        }
+        let started = source.now();
+        let why = match source.connect().await {
+            Ok((port, mediator_did)) => {
+                if let Ok(mut outbox) = refusals.0.lock() {
+                    outbox.clear();
+                }
+                match run_owner(&port, &mediator_did, inbound, refusals, &mut stop).await {
+                    Stopped::Asked => return,
+                    Stopped::Session(e) => {
+                        // Only a session that ran and died is reset. A connect that failed (the VTA's DID document did
+                        // not resolve, say) opened nothing of its own, and the store it would reset is the one the
+                        // memory tools share: resetting it would close their working socket under a call in flight.
+                        source.reset().await;
+                        format!("the session ended: {e}")
+                    }
+                }
+            }
+            Err(e) => format!("could not connect: {e}"),
+        };
+        wait = next_backoff(wait, source.now().saturating_duration_since(started));
+        tracing::warn!(%why, wait_secs = wait.as_secs(), "the agent's mediator session is down; reconnecting");
+        source.sleep(wait).await;
+    }
+}

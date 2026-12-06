@@ -162,6 +162,7 @@ async fn setup_body(
         recall_limit: 8,
         purpose: None,
         rooms: Vec::new(),
+        bound_contexts: Vec::new(),
     };
     let memories_found = verify(&cfg).await?;
 
@@ -336,7 +337,12 @@ pub async fn discover_didcomm_endpoint(
                   login, set `mediator_did` under that VTA in pnm's config.toml).";
     let (mediator_did, rest_url) = match resolve_vta_endpoint(vta_did)
         .await
-        .map_err(|e| anyhow::anyhow!("resolving the VTA's DID document ({vta_did}): {e}"))?
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "resolving the VTA's DID document ({vta_did}) did not give a DIDComm mediator to sign in through: {e}\n\n\
+                 {advice}"
+            )
+        })?
     {
         // A dedicated agent authenticates over DIDComm, so it needs a mediator.
         // A TSP-advertising VTA still has to give us its DIDComm one: the

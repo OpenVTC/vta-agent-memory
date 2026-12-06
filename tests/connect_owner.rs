@@ -1,0 +1,630 @@
+//! The session's owner: nothing is taken before an introduction from the entry's granter, an introduction is kept
+//! across a restart and refused twice, chat from the introduced `chatDid` is kept, the mediator's refusals stop sends,
+//! and a new pairing starts a seen-id store dated before its link was shown.
+
+mod common;
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, Duration, Utc};
+use serde_json::{Value, json};
+use vta_agent_memory::connect::envelope::{sign, types};
+use vta_agent_memory::connect::inbox::{Dropped, Taken};
+use vta_agent_memory::connect::mediator::{Outbox, RefusalSink, SendError, SendRefusal};
+use vta_agent_memory::connect::owner::{
+    Granter, GranterSource, Handled, Owner, Refusals, granter_path, introduction_path,
+    parse_granter_did, save_granter, start_after_pairing,
+};
+use vta_agent_memory::connect::seen::SeenIds;
+use vta_sdk::trust_task_sign::HolderKey;
+
+/// The generator's pinned seed for `chatDid` (`scripts/agent-connect/control_message_vectors.py`, `seed("chatDid")`:
+/// SHA-256 of "keyring agent-connect vectors 1: chatDid"), so a chat message here is signed by the very `chatDid` the
+/// vectors' introduction introduces.
+const CHAT_SEED_HEX: &str = "3c407caf34bc803b907ab4a50d79bcb79061d4647a85a6ee595863bbaca2a608";
+
+fn intro() -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/agent-connect/introduction.json");
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+fn at(s: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+}
+
+fn chat_key(v: &Value) -> HolderKey {
+    let seed: Vec<u8> = (0..32)
+        .map(|i| u8::from_str_radix(&CHAT_SEED_HEX[2 * i..2 * i + 2], 16).unwrap())
+        .collect();
+    let private = multibase::encode(multibase::Base::Base58Btc, &seed);
+    let key = HolderKey::from_did_key(v["dids"]["chatDid"].as_str().unwrap(), &private).unwrap();
+    assert_eq!(
+        key.holder_did(),
+        v["dids"]["chatDid"].as_str().unwrap(),
+        "the seed is the vectors' chatDid"
+    );
+    key
+}
+
+fn wrap(doc: &Value) -> String {
+    json!({ "id": doc["id"], "type": doc["type"], "body": doc }).to_string()
+}
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    config: std::path::PathBuf,
+    v: Value,
+    now: DateTime<Utc>,
+}
+
+/// An agent paired as the vectors' receiver: its seen-id store started long before the vectors' times.
+fn paired(granter: Option<&str>) -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let v = intro();
+    let now = at(v["valid"][0]["receiver"]["now"].as_str().unwrap());
+    SeenIds::open(
+        vta_agent_memory::connect::seen::path_beside(&config),
+        DateTime::UNIX_EPOCH,
+    )
+    .unwrap();
+    if let Some(did) = granter {
+        save_granter(
+            &config,
+            &Granter {
+                did: did.into(),
+                source: GranterSource::DeclaredByHand,
+            },
+        )
+        .unwrap();
+    }
+    Fixture {
+        _dir: dir,
+        config,
+        v,
+        now,
+    }
+}
+
+fn owner(f: &Fixture) -> Owner {
+    let r = &f.v["valid"][0]["receiver"];
+    Owner::open(
+        &f.config,
+        r["did"].as_str().unwrap(),
+        r["vtaDid"].as_str().unwrap(),
+        DateTime::UNIX_EPOCH,
+    )
+    .unwrap()
+}
+
+async fn chat_from_chat_did(f: &Fixture, n: u32, text: &str) -> String {
+    let doc = sign(
+        &chat_key(&f.v),
+        types::CHAT,
+        &format!("urn:uuid:00000000-0000-4000-8000-{n:012}"),
+        f.v["dids"]["agentDid"].as_str().unwrap(),
+        f.now - Duration::seconds(30),
+        json!({ "profile": "keyring.chat/1", "eventId": "01JDQ7Z8XK3V0N5T2W9R4M6B1C", "type": "message",
+                "content": { "format": "text/plain", "text": text } })
+        .as_object()
+        .unwrap()
+        .clone(),
+    )
+    .await
+    .unwrap();
+    wrap(&doc)
+}
+
+#[tokio::test]
+async fn with_no_granter_known_every_introduction_is_refused_and_nothing_is_taken() {
+    let f = paired(None);
+    let mut o = owner(&f);
+    let got = o
+        .handle(&wrap(&f.v["valid"][0]["document"]), f.now)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&got, Handled::IntroductionRefused(why) if why.contains("granter")),
+        "{got:?}"
+    );
+    let chat = chat_from_chat_did(&f, 501, "hello").await;
+    assert_eq!(
+        o.handle(&chat, f.now).await.unwrap(),
+        Handled::Dropped(Dropped::NotIntroduced)
+    );
+}
+
+#[tokio::test]
+async fn the_granters_introduction_is_kept_across_a_restart_and_chat_from_chat_did_is_then_taken() {
+    let f = paired(Some(f_granter()));
+    let mut o = owner(&f);
+    let got = o
+        .handle(&wrap(&f.v["valid"][0]["document"]), f.now)
+        .await
+        .unwrap();
+    let Handled::Introduced(i) = got else {
+        panic!("{got:?}")
+    };
+    assert_eq!(i.chat_did, f.v["dids"]["chatDid"].as_str().unwrap());
+    assert!(introduction_path(&f.config).exists());
+    // A restart keeps it, and the same introduction again is refused. The first process ends before the next opens.
+    drop(o);
+    let mut reopened = owner(&f);
+    assert_eq!(
+        reopened.introduced().map(|i| i.id.clone()),
+        Some(i.id.clone())
+    );
+    assert!(matches!(
+        reopened
+            .handle(&wrap(&f.v["valid"][0]["document"]), f.now)
+            .await
+            .unwrap(),
+        Handled::IntroductionRefused(_)
+    ));
+    // Chat signed by the introduced chatDid is taken.
+    let chat = chat_from_chat_did(&f, 502, "What did I save?").await;
+    assert!(matches!(
+        reopened.handle(&chat, f.now).await.unwrap(),
+        Handled::Taken(Taken::Kept(_))
+    ));
+}
+
+fn f_granter() -> &'static str {
+    // The vectors' granter, read once.
+    static GRANTER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    GRANTER.get_or_init(|| intro()["dids"]["granter"].as_str().unwrap().to_string())
+}
+
+#[tokio::test]
+async fn an_introduction_from_anyone_but_the_granter_introduces_no_one() {
+    let f = paired(Some(f_granter()));
+    let mut o = owner(&f);
+    let other_admin = f.v["refuse"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| {
+            c["name"]
+                .as_str()
+                .unwrap()
+                .contains("another administrator")
+        })
+        .unwrap();
+    assert_eq!(
+        o.handle(&wrap(&other_admin["document"]), f.now)
+            .await
+            .unwrap(),
+        Handled::IntroductionRefused("wrong-issuer".into())
+    );
+    assert!(o.introduced().is_none());
+    let chat = chat_from_chat_did(&f, 503, "hello").await;
+    assert_eq!(
+        o.handle(&chat, f.now).await.unwrap(),
+        Handled::Dropped(Dropped::NotIntroduced)
+    );
+}
+
+#[tokio::test]
+async fn a_refusal_of_a_send_reaches_the_outbox_and_stops_the_next_send() {
+    let outbox = Arc::new(Mutex::new(Outbox::new()));
+    let mut refusals = Refusals(outbox.clone());
+    refusals.refused(SendRefusal::ForwardNotAllowed);
+    struct NeverSend;
+    impl vta_agent_memory::connect::mediator::MediatorPort for NeverSend {
+        async fn receive(&self, _: u64) -> Result<Option<String>, vta_sdk::error::VtaError> {
+            Ok(None)
+        }
+        async fn send(&self, _: &str, _: &str, _: Value) -> Result<(), vta_sdk::error::VtaError> {
+            panic!("no send may be made after a lasting refusal")
+        }
+    }
+    // Out of the lock before awaiting: what the refusal left in it is what is tested.
+    let taken = std::mem::take(&mut *outbox.lock().unwrap());
+    let got = taken
+        .send(
+            &NeverSend,
+            "did:key:zChat",
+            types::CHAT,
+            json!({}),
+            std::time::Instant::now(),
+        )
+        .await;
+    assert!(matches!(
+        got,
+        Err(SendError::Refused(SendRefusal::ForwardNotAllowed))
+    ));
+}
+
+#[test]
+fn a_new_pairing_keeps_the_seen_store_and_clears_the_last_introduction_and_granter() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let seen_path = vta_agent_memory::connect::seen::path_beside(&config);
+    let shown = at("2026-11-28T10:00:00Z");
+    // No store yet: one is started 5 minutes before the link was shown.
+    assert_eq!(start_after_pairing(&config, shown, None).unwrap(), None);
+    assert_eq!(
+        SeenIds::open(&seen_path, Utc::now()).unwrap().created_at(),
+        shown - Duration::seconds(300),
+        "5 minutes before the link was shown"
+    );
+    // A store with ids in it, and a last pairing's introduction and granter.
+    {
+        let mut seen = SeenIds::open(&seen_path, Utc::now()).unwrap();
+        seen.claim(
+            "urn:uuid:00000000-0000-4000-8000-000000000001",
+            shown,
+            shown,
+        )
+        .unwrap()
+        .unwrap();
+    }
+    std::fs::write(introduction_path(&config), "{}").unwrap();
+    save_granter(
+        &config,
+        &Granter {
+            did: "did:key:zOld".into(),
+            source: GranterSource::DeclaredByHand,
+        },
+    )
+    .unwrap();
+    let later = shown + Duration::hours(1);
+    assert_eq!(start_after_pairing(&config, later, None).unwrap(), None);
+    assert!(
+        !introduction_path(&config).exists(),
+        "the last pairing's introduction is gone"
+    );
+    assert!(
+        !granter_path(&config).exists(),
+        "and its granter, none being declared now"
+    );
+    // A re-pair resets neither replay defence: the ids and the store's date are kept.
+    let kept = SeenIds::open(&seen_path, Utc::now()).unwrap();
+    assert_eq!(kept.created_at(), shown - Duration::seconds(300));
+    assert!(kept.is_seen("urn:uuid:00000000-0000-4000-8000-000000000001", later));
+    drop(kept);
+    // Declared by hand, it is recorded as such.
+    let g = start_after_pairing(&config, later, Some("did:key:zGranter"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(g.source, GranterSource::DeclaredByHand);
+}
+
+#[test]
+fn a_mistyped_granter_is_refused_and_leaves_no_earlier_granter_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let shown = at("2026-11-28T10:00:00Z");
+    for bad in ["granter", "did key:z", " did:key:zA zB "] {
+        assert!(parse_granter_did(Some(bad)).is_err(), "{bad:?}");
+        save_granter(
+            &config,
+            &Granter {
+                did: "did:key:zOld".into(),
+                source: GranterSource::DeclaredByHand,
+            },
+        )
+        .unwrap();
+        assert!(
+            start_after_pairing(&config, shown, Some(bad)).is_err(),
+            "{bad:?}"
+        );
+        assert!(
+            !granter_path(&config).exists(),
+            "{bad:?}: the last pairing's granter is not left in place"
+        );
+    }
+    // Controls: nothing given is no granter, and a DID is taken as given.
+    assert_eq!(parse_granter_did(None).unwrap(), None);
+    assert_eq!(parse_granter_did(Some("  ")).unwrap(), None);
+    assert_eq!(
+        parse_granter_did(Some(" did:key:zGranter "))
+            .unwrap()
+            .as_deref(),
+        Some("did:key:zGranter")
+    );
+    assert!(start_after_pairing(&config, shown, Some("did:key:zGranter")).is_ok());
+    assert!(granter_path(&config).exists());
+}
+
+#[tokio::test]
+async fn an_introduction_must_meet_the_envelope_rules_the_check_does_not_apply() {
+    let f = paired(Some(f_granter()));
+    let mut o = owner(&f);
+    let doc = f.v["valid"][0]["document"].clone();
+    let mut other_id = json!({ "id": "urn:uuid:00000000-0000-4000-8000-000000009999", "type": doc["type"], "body": doc });
+    for (what, raw, words) in [
+        (
+            "another DIDComm type",
+            json!({ "id": doc["id"], "type": "keyring/agent/settings/1.0", "body": doc }),
+            "malformed: the message's type",
+        ),
+        (
+            "another DIDComm id",
+            other_id.take(),
+            "malformed: the message's id",
+        ),
+        (
+            "no DIDComm id",
+            json!({ "type": doc["type"], "body": doc }),
+            "malformed: the message's id",
+        ),
+    ] {
+        match o.handle(&raw.to_string(), f.now).await.unwrap() {
+            Handled::IntroductionRefused(why) => assert!(why.starts_with(words), "{what}: {why}"),
+            other => panic!("{what}: {other:?}"),
+        }
+    }
+    // An id that is not a urn:uuid, carried the same on both.
+    let mut not_uuid = doc.clone();
+    not_uuid["id"] = json!("intro-1");
+    match o.handle(&wrap(&not_uuid), f.now).await.unwrap() {
+        Handled::IntroductionRefused(why) => assert!(why.contains("urn:uuid"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(o.introduced().is_none());
+    // Control: the same document, wrapped as Keyring's carrier sends it, introduces.
+    assert!(matches!(
+        o.handle(&wrap(&doc), f.now).await.unwrap(),
+        Handled::Introduced(_)
+    ));
+}
+
+#[tokio::test]
+async fn an_introduction_of_another_payload_major_is_refused_after_its_proof() {
+    // Signed afresh by a key the test holds, declared as the granter, so only the version differs.
+    let (did, private) = common::did_key();
+    let key = HolderKey::from_did_key(&did, &private).unwrap();
+    let f = paired(Some(&did));
+    let mut o = owner(&f);
+    let base = f.v["valid"][0]["document"].clone();
+    let doc_at = |version: &str, n: u32| {
+        let mut d = base.clone();
+        d.as_object_mut().unwrap().remove("proof");
+        d["issuer"] = json!(did);
+        d["id"] = json!(format!("urn:uuid:00000000-0000-4000-8000-{n:012}"));
+        d["payload"]["version"] = json!(version);
+        d
+    };
+    let signed = |mut d: Value| {
+        let key = &key;
+        async move {
+            vta_sdk::trust_task_sign::sign_object_for_assertion(&mut d, key)
+                .await
+                .unwrap();
+            d
+        }
+    };
+    let v2 = signed(doc_at("2.0", 801)).await;
+    match o.handle(&wrap(&v2), f.now).await.unwrap() {
+        Handled::IntroductionRefused(why) => {
+            assert!(why.starts_with("version-mismatch"), "{why}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(o.introduced().is_none());
+    // Control: the same document at 1.1, a higher minor, introduces.
+    let v11 = signed(doc_at("1.1", 802)).await;
+    assert!(matches!(
+        o.handle(&wrap(&v11), f.now).await.unwrap(),
+        Handled::Introduced(_)
+    ));
+}
+
+// --- the VDC grant over the chat (plan §11 Q7(b), option A; persona rule 1a) ---------------------------------------
+
+/// The generator's pinned seed for `agentDid` (SHA-256 of "keyring agent-connect vectors 1: agentDid"), so the owner
+/// here is the very agent `vdc.json`'s grant is issued to.
+const VDC_AGENT_SEED_HEX: &str = "2e300a2408279dc78cb144e112d487702331be147d7967296288bb49ecd02491";
+
+fn vdc_vectors() -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/agent-connect/vdc.json");
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+fn vdc_agent_key(v: &Value) -> HolderKey {
+    let seed: Vec<u8> = (0..32)
+        .map(|i| u8::from_str_radix(&VDC_AGENT_SEED_HEX[2 * i..2 * i + 2], 16).unwrap())
+        .collect();
+    let private = multibase::encode(multibase::Base::Base58Btc, &seed);
+    HolderKey::from_did_key(v["agentDid"].as_str().unwrap(), &private).unwrap()
+}
+
+struct VdcFixture {
+    _dir: tempfile::TempDir,
+    owner: Owner,
+    chat: HolderKey,
+    agent_did: String,
+    now: DateTime<Utc>,
+}
+
+/// An owner that is `vdc.json`'s agent, holding its key, introduced (by a granter this test holds) to a chat identity
+/// this test holds and to `persona` as the owner's persona, at the introduction vectors' VTA.
+async fn vdc_owner(persona: &str) -> VdcFixture {
+    let v = vdc_vectors();
+    let agent = vdc_agent_key(&v);
+    let agent_did = v["agentDid"].as_str().unwrap().to_string();
+    let (granter_did, granter_private) = common::did_key();
+    let granter = HolderKey::from_did_key(&granter_did, &granter_private).unwrap();
+    let (chat_did, chat_private) = common::did_key();
+    let chat = HolderKey::from_did_key(&chat_did, &chat_private).unwrap();
+    let now = at("2026-11-20T11:01:00Z");
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    SeenIds::open(
+        vta_agent_memory::connect::seen::path_beside(&config),
+        DateTime::UNIX_EPOCH,
+    )
+    .unwrap();
+    save_granter(
+        &config,
+        &Granter {
+            did: granter_did.clone(),
+            source: GranterSource::DeclaredByHand,
+        },
+    )
+    .unwrap();
+    let vta = intro()["valid"][0]["receiver"]["vtaDid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut doc = intro()["valid"][0]["document"].clone();
+    doc.as_object_mut().unwrap().remove("proof");
+    doc["issuer"] = json!(granter_did);
+    doc["recipient"] = json!(agent_did);
+    doc["id"] = json!("urn:uuid:00000000-0000-4000-8000-000000000901");
+    doc["issuedAt"] = json!("2026-11-20T11:00:30Z");
+    doc["payload"]["chatDid"] = json!(chat_did);
+    doc["payload"]["ownerPersonaDid"] = json!(persona);
+    doc["payload"]["vtaDid"] = json!(vta);
+    vta_sdk::trust_task_sign::sign_object_for_assertion(&mut doc, &granter)
+        .await
+        .unwrap();
+    let mut owner = Owner::open(&config, &agent_did, &vta, DateTime::UNIX_EPOCH)
+        .unwrap()
+        .with_agent_key(agent);
+    assert!(matches!(
+        owner.handle(&wrap(&doc), now).await.unwrap(),
+        Handled::Introduced(_)
+    ));
+    VdcFixture {
+        _dir: dir,
+        owner,
+        chat,
+        agent_did,
+        now,
+    }
+}
+
+/// `grant` in a `vdc-grant` envelope from the fixture's chat identity, as Keyring's carrier sends it.
+async fn grant_message(f: &VdcFixture, grant: &Value, n: u32) -> String {
+    let doc = sign(
+        &f.chat,
+        types::VDC_GRANT,
+        &format!("urn:uuid:00000000-0000-4000-8000-{n:012}"),
+        &f.agent_did,
+        f.now - Duration::seconds(15),
+        json!({ "vdc": grant }).as_object().unwrap().clone(),
+    )
+    .await
+    .unwrap();
+    json!({ "id": doc["id"], "type": doc["type"], "from": f.chat.holder_did(), "to": [f.agent_did], "body": doc })
+        .to_string()
+}
+
+#[tokio::test]
+async fn the_vectors_grant_is_accepted_and_its_acceptance_queued_for_chat_did_only() {
+    use vta_agent_memory::connect::mediator::InboundSink;
+    use vta_agent_memory::connect::owner::VdcOutcome;
+    let v = vdc_vectors();
+    let mut f = vdc_owner(v["ownerPersonaDid"].as_str().unwrap()).await;
+    let msg = grant_message(&f, &v["grant"], 902).await;
+    let handled = f.owner.handle(&msg, f.now).await.unwrap();
+    assert!(
+        matches!(&handled, Handled::Vdc(e, VdcOutcome::Accepted) if e.kind == types::VDC_GRANT),
+        "{handled:?}"
+    );
+    let out = f.owner.take_outgoing();
+    assert_eq!(out.len(), 1);
+    let chat_did = f.chat.holder_did().to_string();
+    assert_eq!(out[0].recipient, chat_did, "to chatDid and no one else");
+    assert_eq!(out[0].msg_type, types::VDC_ACCEPTANCE);
+    // Keyring's side: the envelope verifies by its rules, and the acceptance it carries is the vectors' acceptance in
+    // every member but its proof, and checks against the grant.
+    let mut keyring_seen = SeenIds::in_memory(DateTime::UNIX_EPOCH);
+    let at_keyring = vta_agent_memory::connect::envelope::verify(
+        &out[0].body,
+        &vta_agent_memory::connect::envelope::Expect {
+            receiver: &chat_did,
+            issuer: &f.agent_did,
+            now: f.now,
+        },
+        &mut keyring_seen,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let acceptance = at_keyring.payload["vdc"].clone();
+    let without_proof = |a: &Value| {
+        let mut a = a.clone();
+        a.as_object_mut().unwrap().remove("proof");
+        a
+    };
+    assert_eq!(without_proof(&acceptance), without_proof(&v["acceptance"]));
+    assert_eq!(
+        vta_agent_memory::connect::vdc::check_acceptance(
+            &acceptance,
+            &v["grant"],
+            v["ownerPersonaDid"].as_str().unwrap(),
+            &f.agent_did,
+            &vta_sdk::trust_task_proof::TrustTaskVmResolver::did_key_only(),
+        )
+        .await
+        .unwrap(),
+        Ok(())
+    );
+    assert!(f.owner.take_outgoing().is_empty(), "taken once");
+}
+
+#[tokio::test]
+async fn a_grant_from_a_persona_off_the_vtas_host_is_kept_but_not_accepted() {
+    use vta_agent_memory::connect::mediator::InboundSink;
+    use vta_agent_memory::connect::owner::VdcOutcome;
+    let v = vdc_vectors();
+    // The introduction vectors' persona is published at persona.example.org; their VTA at vta.example.org.
+    let mut f = vdc_owner("did:webvh:QmPersona:persona.example.org").await;
+    let msg = grant_message(&f, &v["grant"], 903).await;
+    match f.owner.handle(&msg, f.now).await.unwrap() {
+        Handled::Vdc(e, VdcOutcome::PersonaNotResolved(words)) => {
+            assert_eq!(e.kind, types::VDC_GRANT, "the line is kept");
+            assert!(words.contains("persona.example.org"), "{words}");
+            assert!(words.contains("vta.example.org"), "{words}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(f.owner.take_outgoing().is_empty(), "nothing is sent");
+}
+
+#[tokio::test]
+async fn a_grant_that_breaks_a_vdc_rule_is_refused_by_its_name_and_nothing_is_sent() {
+    use vta_agent_memory::connect::mediator::InboundSink;
+    use vta_agent_memory::connect::owner::VdcOutcome;
+    let v = vdc_vectors();
+    let mut f = vdc_owner(v["ownerPersonaDid"].as_str().unwrap()).await;
+    let case = v["refuse"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["role"] == "grant" && c["reason"] == "wrong-subject")
+        .expect("the vectors' grant to another agent");
+    let msg = grant_message(&f, &case["credential"], 904).await;
+    assert!(matches!(
+        f.owner.handle(&msg, f.now).await.unwrap(),
+        Handled::Vdc(_, VdcOutcome::Refused(code)) if code == "wrong-subject"
+    ));
+    assert!(f.owner.take_outgoing().is_empty());
+}
+
+#[tokio::test]
+async fn a_grant_whose_proof_names_another_did_is_refused_before_anything_is_resolved() {
+    use vta_agent_memory::connect::mediator::InboundSink;
+    use vta_agent_memory::connect::owner::VdcOutcome;
+    let v = vdc_vectors();
+    let mut f = vdc_owner(v["ownerPersonaDid"].as_str().unwrap()).await;
+    let mut grant = v["grant"].clone();
+    grant["proof"]["verificationMethod"] = json!("did:webvh:QmOther:other.example#key-0");
+    let msg = grant_message(&f, &grant, 905).await;
+    assert!(matches!(
+        f.owner.handle(&msg, f.now).await.unwrap(),
+        Handled::Vdc(_, VdcOutcome::SignerNotPersona)
+    ));
+    assert!(f.owner.take_outgoing().is_empty());
+    // Control: the vectors' own grant, whose proof names the persona, passes the owner's check and is accepted.
+    let msg = grant_message(&f, &v["grant"], 906).await;
+    assert!(matches!(
+        f.owner.handle(&msg, f.now).await.unwrap(),
+        Handled::Vdc(_, VdcOutcome::Accepted)
+    ));
+}
