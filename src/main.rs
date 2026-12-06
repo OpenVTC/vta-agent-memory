@@ -1751,47 +1751,54 @@ async fn pair(c: PairCommand) -> anyhow::Result<()> {
     };
     let expires_at = chrono::DateTime::<chrono::Utc>::from_timestamp(started.deadline as i64, 0)
         .unwrap_or_else(chrono::Utc::now);
-    let mut half = AgentHalf::new(
-        holder,
-        &started.request_id,
-        &c.pair_mediator,
-        expires_at,
-        plan.pin.clone(),
-    )?;
-
-    println!("Scan this with Keyring on your phone, or open the link there:\n");
-    println!("{}", pair::terminal_qr(&started.link, !c.light_terminal)?);
-    println!("  {}\n", started.link);
-    println!("  temp DID    {}", started.key.did());
-    println!(
-        "\nWaiting for your phone. The code works for {} s.",
-        c.lifetime
-    );
-    if let Some(path) = &c.notice_file {
-        write_pairing_notice(
-            path,
-            &PairingNotice::Waiting {
-                link: started.link.clone(),
-                vta_did: plan.pin.vta_did.clone(),
-                temp_did: started.key.did().to_string(),
-                valid_for_secs: c.lifetime,
-            },
+    // Everything from here to the end of `serve` runs while the mailbox socket is open: an error on the way (the
+    // notice file, the QR code) must still close it before it propagates, as the mediator allows one per DID.
+    let ended = async {
+        let mut half = AgentHalf::new(
+            holder,
+            &started.request_id,
+            &c.pair_mediator,
+            expires_at,
+            plan.pin.clone(),
         )?;
-    }
 
-    let ended = pair_mailbox::serve(
-        &mailbox,
-        &mediator_did,
-        &mut half,
-        &plan.pin,
-        chrono::Utc::now,
-        &mut |line| shown_to.show(line),
-        pair_mailbox::LINGER,
-    )
+        println!("Scan this with Keyring on your phone, or open the link there:\n");
+        println!("{}", pair::terminal_qr(&started.link, !c.light_terminal)?);
+        println!("  {}\n", started.link);
+        println!("  temp DID    {}", started.key.did());
+        println!(
+            "\nWaiting for your phone. The code works for {} s.",
+            c.lifetime
+        );
+        if let Some(path) = &c.notice_file {
+            write_pairing_notice(
+                path,
+                &PairingNotice::Waiting {
+                    link: started.link.clone(),
+                    vta_did: plan.pin.vta_did.clone(),
+                    temp_did: started.key.did().to_string(),
+                    valid_for_secs: c.lifetime,
+                },
+            )?;
+        }
+
+        anyhow::Ok(
+            pair_mailbox::serve(
+                &mailbox,
+                &mediator_did,
+                &mut half,
+                &plan.pin,
+                chrono::Utc::now,
+                &mut |line| shown_to.show(line),
+                pair_mailbox::LINGER,
+            )
+            .await,
+        )
+    }
     .await;
     // The mediator allows one socket per DID, and K_t signs in at the VTA next.
     mailbox.0.shutdown().await;
-    let (vta_did, granter_did) = match ended? {
+    let (vta_did, granter_did) = match ended?? {
         Ended::Proceed {
             vta_did,
             granter_did,

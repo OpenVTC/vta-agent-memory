@@ -124,7 +124,7 @@ pub struct OpenStarted {
 }
 
 /// The no-VTA variant of [`begin`]: nothing is written and nothing is put in the session store, because the session
-/// key is `connect:<vta>` and the VTA is not known. Refuses what must not be replaced and builds D63's link (`_m`,
+/// key names the VTA (`connect:<vta>@<link id>`) and the VTA is not known. Refuses what must not be replaced and builds D63's link (`_m`,
 /// `_n`) for `key` (`K_t`, minted by the caller so its mediator account can exist before the link does, R4). [`OpenStarted::park`] keeps it once the phone has named the VTA.
 pub fn begin_open(args: &OpenArgs, key: TempKey, now: u64) -> anyhow::Result<OpenStarted> {
     refuse_if_under_way(
@@ -152,8 +152,9 @@ pub fn begin_open(args: &OpenArgs, key: TempKey, now: u64) -> anyhow::Result<Ope
 }
 
 impl OpenStarted {
-    /// Once the VTA is known: put `K_t` in the session store as the pending rotation at `vta_did`, and save the
-    /// pairing's record beside the config. From here on the pairing is the same as [`begin`]'s.
+    /// Once the VTA is known: put `K_t` in the session store as the pending rotation at `vta_did`, under this
+    /// pairing's own key (never the working agent's, so a pairing that fails after this leaves it signing in), and save
+    /// the pairing's record beside the config. From here on the pairing is the same as [`begin`]'s.
     pub fn park(
         &self,
         vta_did: &str,
@@ -161,7 +162,7 @@ impl OpenStarted {
         config_path: &Path,
         sessions_dir: PathBuf,
     ) -> anyhow::Result<PendingPairing> {
-        let session_key = super::keys::session_key_for_pairing(vta_did);
+        let session_key = super::keys::session_key_for_pairing(vta_did, &self.request_id);
         let onboarding = vti_secrets::onboarding::IntegrationOnboarding::with_default_backend(
             crate::enrol::SERVICE_NAME,
             sessions_dir.clone(),
