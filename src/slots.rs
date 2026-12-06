@@ -207,11 +207,13 @@ impl Slots {
         json!({ "name": self.name_of(id), "id": id })
     }
 
-    /// The person-facing way to refer to a slot in a sentence.
+    /// The person-facing way to refer to a slot in a sentence. With no name, it says only that the name could not be
+    /// read: never that the person chose it (they may have chosen nothing), and never the id, which stays out of the
+    /// text.
     pub fn phrase(&self, id: &str) -> String {
         match self.name_of(id) {
             Some(n) => n.to_string(),
-            None => "the memory you chose in Keyring".to_string(),
+            None => "one of your memories (its name could not be read just now)".to_string(),
         }
     }
 

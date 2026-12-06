@@ -108,10 +108,31 @@ pub fn apply(
         after = ?next,
         "the memories this agent reads changed with its grant"
     );
-    cfg.bound_contexts = next.clone();
-    if let Err(e) = cfg.save(config_path) {
-        tracing::warn!(error = %format!("{e:#}"), "the new bound memories were not written to the config");
+    // Write the new set into the config as it is on disk now, not the copy read before the VTA was asked: a `pair`
+    // that rewrote the config meanwhile must not be undone by a refresh writing the old pairing back. If the pairing
+    // on disk is no longer the one that was reconciled, nothing is written.
+    match Config::load(config_path) {
+        Ok(mut now)
+            if now.context_id == cfg.context_id
+                && now.identity.session_key == cfg.identity.session_key
+                && now.identity.vta_did == cfg.identity.vta_did =>
+        {
+            now.bound_contexts = next.clone();
+            if let Err(e) = now.save(config_path) {
+                tracing::warn!(error = %format!("{e:#}"), "the new bound memories were not written to the config");
+            }
+        }
+        Ok(_) => {
+            tracing::info!(
+                "the config was re-paired while the grant was read; the new bound memories were not written"
+            );
+            return None;
+        }
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "the new bound memories were not written to the config");
+        }
     }
+    cfg.bound_contexts = next.clone();
     Some(next)
 }
 
@@ -245,6 +266,42 @@ mod tests {
         let cfg = Config::load(&path).unwrap();
         assert_eq!(apply(&path, cfg, &v(&["a", "b"]), Some(&v(&["b"]))), None);
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn a_refresh_never_writes_an_old_pairing_back_over_a_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = paired(dir.path(), &["a"]);
+        // Read before the VTA was asked...
+        let read_then = Config::load(&path).unwrap();
+        // ...and meanwhile `pair` wrote a new pairing.
+        let mut repaired = Config::load(&path).unwrap();
+        repaired.identity.session_key = "connect:did:webvh:abc:example.com:vta@new".into();
+        repaired.recall_limit = 3;
+        repaired.save(&path).unwrap();
+        let after_pair = std::fs::read(&path).unwrap();
+        assert_eq!(
+            apply(&path, read_then, &v(&["a", "b"]), Some(&v(&["b"]))),
+            None
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            after_pair,
+            "the new pairing stands"
+        );
+
+        // Control: a change to some other field on the same pairing is kept, and the bound set is still written.
+        let read_then = Config::load(&path).unwrap();
+        let mut edited = Config::load(&path).unwrap();
+        edited.recall_limit = 5;
+        edited.save(&path).unwrap();
+        assert_eq!(
+            apply(&path, read_then, &v(&["a", "b"]), Some(&v(&["b"]))),
+            Some(v(&["a", "b"]))
+        );
+        let now = Config::load(&path).unwrap();
+        assert_eq!(now.bound_contexts, v(&["a", "b"]));
+        assert_eq!(now.recall_limit, 5);
     }
 
     #[test]
