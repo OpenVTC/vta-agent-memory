@@ -861,18 +861,9 @@ async fn daemon(
     let outbox = Arc::new(std::sync::Mutex::new(
         vta_agent_memory::connect::mediator::Outbox::new(),
     ));
-    let owner = {
-        let lazy = lazy.clone();
-        let config_path = config_path.to_path_buf();
-        let outbox = outbox.clone();
-        tokio::spawn(async move {
-            if let Err(e) = run_connect_owner(&lazy, &config_path, outbox).await {
-                tracing::warn!(error = %e, "the agent's mediator session stopped");
-            }
-        })
-    };
-
-    // The memory tools for the turn, served here over the one session's store, bound before any turn can start.
+    // The memory tools for the turn, served here over the one session's store, bound before any turn can start and
+    // before the owner's session is opened: a bind that fails (a socket path past the platform's limit, a
+    // permissions error) then returns before there is a mediator client to shut down.
     let mut memory_socket = None;
     let mut turn_env = Vec::new();
     #[cfg(unix)]
@@ -891,6 +882,17 @@ async fn daemon(
     if memory {
         anyhow::bail!("the turn's memory tools need a unix socket; this platform has none");
     }
+    let owner = {
+        let lazy = lazy.clone();
+        let config_path = config_path.to_path_buf();
+        let outbox = outbox.clone();
+        tokio::spawn(async move {
+            if let Err(e) = run_connect_owner(&lazy, &config_path, outbox).await {
+                tracing::warn!(error = %e, "the agent's mediator session stopped");
+            }
+        })
+    };
+
     let paths = vta_agent_memory::connect::inbox::Paths::beside(config_path);
     let host = Arc::new(CommandHost::with_input(turn, input).with_env(turn_env));
     let stop = shutdown_signal();
@@ -905,7 +907,11 @@ async fn daemon(
         }
         let pass = {
             let (paths, host) = (paths.clone(), host.clone());
-            tokio::task::spawn_blocking(move || deliver_pending(&paths, &*host)).await?
+            // A pass that panicked is reported like one that failed, and the daemon goes on: a bare `?` here left
+            // the owner's mediator client running and never shut down.
+            tokio::task::spawn_blocking(move || deliver_pending(&paths, &*host))
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("the inbox pass stopped: {e}")))
         };
         if let Err(e) = pass {
             tracing::warn!(error = %e, "the inbox could not be read; it is tried again");
