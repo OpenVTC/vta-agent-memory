@@ -1,9 +1,10 @@
 # Release checklist
 
-What has to be true before the plugin is released. A release is a tag `v*` pushed to this repository (and the
-GitHub release made from it, if one is made); there is no separate release workflow, since the plugin installs by
-cloning a branch. The `release gate` job in `.github/workflows/ci.yml` runs only on such a tag or release, and fails
-while anything below that it checks is missing. Do not announce or point anyone at a tag whose `release gate` failed.
+What has to be true before the plugin is released. The plugin reaches people who have it when the `version` in
+`.claude-plugin/plugin.json` changes on `main` (`claude plugin update` compares it); the prebuilt binaries come from a
+tag `v*`, which `.github/workflows/release.yml` builds and publishes. The `release gate` job in
+`.github/workflows/ci.yml` runs on a pull request that changes that version and on a tag, and `release.yml` runs it
+again before it builds or publishes anything. It fails while anything below that it checks is missing.
 
 ## Native readers of the fixed reply
 

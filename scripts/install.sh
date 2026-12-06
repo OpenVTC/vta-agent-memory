@@ -188,6 +188,10 @@ else
   elif [[ "${rc}" -ne 0 ]]; then
     echo "Falling back to building from source." >&2
     install_from_source
+  elif [[ -n "${root}" && "${dry_run}" -eq 0 ]]; then
+    # Inside a checkout the release is the one its Cargo.toml names, not this tree: say so, so local changes or a
+    # main past the tag are not silently missing from what was installed.
+    echo "Installed the prebuilt ${version} release, not this checkout. Pass --from-source to build this tree." >&2
   fi
 fi
 

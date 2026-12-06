@@ -49,6 +49,16 @@ jobs:
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
+      # A tag the gate refuses fails here, before any runner time goes on building it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          persist-credentials: false
+
+      - name: Release gate
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: python3 scripts/release-gate.py
+
       - id: plan
         env:
           EVENT: ${{ github.event_name }}
@@ -87,12 +97,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Tag matches the crate version
+      - name: Tag matches the crate and plugin versions
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
           [ "${GITHUB_REF_NAME}" = "v${version}" ] \
             || { echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}"; exit 1; }
+          plugin=$(python3 -c 'import json; print(json.load(open(".claude-plugin/plugin.json"))["version"])')
+          [ "${GITHUB_REF_NAME}" = "v${plugin}" ] \
+            || { echo "::error::tag ${GITHUB_REF_NAME} does not match .claude-plugin/plugin.json version ${plugin}"; exit 1; }
 
       - name: Install Rust
         run: |
