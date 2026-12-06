@@ -40,6 +40,7 @@ async fn granted_by_recorded_at_the_swap_names_the_granter() {
             lifetime_secs: 300,
             config_path: cfg.path().join("config.json"),
             force: false,
+            agent_name: None,
         },
         now(),
         sessions,

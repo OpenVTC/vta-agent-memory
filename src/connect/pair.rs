@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail};
 use qrcode::QrCode;
 use qrcode::render::unicode::Dense1x2;
+use vta_sdk::session::SessionStore;
 
 use super::keys::{PendingPairing, RequestedScope};
 use super::pair_mailbox::TempKey;
@@ -68,14 +69,198 @@ pub struct PairArgs {
     /// The link's lifetime in seconds, at most 300.
     pub lifetime_secs: u64,
     pub config_path: PathBuf,
-    /// Replace a pairing still under way.
+    /// Replace a pairing still under way, or a finished one that holds the agent's slot.
     pub force: bool,
+    /// The agent's name (`--name`); `None` is the default name. A name other than the default has its own slot.
+    pub agent_name: Option<String>,
 }
 
 /// A pairing just started: its record (already saved) and the link to show.
 pub struct Started {
     pub pending: PendingPairing,
     pub link: String,
+    /// The finished pairing this one replaces (`--force`), if there was one.
+    pub replaced: Option<Replaced>,
+}
+
+/// A finished pairing that a `--force` re-pair replaces. Its key is copied to a slot of its own before the new pairing
+/// takes the old slot, so the old agent's entry on the VTA can still be removed once the new pairing is confirmed.
+pub struct Replaced {
+    /// The old agent's DID.
+    pub did: String,
+    /// Its name and the day it was paired, when the pairing recorded them (older ones did not).
+    pub note: Option<PairingNote>,
+    /// The old agent's own session key, left where it is until the new pairing is confirmed. The new pairing never
+    /// writes it: its throwaway goes under a key of its own ([`super::keys::session_key_in_slot`]).
+    pub old_key: String,
+}
+
+/// What became of the old entry.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Retired {
+    Removed,
+    /// Not removed: the line to show the person, naming the old DID so they can remove it in Keyring.
+    Left(String),
+}
+
+/// What is kept about a finished pairing beside its key, so the person can tell it apart in Keyring's list. Both
+/// fields are optional: a pairing made before this was recorded has neither.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PairingNote {
+    /// The agent's display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The UTC day it was paired, `YYYY-MM-DD`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired: Option<String>,
+}
+
+const NOTES_FILE: &str = "pairing-notes.json";
+
+type Notes = std::collections::BTreeMap<String, PairingNote>;
+
+fn load_notes(sessions_dir: &Path) -> Notes {
+    std::fs::read_to_string(sessions_dir.join(NOTES_FILE))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// The UTC day of `secs` since the epoch, `YYYY-MM-DD`.
+pub fn utc_date(secs: u64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp(secs as i64, 0)
+        .unwrap_or_default()
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+/// Record the name and day of a pairing that is now confirmed, under its session slot. Call it once the new pairing
+/// is saved.
+pub fn record_pairing(
+    sessions_dir: &Path,
+    session_key: &str,
+    name: &str,
+    now: u64,
+) -> anyhow::Result<()> {
+    let mut notes = load_notes(sessions_dir);
+    notes.insert(
+        session_key.to_string(),
+        PairingNote {
+            name: Some(name.to_string()),
+            paired: Some(utc_date(now)),
+        },
+    );
+    crate::config::write_owner_only(
+        &sessions_dir.join(NOTES_FILE),
+        &serde_json::to_string_pretty(&notes)?,
+    )
+}
+
+/// What was recorded for the pairing in `session_key`'s slot, if anything.
+pub fn pairing_note(sessions_dir: &Path, session_key: &str) -> Option<PairingNote> {
+    load_notes(sessions_dir)
+        .remove(session_key)
+        .filter(|n| n.name.is_some() || n.paired.is_some())
+}
+
+/// The agent as the person can recognise it: `<name> (paired <day>), <did>`, or just the DID when nothing else was
+/// recorded.
+pub fn describe_agent(did: &str, note: Option<&PairingNote>) -> String {
+    let Some(n) = note else {
+        return did.to_string();
+    };
+    let label = match (&n.name, &n.paired) {
+        (Some(name), Some(day)) => format!("{name} (paired {day}), "),
+        (Some(name), None) => format!("{name}, "),
+        (None, Some(day)) => format!("paired {day}, "),
+        (None, None) => String::new(),
+    };
+    format!("{label}{did}")
+}
+
+impl Replaced {
+    /// The old agent as described by [`describe_agent`].
+    pub fn describe(&self) -> String {
+        describe_agent(&self.did, self.note.as_ref())
+    }
+
+    /// Remove the old agent's own entry on the VTA, signed in with the old key (`open` connects with it). Best
+    /// effort: a failure to connect or a refusal leaves the old entry and returns the line telling the person to
+    /// remove it in Keyring. Call this only once the new pairing is confirmed. The old key is dropped from `store`
+    /// either way: the new pairing has replaced it.
+    pub async fn retire<F, Fut>(self, store: &SessionStore, open: F) -> Retired
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = anyhow::Result<vta_sdk::client::VtaClient>>,
+    {
+        let outcome = match open().await {
+            Err(e) => Err(format!("could not sign in as the old agent: {e}")),
+            Ok(client) => {
+                let r = client
+                    .delete_acl(&self.did)
+                    .await
+                    .map_err(|e| e.to_string());
+                client.shutdown().await;
+                r
+            }
+        };
+        store.logout(&self.old_key);
+        match outcome {
+            Ok(()) => Retired::Removed,
+            Err(why) => Retired::Left(format!(
+                "The old agent {} could not be removed from your VTA ({why}). The new pairing works; remove the old \
+                 entry in Keyring.",
+                self.describe()
+            )),
+        }
+    }
+}
+
+/// Whether a finished pairing already holds `slot`: the configuration beside `config_path` signs in under a key in
+/// that slot, and the session store holds it. Nothing is written. Returns the old agent's DID and its key.
+///
+/// Read from the configuration, not from the slot: a pairing under way keeps its throwaway under a key of its own, so
+/// a leftover `pending-pairing.json` (even another agent's, long expired) neither hides a working pairing from this
+/// check nor makes one look finished.
+pub fn finished_pairing_in(
+    config_path: &Path,
+    store: &SessionStore,
+    slot: &str,
+) -> Option<(String, String)> {
+    let key = crate::config::Config::load(config_path)
+        .ok()?
+        .identity
+        .session_key;
+    if !super::keys::is_in_slot(&key, slot) {
+        return None;
+    }
+    store.loaded_session(&key).map(|s| (s.client_did, key))
+}
+
+/// Refuses, writing nothing, when a finished pairing holds the slot and `force` is not given. With `force` the old
+/// pairing is returned (see [`Replaced`]) and kept exactly as it is until the new one is confirmed.
+pub fn claim_slot(
+    config_path: &Path,
+    sessions_dir: &Path,
+    store: &SessionStore,
+    vta_did: &str,
+    slot: &str,
+    force: bool,
+) -> anyhow::Result<Option<Replaced>> {
+    let Some((did, old_key)) = finished_pairing_in(config_path, store, slot) else {
+        return Ok(None);
+    };
+    let note = pairing_note(sessions_dir, &old_key);
+    if !force {
+        bail!(
+            "this machine already has a finished pairing with {vta_did} (the agent {}). Pairing again would give \
+             it a new key and the agent that works now could no longer sign in. Nothing was changed. Run \
+             `vta-agent-memory pair --force` to replace it, or `vta-agent-memory pair --name <other name>` to add a \
+             second agent.",
+            describe_agent(&did, note.as_ref())
+        );
+    }
+    Ok(Some(Replaced { did, note, old_key }))
 }
 
 /// Refuses to start over a pairing still under way, unless `force`: a link nobody can use any more, never granted,
@@ -124,7 +309,7 @@ pub struct OpenStarted {
 }
 
 /// The no-VTA variant of [`begin`]: nothing is written and nothing is put in the session store, because the session
-/// key names the VTA (`connect:<vta>@<link id>`) and the VTA is not known. Refuses what must not be replaced and builds D63's link (`_m`,
+/// key is `connect:<vta>` and the VTA is not known. Refuses what must not be replaced and builds D63's link (`_m`,
 /// `_n`) for `key` (`K_t`, minted by the caller so its mediator account can exist before the link does, R4). [`OpenStarted::park`] keeps it once the phone has named the VTA.
 pub fn begin_open(args: &OpenArgs, key: TempKey, now: u64) -> anyhow::Result<OpenStarted> {
     refuse_if_under_way(
@@ -152,17 +337,32 @@ pub fn begin_open(args: &OpenArgs, key: TempKey, now: u64) -> anyhow::Result<Ope
 }
 
 impl OpenStarted {
-    /// Once the VTA is known: put `K_t` in the session store as the pending rotation at `vta_did`, under this
-    /// pairing's own key (never the working agent's, so a pairing that fails after this leaves it signing in), and save
-    /// the pairing's record beside the config. From here on the pairing is the same as [`begin`]'s.
+    /// Once the VTA is known: put `K_t` in the session store as the pending rotation at `vta_did`, and save the
+    /// pairing's record beside the config. From here on the pairing is the same as [`begin`]'s. A finished pairing in
+    /// the agent's slot is refused (nothing written) unless `force`, as for [`begin`]; with `force` it is returned
+    /// for [`Replaced::retire`] once this pairing is confirmed.
     pub fn park(
         &self,
         vta_did: &str,
         requested: Option<RequestedScope>,
         config_path: &Path,
         sessions_dir: PathBuf,
-    ) -> anyhow::Result<PendingPairing> {
-        let session_key = super::keys::session_key_for_pairing(vta_did, &self.request_id);
+        agent_name: Option<&str>,
+        force: bool,
+    ) -> anyhow::Result<(PendingPairing, Option<Replaced>)> {
+        let name = agent_name.unwrap_or_default();
+        super::keys::check_agent_name(name)?;
+        let slot = super::keys::session_key_for_agent(vta_did, name);
+        let replaced = claim_slot(
+            config_path,
+            &sessions_dir,
+            &SessionStore::new(crate::enrol::SERVICE_NAME, sessions_dir.clone()),
+            vta_did,
+            &slot,
+            force,
+        )?;
+        // This pairing's own key: the working agent's stays as it is until this one is confirmed.
+        let session_key = super::keys::session_key_in_slot(&slot, &self.request_id);
         let onboarding = vti_secrets::onboarding::IntegrationOnboarding::with_default_backend(
             crate::enrol::SERVICE_NAME,
             sessions_dir.clone(),
@@ -177,32 +377,55 @@ impl OpenStarted {
             self.deadline,
             requested,
             sessions_dir,
-        );
+        )
+        .in_slot(&slot);
         let path = PendingPairing::path_beside(config_path);
         pending
             .save(&path)
             .with_context(|| format!("writing {}", path.display()))?;
-        Ok(pending)
+        Ok((pending, replaced))
     }
 }
 
 /// Start a pairing at `now` (seconds since the epoch): refuse what must not be replaced, mint `K_t` into the session
 /// store, build the link, and save the record. The scope is checked before anything is minted.
 pub fn begin(args: PairArgs, now: u64, sessions_dir: PathBuf) -> anyhow::Result<Started> {
+    begin_in(args, now, sessions_dir, |dir| {
+        SessionStore::new(crate::enrol::SERVICE_NAME, dir.to_path_buf())
+    })
+}
+
+/// [`begin`] over the session store `open_store` makes for the sessions folder (a test passes an in-memory one).
+pub fn begin_in(
+    args: PairArgs,
+    now: u64,
+    sessions_dir: PathBuf,
+    open_store: impl Fn(&Path) -> SessionStore,
+) -> anyhow::Result<Started> {
     let pending_path = PendingPairing::path_beside(&args.config_path);
     refuse_if_under_way(&pending_path, args.force, now)?;
+    let name = args.agent_name.as_deref().unwrap_or_default();
+    super::keys::check_agent_name(name)?;
+    let slot = super::keys::session_key_for_agent(&args.vta_did, name);
+    // Before anything is written: a finished pairing in this slot is kept unless the person says to replace it.
+    let replaced = claim_slot(
+        &args.config_path,
+        &sessions_dir,
+        &open_store(&sessions_dir),
+        &args.vta_did,
+        &slot,
+        args.force,
+    )?;
     if let Some(scope) = &args.requested {
         encode_scope(scope).context("what this agent asks for cannot go in a pairing link")?;
     }
     let deadline = link_deadline(now, args.lifetime_secs)?;
     let link_id = new_request_id()?;
 
-    let session_key = super::keys::session_key_for_pairing(&args.vta_did, &link_id);
-    let onboarding = vti_secrets::onboarding::IntegrationOnboarding::with_default_backend(
-        crate::enrol::SERVICE_NAME,
-        sessions_dir.clone(),
-        session_key,
-    );
+    // This pairing's own key: the working agent's stays as it is until this one is confirmed.
+    let session_key = super::keys::session_key_in_slot(&slot, &link_id);
+    let onboarding =
+        vti_secrets::onboarding::IntegrationOnboarding::new(open_store(&sessions_dir), session_key);
     // The private half goes straight into the session store and is never returned here.
     let ticket = onboarding
         .begin(&args.vta_did)
@@ -220,11 +443,16 @@ pub fn begin(args: PairArgs, now: u64, sessions_dir: PathBuf) -> anyhow::Result<
         deadline,
         args.requested,
         sessions_dir,
-    );
+    )
+    .in_slot(&slot);
     pending
         .save(&pending_path)
         .with_context(|| format!("writing {}", pending_path.display()))?;
-    Ok(Started { pending, link })
+    Ok(Started {
+        pending,
+        link,
+        replaced,
+    })
 }
 
 /// The link as a QR code for a terminal: two rows of modules per line, with the quiet zone. A block character is drawn

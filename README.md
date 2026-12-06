@@ -372,6 +372,7 @@ vta-agent-memory serve --no-channel          # for an MCP host other than Claude
 vta-agent-memory status                      # what this machine's agent-connect state is, and which serve holds the chat (`chatHeldBy`)
 vta-agent-memory daemon [--turn-timeout S] -- <turn command> [args]   # headless: each message from Keyring is one turn
 vta-agent-memory daemon --provider NAME [--model M]   # headless, with a model CLI as the turn: claude, codex, ollama, llm
+vta-agent-memory pair [--force | --name NAME]  # with a pairing already working for this VTA, stops unless --force (replace it; the old entry is removed on the VTA once the new one is confirmed) or a new --name (a second agent)
 vta-agent-memory pair --notice-file FILE     # also write the pairing link and its outcome to FILE (owner-only), for a headless host
 vta-agent-memory room-session [--print] [-- <claude args>]   # start the room-only session (a paired agent's rooms)
 vta-agent-memory recall [--query Q] [--type T] [--limit N] [--full] [--format text|json]

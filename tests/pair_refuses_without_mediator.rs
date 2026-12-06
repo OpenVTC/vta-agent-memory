@@ -1,4 +1,4 @@
-//! `pair` (D63) refuses to start without a terminal the person can see, **before** anything is minted: no
+//! `pair --d63` refuses to start without a terminal the person can see, **before** anything is minted: no
 //! temporary key in the session store, no pairing record, no link, no mediator contact (bam-4 finding 5 item 7). The
 //! VTA is no longer known at the start (the phone names it), so the old "VTA with no mediator" refusal moved to after
 //! the number matched; what stays here is the check of a mediator given by hand.
@@ -14,7 +14,7 @@ fn without_a_terminal_or_a_notice_file_pair_refuses_before_anything_is_minted() 
     let home = tempfile::tempdir().unwrap();
     let config = home.path().join("cfg").join("config.json");
     let out = Command::new(env!("CARGO_BIN_EXE_vta-agent-memory"))
-        .args(["--config", config.to_str().unwrap(), "pair"])
+        .args(["--config", config.to_str().unwrap(), "pair", "--d63"])
         // The session store and every per-user folder are under this empty home.
         .env("HOME", home.path())
         .env("XDG_CONFIG_HOME", home.path().join(".config"))

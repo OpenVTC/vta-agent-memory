@@ -255,6 +255,115 @@ async fn at_1_0_an_unknown_missing_or_mistyped_member_fails_the_schema() {
 }
 
 #[tokio::test]
+async fn every_message_type_must_carry_the_version_its_type_names() {
+    // D63: the payload's version equals the version agreed by the type. A mismatch in either direction, or another
+    // major, is dropped as a version error for all three types, whichever side reads it.
+    let (k_t, k_p) = (key(), key());
+    let t = k_t.holder_did().to_string();
+    let p = k_p.holder_did().to_string();
+    let claim =
+        |v: &str| json!({"version": v, "requestId": REQUEST, "claimant": p, "replyMediator": HOST});
+    let number = |v: &str| {
+        json!({"version": v, "requestId": REQUEST, "agentDid": t, "claimant": p, "number": "004217",
+               "vtaDid": VTA, "granterDid": GRANTER})
+    };
+    let verdict = |v: &str| json!({"version": v, "requestId": REQUEST, "result": "waiting"});
+    for (type_v, payload_v) in [
+        ("1.0", "1.1"),
+        ("1.1", "1.0"),
+        ("1.0", "2.0"),
+        ("1.1", "1.2"),
+        ("2.0", "1.0"),
+    ] {
+        let c = signed(
+            &k_p,
+            &format!("keyring/agent/pair-claim/{type_v}"),
+            &t,
+            claim(payload_v),
+        )
+        .await;
+        assert!(
+            matches!(parse_claim(&c, &t).await, Err(Dropped::Version(_))),
+            "claim {type_v} / {payload_v}"
+        );
+        let n = signed(
+            &k_p,
+            &format!("keyring/agent/pair-number/{type_v}"),
+            &t,
+            number(payload_v),
+        )
+        .await;
+        assert!(
+            matches!(parse_number(&n, &p, &t).await, Err(Dropped::Version(_))),
+            "number {type_v} / {payload_v}"
+        );
+        let v = signed(
+            &k_t,
+            &format!("keyring/agent/pair-verdict/{type_v}"),
+            &p,
+            verdict(payload_v),
+        )
+        .await;
+        assert!(
+            matches!(parse_verdict(&v, &t, &p).await, Err(Dropped::Version(_))),
+            "verdict {type_v} / {payload_v}"
+        );
+    }
+    // Equal versions are read (1.0 and a higher minor).
+    for v in ["1.0", "1.1"] {
+        let c = signed(&k_p, &format!("keyring/agent/pair-claim/{v}"), &t, claim(v)).await;
+        assert!(parse_claim(&c, &t).await.is_ok(), "claim {v}");
+        let n = signed(
+            &k_p,
+            &format!("keyring/agent/pair-number/{v}"),
+            &t,
+            number(v),
+        )
+        .await;
+        assert!(parse_number(&n, &p, &t).await.is_ok(), "number {v}");
+        let w = signed(
+            &k_t,
+            &format!("keyring/agent/pair-verdict/{v}"),
+            &p,
+            verdict(v),
+        )
+        .await;
+        assert!(parse_verdict(&w, &t, &p).await.is_ok(), "verdict {v}");
+    }
+}
+
+#[tokio::test]
+async fn an_agent_and_a_phone_drop_a_message_whose_payload_version_differs_from_its_type() {
+    let (k_t, k_p) = (key(), key());
+    let mut r = rig(Pin::default());
+    let p = k_p.holder_did().to_string();
+    // Agent: a claim at 1.0 with payload 1.1 is dropped, and takes nothing.
+    let bad = signed(
+        &k_p,
+        "keyring/agent/pair-claim/1.0",
+        r.k_t.holder_did(),
+        json!({"version":"1.1","requestId":REQUEST,"claimant":p,"replyMediator":HOST}),
+    )
+    .await;
+    let h = r.agent.handle(&bad, plus(t0(), 5)).await.unwrap();
+    assert!(h.reply.is_none() && matches!(h.event, Event::Dropped(Dropped::Version(_))));
+    // Phone: a verdict at 1.0 with payload 1.1 is not acted on.
+    let mut phone = PhoneHalf::new(k_p.clone(), &link(&k_t)).unwrap();
+    phone.claim(t0()).await.unwrap();
+    let bad = signed(
+        &k_t,
+        "keyring/agent/pair-verdict/1.0",
+        &p,
+        json!({"version":"1.1","requestId":REQUEST,"result":"waiting"}),
+    )
+    .await;
+    assert!(matches!(
+        phone.receive(&bad, t0()).await,
+        Received::Ignored(Dropped::Version(_))
+    ));
+}
+
+#[tokio::test]
 async fn the_envelope_is_checked_proof_issuer_recipient_and_type() {
     let (k_t, k_p, other) = (key(), key(), key());
     let claim = Claim {
@@ -461,13 +570,17 @@ async fn an_invalid_claim_is_not_answered_and_draws_no_number() {
 }
 
 #[tokio::test]
-async fn a_claim_naming_the_mediators_did_webvh_is_the_same_mediator() {
+async fn a_claim_naming_the_mediators_did_webvh_is_refused() {
     let mut r = rig(Pin::default());
     let p = key();
     let t_did = r.k_t.holder_did().to_string();
-    let now = plus(t0(), 5);
     let webvh = claim_doc(&p, &t_did, &format!("did:webvh:QmScid:{HOST}"), REQUEST).await;
-    let h = r.agent.handle(&webvh, now).await.unwrap();
+    let h = r.agent.handle(&webvh, plus(t0(), 5)).await.unwrap();
+    assert!(h.reply.is_none());
+    assert_eq!(h.event, Event::Ignored(Ignore::ReplyMediator));
+    // It took nothing: the same phone's claim in an accepted form is the first claim.
+    let good = claim_doc(&p, &t_did, HOST, REQUEST).await;
+    let h = r.agent.handle(&good, plus(t0(), 6)).await.unwrap();
     assert!(matches!(h.event, Event::Scanned { .. }));
 }
 

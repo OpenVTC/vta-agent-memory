@@ -234,6 +234,7 @@ fn args(dir: &std::path::Path) -> PairArgs {
         lifetime_secs: 300,
         config_path: dir.join("config.json"),
         force: false,
+        agent_name: None,
     }
 }
 
@@ -326,4 +327,358 @@ fn a_pairing_without_a_vta_writes_nothing_until_the_vta_is_known() {
         ..open
     };
     assert!(begin_open(&forced, TempKey::mint().unwrap(), 9_000).is_ok());
+}
+
+// --- a finished pairing is not replaced by accident ---------------------------------------------------------------
+
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
+use vta_agent_memory::connect::keys::{session_key_for_agent, session_key_in_slot};
+use vta_agent_memory::connect::pair::{Retired, begin_in};
+use vta_sdk::client::VtaClient;
+use vta_sdk::client::loopback::LoopbackSink;
+use vta_sdk::error::VtaError;
+use vta_sdk::session::SessionBackend;
+use vta_sdk::session::SessionStore;
+
+/// An in-memory session backend, shared by every store a test opens (the real one is the OS keyring).
+#[derive(Clone, Default)]
+struct Mem(Arc<Mutex<std::collections::BTreeMap<String, String>>>);
+
+impl SessionBackend for Mem {
+    fn load(&self, key: &str) -> Option<String> {
+        self.0.lock().unwrap().get(key).cloned()
+    }
+    fn save(&self, key: &str, value: &str) -> Result<(), Box<dyn std::error::Error>> {
+        self.0.lock().unwrap().insert(key.into(), value.into());
+        Ok(())
+    }
+    fn clear(&self, key: &str) {
+        self.0.lock().unwrap().remove(key);
+    }
+}
+
+fn mem_store(mem: &Mem) -> SessionStore {
+    SessionStore::with_backend(Box::new(mem.clone()))
+}
+
+fn begin_mem(
+    mem: &Mem,
+    a: PairArgs,
+    dir: &std::path::Path,
+) -> anyhow::Result<vta_agent_memory::connect::pair::Started> {
+    begin_in(a, 1_000, dir.to_path_buf(), |_| mem_store(mem))
+}
+
+/// The working agent's own session key: one pairing in the VTA's default slot.
+fn old_key() -> String {
+    session_key_in_slot(&session_key_for_agent(VTA, ""), "old-link")
+}
+
+/// A working pairing: the configuration in `dir` signs in under [`old_key`], which the session store holds.
+fn seed_finished_pairing(mem: &Mem, dir: &std::path::Path) -> SessionStore {
+    let store = mem_store(mem);
+    store
+        .store_direct(&old_key(), AGENT, "z-old-private-key", VTA)
+        .unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        json!({
+            "version": 1,
+            "contextId": "notes",
+            "identity": {
+                "serviceName": "vta-agent-memory",
+                "sessionKey": old_key(),
+                "sessionsDir": dir.join("sessions"),
+                "vtaDid": VTA,
+            },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    store
+}
+
+#[test]
+fn a_second_pair_for_a_working_vta_is_refused_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mem = Mem::default();
+    seed_finished_pairing(&mem, dir.path());
+    let before = mem.0.lock().unwrap().clone();
+    let err = begin_mem(&mem, args(dir.path()), dir.path())
+        .err()
+        .expect("refused")
+        .to_string();
+    assert!(err.contains("--force") && err.contains("--name"), "{err}");
+    assert!(err.contains(AGENT), "{err}");
+    assert_eq!(*mem.0.lock().unwrap(), before, "no key was written");
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        1,
+        "no record was written beside the config"
+    );
+}
+
+#[test]
+fn force_replaces_it_only_once_confirmed_and_leaves_the_old_key_untouched_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let mem = Mem::default();
+    let store = seed_finished_pairing(&mem, dir.path());
+    let forced = PairArgs {
+        force: true,
+        ..args(dir.path())
+    };
+    let started = begin_mem(&mem, forced, dir.path()).unwrap();
+    let replaced = started.replaced.expect("the old pairing is reported");
+    assert_eq!(replaced.did, AGENT);
+    assert_eq!(replaced.old_key, old_key());
+    // The new throwaway went under a key of its own in the same slot...
+    assert_ne!(started.pending.session_key, old_key());
+    assert!(
+        started
+            .pending
+            .session_key
+            .starts_with(&format!("{}@", session_key_for_agent(VTA, "")))
+    );
+    assert!(store.has_session(&started.pending.session_key));
+    // ...so until it is confirmed the working agent still signs in exactly as before: a link that expires, a Ctrl-C
+    // or a grant that fails its checks leaves it working.
+    let kept = store.loaded_session(&old_key()).unwrap();
+    assert_eq!(kept.client_did, AGENT);
+    assert_eq!(kept.private_key_multibase, "z-old-private-key");
+}
+
+#[test]
+fn a_dead_pairing_record_does_not_let_a_plain_pair_through() {
+    let dir = tempfile::tempdir().unwrap();
+    let mem = Mem::default();
+    seed_finished_pairing(&mem, dir.path());
+    // Another agent's pairing, long expired and never granted, left its record beside the config.
+    PendingPairing::new(
+        "did:key:z6MkDead",
+        VTA,
+        "dead-link",
+        1,
+        None,
+        dir.path().join("sessions"),
+    )
+    .in_slot(&session_key_for_agent(VTA, "other"))
+    .save(&PendingPairing::path_beside(
+        &dir.path().join("config.json"),
+    ))
+    .unwrap();
+    let err = begin_mem(&mem, args(dir.path()), dir.path())
+        .err()
+        .expect("still refused")
+        .to_string();
+    assert!(err.contains("--force"), "{err}");
+}
+
+#[test]
+fn an_agent_name_cannot_borrow_another_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a#b", "x@y"] {
+        let named = PairArgs {
+            agent_name: Some(name.into()),
+            ..args(dir.path())
+        };
+        let err = begin_mem(&Mem::default(), named, dir.path())
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(err.contains("cannot contain"), "{err}");
+    }
+}
+
+#[test]
+fn a_new_name_has_its_own_slot_and_both_coexist() {
+    let dir = tempfile::tempdir().unwrap();
+    let mem = Mem::default();
+    let store = seed_finished_pairing(&mem, dir.path());
+    let named = PairArgs {
+        agent_name: Some("second agent".into()),
+        ..args(dir.path())
+    };
+    let started = begin_mem(&mem, named, dir.path()).unwrap();
+    assert!(started.replaced.is_none());
+    assert!(
+        started
+            .pending
+            .session_key
+            .starts_with(&format!("{}@", session_key_for_agent(VTA, "second agent")))
+    );
+    let first = store.loaded_session(&old_key()).unwrap();
+    assert_eq!(first.client_did, AGENT, "the first agent keeps its key");
+    assert!(store.has_session(&started.pending.session_key));
+    // Control: the default name is the original slot, so it is refused (a fresh config folder holding the same
+    // configuration, since the second pairing is under way beside the first one's).
+    let other = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        dir.path().join("config.json"),
+        other.path().join("config.json"),
+    )
+    .unwrap();
+    let same = PairArgs {
+        agent_name: Some("vta-agent-memory".into()),
+        ..args(other.path())
+    };
+    let err = begin_mem(&mem, same, other.path())
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("--force"), "{err}");
+}
+
+#[derive(Default)]
+struct RevokeVta {
+    seen: Mutex<Vec<(String, Value)>>,
+    refuse: bool,
+}
+
+impl LoopbackSink for RevokeVta {
+    fn dispatch(&self, type_uri: &str, payload: &Value) -> Result<Value, VtaError> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((type_uri.into(), payload.clone()));
+        if self.refuse {
+            return Err(VtaError::Rejected {
+                code: "acl/revoke:permissionDenied".into(),
+                message: "not allowed".into(),
+                details: None,
+            });
+        }
+        Ok(json!({}))
+    }
+}
+
+fn forced_replacement(
+    mem: &Mem,
+    dir: &std::path::Path,
+) -> vta_agent_memory::connect::pair::Replaced {
+    seed_finished_pairing(mem, dir);
+    let forced = PairArgs {
+        force: true,
+        ..args(dir)
+    };
+    begin_mem(mem, forced, dir).unwrap().replaced.unwrap()
+}
+
+#[test]
+fn the_old_entry_is_removed_after_confirmation_with_its_own_did() {
+    let dir = tempfile::tempdir().unwrap();
+    let mem = Mem::default();
+    let replaced = forced_replacement(&mem, dir.path());
+    let vta = Arc::new(RevokeVta::default());
+    // Starting the new pairing contacted nothing: the removal only happens when `retire` is called.
+    assert!(vta.seen.lock().unwrap().is_empty());
+    let stash = replaced.old_key.clone();
+    let sink = vta.clone();
+    let store = mem_store(&mem);
+    let out = block_on(replaced.retire(&store, || async move { Ok(VtaClient::loopback(sink)) }));
+    assert_eq!(out, Retired::Removed);
+    let seen = vta.seen.lock().unwrap().clone();
+    let (_, payload) = seen
+        .iter()
+        .find(|(u, _)| u.ends_with("/acl/revoke/0.3"))
+        .expect("an entry removal was sent");
+    assert!(payload.to_string().contains(AGENT), "{payload}");
+    assert!(!store.has_session(&stash), "the old key is dropped");
+}
+
+#[test]
+fn if_the_old_entry_cannot_be_removed_the_notice_names_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mem = Mem::default();
+    let replaced = forced_replacement(&mem, dir.path());
+    let stash = replaced.old_key.clone();
+    let vta = Arc::new(RevokeVta {
+        refuse: true,
+        ..Default::default()
+    });
+    let store = mem_store(&mem);
+    let out = block_on(replaced.retire(&store, || async move { Ok(VtaClient::loopback(vta)) }));
+    match out {
+        Retired::Left(line) => assert!(line.contains(AGENT) && line.contains("Keyring"), "{line}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(!store.has_session(&stash));
+
+    // Control: failing to sign in as the old agent gives the same notice.
+    let dir2 = tempfile::tempdir().unwrap();
+    let mem2 = Mem::default();
+    let replaced = forced_replacement(&mem2, dir2.path());
+    let out = block_on(replaced.retire(&mem_store(&mem2), || async {
+        Err(anyhow::anyhow!("no route"))
+    }));
+    assert!(matches!(out, Retired::Left(l) if l.contains(AGENT) && l.contains("no route")));
+}
+
+// --- the old agent's name and day in the notice ------------------------------------------------------------------
+
+fn record_old(dir: &std::path::Path) {
+    // 2026-12-05 12:00:00 UTC
+    vta_agent_memory::connect::pair::record_pairing(dir, &old_key(), "my-agent", 1_796_472_000)
+        .unwrap();
+}
+
+#[test]
+fn a_new_pairing_records_its_name_and_utc_day() {
+    let dir = tempfile::tempdir().unwrap();
+    record_old(dir.path());
+    let note = vta_agent_memory::connect::pair::pairing_note(dir.path(), &old_key()).unwrap();
+    assert_eq!(note.name.as_deref(), Some("my-agent"));
+    assert_eq!(note.paired.as_deref(), Some("2026-12-05"));
+}
+
+#[test]
+fn the_refusal_and_the_fallback_notice_name_the_old_agent_and_day() {
+    let dir = tempfile::tempdir().unwrap();
+    let mem = Mem::default();
+    seed_finished_pairing(&mem, dir.path());
+    record_old(dir.path());
+    let err = begin_mem(&mem, args(dir.path()), dir.path())
+        .err()
+        .expect("refused")
+        .to_string();
+    assert!(err.contains("my-agent (paired 2026-12-05), "), "{err}");
+    assert!(err.contains(AGENT), "{err}");
+
+    let replaced = forced_replacement(&mem, dir.path());
+    let vta = Arc::new(RevokeVta {
+        refuse: true,
+        ..Default::default()
+    });
+    let out =
+        block_on(replaced.retire(
+            &mem_store(&mem),
+            || async move { Ok(VtaClient::loopback(vta)) },
+        ));
+    match out {
+        Retired::Left(l) => assert!(
+            l.contains(&format!("my-agent (paired 2026-12-05), {AGENT}")) && l.contains("Keyring"),
+            "{l}"
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn an_old_pairing_without_a_record_prints_the_did_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let mem = Mem::default();
+    seed_finished_pairing(&mem, dir.path());
+    let err = begin_mem(&mem, args(dir.path()), dir.path())
+        .err()
+        .expect("refused")
+        .to_string();
+    assert!(err.contains(&format!("(the agent {AGENT})")), "{err}");
+    assert!(!err.contains("paired "), "{err}");
+    let replaced = forced_replacement(&Mem::default(), dir.path());
+    assert!(replaced.note.is_none());
+    assert_eq!(replaced.describe(), AGENT);
+    // A notes file from before either field existed still loads.
+    std::fs::write(dir.path().join("pairing-notes.json"), "{\"x\":{}}").unwrap();
+    assert!(vta_agent_memory::connect::pair::pairing_note(dir.path(), "x").is_none());
 }

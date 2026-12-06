@@ -179,4 +179,21 @@ mod tests {
         assert_eq!(text[0], super::super::pin::PIN_MISMATCH_LINE);
         assert!(text[1].contains("other.example") && text[2].contains("mine.example"));
     }
+
+    #[test]
+    fn a_long_host_is_shown_shortened_on_the_terminal_and_whole_in_the_event() {
+        let host = format!("{}.example.org", "v".repeat(45));
+        let vta = format!("did:web:{host}");
+        let event = Event::Proceed {
+            vta_did: vta.clone(),
+            granter_did: "did:web:g.example".into(),
+            grace_ends_at: "2026-12-02T10:07:00Z".parse().unwrap(),
+        };
+        let text = lines(&event, &Pin::default())[0].text.clone();
+        assert!(!text.contains(&host), "{text}");
+        assert!(text.contains("vvvvvvvvvvvv…"), "{text}");
+        assert!(text.contains(&crate::connect::pair_protocol::names::shorten_host(&host)));
+        // The event keeps the whole DID.
+        assert!(matches!(event, Event::Proceed { vta_did, .. } if vta_did == vta));
+    }
 }
