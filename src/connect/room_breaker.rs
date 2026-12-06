@@ -7,6 +7,10 @@
 //! room for [`COOL_DOWN`]. Mentions by name never pass through here. A person replying now and then is far below the
 //! bound.
 //!
+//! The short window alone bounds the *rate*, not the *chain*: two agents that each take 20 s or more a turn never put
+//! six activations in three minutes, and would answer each other indefinitely. So reply-triggered activations are also
+//! counted over an hour, and more than [`MAX_REPLY_ACTIVATIONS_PER_HOUR`] trip the breaker too.
+//!
 //! Kept in `connect-room-breaker.json` beside the configuration (a restart does not clear it). The log line carries a
 //! short hash of the room id, never the id or any content.
 
@@ -22,6 +26,10 @@ pub const MAX_REPLY_ACTIVATIONS: usize = 6;
 pub const WINDOW_SECS: i64 = 3 * 60;
 /// The rolling window, as a name for the docs.
 pub const WINDOW: std::time::Duration = std::time::Duration::from_secs(WINDOW_SECS as u64);
+/// Reply-triggered activations one room may cause within an hour; the next one trips the breaker. The bound on a
+/// chain of slow turns, which the short window does not catch.
+pub const MAX_REPLY_ACTIVATIONS_PER_HOUR: usize = 30;
+const HOUR_SECS: i64 = 60 * 60;
 /// How long reply triggering stays suspended in a room once tripped.
 pub const COOL_DOWN_SECS: i64 = 10 * 60;
 pub const COOL_DOWN: std::time::Duration = std::time::Duration::from_secs(COOL_DOWN_SECS as u64);
@@ -37,6 +45,9 @@ pub struct RoomBreaker {
     /// read twice (a held pass) does not trip it.
     #[serde(default)]
     recent: Vec<(i64, String)>,
+    /// Activations in the last hour, counted the same way.
+    #[serde(default)]
+    hour: Vec<(i64, String)>,
     /// Reply triggering is suspended until this time (unix seconds).
     #[serde(default)]
     until: Option<i64>,
@@ -59,20 +70,25 @@ impl RoomBreaker {
             if now < until {
                 return Verdict::Suspended;
             }
-            // Cooled down: a clean start.
+            // Cooled down: a clean start for the short window. The hour keeps counting, so a slow chain that tripped
+            // it does not get a fresh hour by waiting out the cool-down.
             self.until = None;
             self.recent.clear();
         }
         self.recent.retain(|(at, _)| now - *at < WINDOW_SECS);
-        if self.recent.iter().any(|(_, k)| k == key) {
+        self.hour.retain(|(at, _)| now - *at < HOUR_SECS);
+        if self.hour.iter().any(|(_, k)| k == key) {
             return Verdict::Allowed;
         }
-        if self.recent.len() >= MAX_REPLY_ACTIVATIONS {
+        if self.recent.len() >= MAX_REPLY_ACTIVATIONS
+            || self.hour.len() >= MAX_REPLY_ACTIVATIONS_PER_HOUR
+        {
             self.until = Some(now + COOL_DOWN_SECS);
             self.recent.clear();
             return Verdict::Tripped;
         }
         self.recent.push((now, key.to_string()));
+        self.hour.push((now, key.to_string()));
         Verdict::Allowed
     }
 }
@@ -131,4 +147,33 @@ pub fn forget(config_path: &Path, room_id: &str) -> anyhow::Result<()> {
         save(config_path, &all)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slow_chain_trips_the_hourly_bound() {
+        let mut b = RoomBreaker::default();
+        // One activation every 40 s: never six in three minutes.
+        let mut t = 0;
+        for i in 0..MAX_REPLY_ACTIVATIONS_PER_HOUR {
+            assert_eq!(
+                b.judge(&format!("k{i}"), t),
+                Verdict::Allowed,
+                "activation {i}"
+            );
+            t += 40;
+        }
+        assert_eq!(b.judge("one-more", t), Verdict::Tripped);
+        // Waiting out the cool-down does not reset the hour.
+        t += COOL_DOWN_SECS;
+        assert_eq!(b.judge("after", t), Verdict::Tripped);
+        // Control: an hour after the chain, triggering works again.
+        assert_eq!(
+            b.judge("later", t + HOUR_SECS + COOL_DOWN_SECS),
+            Verdict::Allowed
+        );
+    }
 }

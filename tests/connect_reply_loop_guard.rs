@@ -9,7 +9,8 @@ use serde_json::{Map, Value, json};
 use vta_agent_memory::connect::mentions::MentionMatch;
 use vta_agent_memory::connect::others::fixed_reply_key;
 use vta_agent_memory::connect::room_breaker::{
-    COOL_DOWN_SECS, MAX_REPLY_ACTIVATIONS, RoomBreaker, Verdict, WINDOW_SECS, admit,
+    COOL_DOWN_SECS, MAX_REPLY_ACTIVATIONS, MAX_REPLY_ACTIVATIONS_PER_HOUR, RoomBreaker, Verdict,
+    WINDOW_SECS, admit,
 };
 use vta_agent_memory::connect::room_events::{
     DropReason, FIXED_REPLY_KEY_PREFIX, Reader, RoomEvent, RoomRecord, on_record,
@@ -227,15 +228,28 @@ fn the_breaker_trips_cools_down_and_resets() {
 }
 
 #[test]
-fn slow_replies_never_trip_the_breaker() {
+fn a_person_replying_now_and_then_never_trips_the_breaker() {
     let mut b = RoomBreaker::default();
-    // One reply per window, for a long while: the rolling count never reaches the bound.
-    for i in 0..50 {
+    // One reply every three minutes, for many hours: under both the short window and the hour.
+    for i in 0..200 {
         assert_eq!(
-            b.judge(&format!("k{i}"), i * WINDOW_SECS / 2),
-            Verdict::Allowed
+            b.judge(&format!("k{i}"), i * 3 * 60),
+            Verdict::Allowed,
+            "reply {i}"
         );
     }
+}
+
+#[test]
+fn a_slow_chain_between_agents_trips_the_hourly_bound() {
+    let mut b = RoomBreaker::default();
+    // One reply per half window (90 s): never six in three minutes, which alone let two slow agents answer each
+    // other without end. The hour catches it.
+    let verdicts: Vec<Verdict> = (0..60)
+        .map(|i| b.judge(&format!("k{i}"), i * WINDOW_SECS / 2))
+        .collect();
+    let first_refused = verdicts.iter().position(|v| *v != Verdict::Allowed);
+    assert_eq!(first_refused, Some(MAX_REPLY_ACTIVATIONS_PER_HOUR));
 }
 
 #[test]

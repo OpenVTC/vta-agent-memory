@@ -73,9 +73,6 @@ pub enum QueueRefusal {
     TooManyWaiting,
     /// The mention is another member's, and "Answers other people" is off.
     AnswersOthersOff,
-    /// The mention is another member's, and the limits that hold the fixed reply hold this one too: that author in
-    /// that room within the hour, or 20 replies to other people in the last hour.
-    Limited(super::others::limiter::Limit),
 }
 
 impl QueueRefusal {
@@ -87,7 +84,6 @@ impl QueueRefusal {
             Self::AlreadyReplied => "already-replied",
             Self::TooManyWaiting => "too-many-waiting",
             Self::AnswersOthersOff => "answers-others-off",
-            Self::Limited(_) => "limited",
         }
     }
 }
@@ -157,7 +153,6 @@ pub fn queue_reply(
         return Ok(Err(QueueRefusal::AnswersOthersOff));
     }
     let to_other = line.kind == ROOM_MENTION_OTHER;
-    let author = line.issuer.clone();
     let payload = line.payload.unwrap_or(Value::Null);
     let (Some(room_id), Some(key)) = (
         payload.get("roomId").and_then(Value::as_str),
@@ -165,12 +160,10 @@ pub fn queue_reply(
     ) else {
         return Ok(Err(QueueRefusal::NoSuchMention));
     };
-    // A reply to another member is held to the fixed reply's limits and carries no mention, so two agents that both
-    // answer other people cannot keep answering each other: each reply would be a fresh mention to the other side.
+    // A reply to another member carries no mention, so two agents that both answer other people cannot keep naming
+    // each other: each reply would be a fresh mention to the other side. A chain through the reply link is bounded by
+    // the per-room breaker ([`super::room_breaker`]).
     let text = if to_other {
-        if let Err(limit) = super::others::limiter::check(config_path, &author, room_id, now) {
-            return Ok(Err(QueueRefusal::Limited(limit)));
-        }
         defuse_mentions(text)
     } else {
         text.to_string()
@@ -199,11 +192,6 @@ pub fn queue_reply(
             })
         },
     )?;
-    if to_other && queued.is_some() {
-        // Counted once queued, not once written: a write that fails then uses up the author's hour, which errs on the
-        // side of fewer replies.
-        super::others::limiter::record(config_path, &author, room_id, now)?;
-    }
     Ok(match (queued, refusal) {
         (Some(q), _) => Ok(q),
         (None, Some(r)) => Err(r),
