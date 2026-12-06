@@ -2240,7 +2240,7 @@ async fn retire_replaced(
     let onboarding = vti_secrets::onboarding::IntegrationOnboarding::with_default_backend(
         vta_agent_memory::enrol::SERVICE_NAME,
         sessions_dir.to_path_buf(),
-        old.stash_key.clone(),
+        old.old_key.clone(),
     );
     let did = old.describe();
     let outcome = old

@@ -18,31 +18,58 @@ use crate::config::write_owner_only;
 
 const PENDING_PAIRING_VERSION: u8 = 1;
 
-/// Session key for one pairing's agent at `vta_did`, named by the pairing link's own `link_id`. Its own namespace, so
-/// it never collides with a memory agent's (`agent:<context>`, [`crate::enrol::session_key_for`]) or with `pnm`'s
-/// (`vta:`).
-///
-/// **One key per pairing, never one per VTA.** Minting a pairing stores its throwaway `K_t` under this key at once
-/// (`IntegrationOnboarding::begin`), long before the owner approves anything. Were the key the same for every pairing
-/// at a VTA, pairing again (or `pair --force`) would overwrite the working agent's `K_a` there and then, and a link
-/// that expired or a grant that failed its checks would leave this machine with no identity that signs in. With a key
-/// of its own, the working pairing is untouched until the new one is confirmed and its config written.
+/// Session key for one pairing of the default agent at `vta_did`, named by the pairing link's own `link_id`
+/// ([`session_key_in_slot`] of the default slot). Its own namespace, so it never collides with a memory agent's
+/// (`agent:<context>`, [`crate::enrol::session_key_for`]) or with `pnm`'s (`vta:`).
 pub fn session_key_for_pairing(vta_did: &str, link_id: &str) -> String {
-    format!("connect:{vta_did}@{link_id}")
+    session_key_in_slot(&session_key_for_agent(vta_did, DEFAULT_AGENT_NAME), link_id)
 }
 
 /// The name `pair` registers an agent under when `--name` is not given.
 pub const DEFAULT_AGENT_NAME: &str = "vta-agent-memory";
 
-/// The slot of the agent called `name` at `vta_did`. The default name keeps the original slot
-/// ([`session_key_for_pairing`]); any other name has a slot of its own, so two agents at one VTA do not share a key.
+/// The slot of the agent called `name` at `vta_did`: `connect:<vta>` for the default name, `connect:<vta>#<name>` for
+/// any other, so two agents at one VTA never share a key. A slot names *which agent*; the key a pairing actually
+/// stores is [`session_key_in_slot`], one per pairing.
 pub fn session_key_for_agent(vta_did: &str, name: &str) -> String {
     let name = name.trim();
     if name.is_empty() || name == DEFAULT_AGENT_NAME {
-        session_key_for_pairing(vta_did)
+        format!("connect:{vta_did}")
     } else {
         format!("connect:{vta_did}#{name}")
     }
+}
+
+/// The session key of one pairing in `slot`: `<slot>@<link id>`.
+///
+/// **One key per pairing, never one per slot.** Minting a pairing stores its throwaway `K_t` under its key at once,
+/// long before the owner approves anything. Were the key the slot itself, pairing again (`pair --force`) would
+/// overwrite the working agent's `K_a` there and then, and a link that expired, a Ctrl-C or a grant that failed its
+/// checks would leave this machine with no identity that signs in. With a key of its own, the working pairing is
+/// untouched until the new one is confirmed and its config written; only then is the old one retired.
+pub fn session_key_in_slot(slot: &str, link_id: &str) -> String {
+    format!("{slot}@{link_id}")
+}
+
+/// Whether `session_key` belongs to `slot`: one pairing in it (`<slot>@<link id>`), or the slot itself (a pairing made
+/// before keys were per pairing). Another agent's slot never matches: `connect:<vta>#b@x` is not in `connect:<vta>`.
+pub fn is_in_slot(session_key: &str, slot: &str) -> bool {
+    match session_key.strip_prefix(slot) {
+        Some("") => true,
+        Some(rest) => rest
+            .strip_prefix('@')
+            .is_some_and(|id| !id.is_empty() && !id.contains(['@', '#'])),
+        None => false,
+    }
+}
+
+/// Refuses an agent name that could make one agent's slot look like another's, or like one pairing in a slot: `#`
+/// and `@` are the separators [`session_key_for_agent`] and [`session_key_in_slot`] use.
+pub fn check_agent_name(name: &str) -> anyhow::Result<()> {
+    if name.contains(['#', '@']) {
+        anyhow::bail!("an agent name cannot contain `#` or `@`: {name:?}");
+    }
+    Ok(())
 }
 
 /// What the agent asks for in the pairing link: the phone shows it on Approve as a starting choice the owner can
@@ -108,10 +135,11 @@ impl PendingPairing {
         }
     }
 
-    /// The same pairing, kept in the slot `session_key` instead of the VTA's default one (a named agent's own slot).
+    /// The same pairing, kept in `slot` (a named agent's own) instead of the VTA's default one: its key is this
+    /// pairing's own in that slot ([`session_key_in_slot`]), never the slot's working key.
     #[must_use]
-    pub fn in_slot(mut self, session_key: String) -> Self {
-        self.session_key = session_key;
+    pub fn in_slot(mut self, slot: &str) -> Self {
+        self.session_key = session_key_in_slot(slot, &self.link_id);
         self
     }
 

@@ -90,8 +90,9 @@ pub struct Replaced {
     pub did: String,
     /// Its name and the day it was paired, when the pairing recorded them (older ones did not).
     pub note: Option<PairingNote>,
-    /// Where the copy of its key waits.
-    pub stash_key: String,
+    /// The old agent's own session key, left where it is until the new pairing is confirmed. The new pairing never
+    /// writes it: its throwaway goes under a key of its own ([`super::keys::session_key_in_slot`]).
+    pub old_key: String,
 }
 
 /// What became of the old entry.
@@ -185,8 +186,8 @@ impl Replaced {
 
     /// Remove the old agent's own entry on the VTA, signed in with the old key (`open` connects with it). Best
     /// effort: a failure to connect or a refusal leaves the old entry and returns the line telling the person to
-    /// remove it in Keyring. Call this only once the new pairing is confirmed. The copy of the old key is dropped
-    /// from `store` either way.
+    /// remove it in Keyring. Call this only once the new pairing is confirmed. The old key is dropped from `store`
+    /// either way: the new pairing has replaced it.
     pub async fn retire<F, Fut>(self, store: &SessionStore, open: F) -> Retired
     where
         F: FnOnce() -> Fut,
@@ -203,7 +204,7 @@ impl Replaced {
                 r
             }
         };
-        store.logout(&self.stash_key);
+        store.logout(&self.old_key);
         match outcome {
             Ok(()) => Retired::Removed,
             Err(why) => Retired::Left(format!(
@@ -215,33 +216,41 @@ impl Replaced {
     }
 }
 
-/// Whether a finished pairing already holds `session_key`'s slot: a session is stored there and no pairing is under
-/// way (a pairing under way holds its throwaway key there). Nothing is written. Returns the old agent's DID.
+/// Whether a finished pairing already holds `slot`: the configuration beside `config_path` signs in under a key in
+/// that slot, and the session store holds it. Nothing is written. Returns the old agent's DID and its key.
+///
+/// Read from the configuration, not from the slot: a pairing under way keeps its throwaway under a key of its own, so
+/// a leftover `pending-pairing.json` (even another agent's, long expired) neither hides a working pairing from this
+/// check nor makes one look finished.
 pub fn finished_pairing_in(
     config_path: &Path,
     store: &SessionStore,
-    session_key: &str,
-) -> Option<String> {
-    if PendingPairing::path_beside(config_path).exists() {
+    slot: &str,
+) -> Option<(String, String)> {
+    let key = crate::config::Config::load(config_path)
+        .ok()?
+        .identity
+        .session_key;
+    if !super::keys::is_in_slot(&key, slot) {
         return None;
     }
-    store.loaded_session(session_key).map(|s| s.client_did)
+    store.loaded_session(&key).map(|s| (s.client_did, key))
 }
 
 /// Refuses, writing nothing, when a finished pairing holds the slot and `force` is not given. With `force` the old
-/// key is copied aside (see [`Replaced`]) and the caller goes on to take the slot.
+/// pairing is returned (see [`Replaced`]) and kept exactly as it is until the new one is confirmed.
 pub fn claim_slot(
     config_path: &Path,
     sessions_dir: &Path,
     store: &SessionStore,
     vta_did: &str,
-    session_key: &str,
+    slot: &str,
     force: bool,
 ) -> anyhow::Result<Option<Replaced>> {
-    let Some(did) = finished_pairing_in(config_path, store, session_key) else {
+    let Some((did, old_key)) = finished_pairing_in(config_path, store, slot) else {
         return Ok(None);
     };
-    let note = pairing_note(sessions_dir, session_key);
+    let note = pairing_note(sessions_dir, &old_key);
     if !force {
         bail!(
             "this machine already has a finished pairing with {vta_did} (the agent {}). Pairing again would give \
@@ -251,25 +260,7 @@ pub fn claim_slot(
             describe_agent(&did, note.as_ref())
         );
     }
-    let old = store
-        .loaded_session(session_key)
-        .context("reading the old pairing's key")?;
-    let stash_key = format!("{session_key}#replaced");
-    store
-        .store_direct(
-            &stash_key,
-            &old.client_did,
-            &old.private_key_multibase,
-            old.vta_did.as_deref().unwrap_or(vta_did),
-        )
-        .map_err(|e| {
-            anyhow::anyhow!("keeping the old key until the new pairing is confirmed: {e}")
-        })?;
-    Ok(Some(Replaced {
-        did,
-        note,
-        stash_key,
-    }))
+    Ok(Some(Replaced { did, note, old_key }))
 }
 
 /// Refuses to start over a pairing still under way, unless `force`: a link nobody can use any more, never granted,
@@ -359,16 +350,19 @@ impl OpenStarted {
         agent_name: Option<&str>,
         force: bool,
     ) -> anyhow::Result<(PendingPairing, Option<Replaced>)> {
-        let session_key =
-            super::keys::session_key_for_agent(vta_did, agent_name.unwrap_or_default());
+        let name = agent_name.unwrap_or_default();
+        super::keys::check_agent_name(name)?;
+        let slot = super::keys::session_key_for_agent(vta_did, name);
         let replaced = claim_slot(
             config_path,
             &sessions_dir,
             &SessionStore::new(crate::enrol::SERVICE_NAME, sessions_dir.clone()),
             vta_did,
-            &session_key,
+            &slot,
             force,
         )?;
+        // This pairing's own key: the working agent's stays as it is until this one is confirmed.
+        let session_key = super::keys::session_key_in_slot(&slot, &self.request_id);
         let onboarding = vti_secrets::onboarding::IntegrationOnboarding::with_default_backend(
             crate::enrol::SERVICE_NAME,
             sessions_dir.clone(),
@@ -384,7 +378,7 @@ impl OpenStarted {
             requested,
             sessions_dir,
         )
-        .in_slot(session_key);
+        .in_slot(&slot);
         let path = PendingPairing::path_beside(config_path);
         pending
             .save(&path)
@@ -410,17 +404,16 @@ pub fn begin_in(
 ) -> anyhow::Result<Started> {
     let pending_path = PendingPairing::path_beside(&args.config_path);
     refuse_if_under_way(&pending_path, args.force, now)?;
-    let session_key = super::keys::session_key_for_agent(
-        &args.vta_did,
-        args.agent_name.as_deref().unwrap_or_default(),
-    );
+    let name = args.agent_name.as_deref().unwrap_or_default();
+    super::keys::check_agent_name(name)?;
+    let slot = super::keys::session_key_for_agent(&args.vta_did, name);
     // Before anything is written: a finished pairing in this slot is kept unless the person says to replace it.
     let replaced = claim_slot(
         &args.config_path,
         &sessions_dir,
         &open_store(&sessions_dir),
         &args.vta_did,
-        &session_key,
+        &slot,
         args.force,
     )?;
     if let Some(scope) = &args.requested {
@@ -429,10 +422,10 @@ pub fn begin_in(
     let deadline = link_deadline(now, args.lifetime_secs)?;
     let link_id = new_request_id()?;
 
-    let onboarding = vti_secrets::onboarding::IntegrationOnboarding::new(
-        open_store(&sessions_dir),
-        session_key.clone(),
-    );
+    // This pairing's own key: the working agent's stays as it is until this one is confirmed.
+    let session_key = super::keys::session_key_in_slot(&slot, &link_id);
+    let onboarding =
+        vti_secrets::onboarding::IntegrationOnboarding::new(open_store(&sessions_dir), session_key);
     // The private half goes straight into the session store and is never returned here.
     let ticket = onboarding
         .begin(&args.vta_did)
@@ -451,7 +444,7 @@ pub fn begin_in(
         args.requested,
         sessions_dir,
     )
-    .in_slot(session_key);
+    .in_slot(&slot);
     pending
         .save(&pending_path)
         .with_context(|| format!("writing {}", pending_path.display()))?;
