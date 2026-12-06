@@ -1,0 +1,188 @@
+# Build the prebuilt binaries a person without Rust installs with `scripts/install.sh`.
+#
+# Triggers:
+# - A tag `v*` builds all four targets, checks the tag against the version in Cargo.toml, and publishes a GitHub
+#   release carrying one `.tar.gz` per target and a `SHA256SUMS` file. Pushing the tag is the publish decision.
+# - `workflow_dispatch` (and a pull request touching this file, linux x86_64 only) builds the same binaries and uploads them as workflow artifacts only. It never creates a
+#   release, so it is the dry run. Pick the targets with the `targets` input (default: linux x86_64 only, because the
+#   macOS runners are scarce).
+#
+# Supply chain, as in ci.yml: every action is pinned to a full commit SHA with its release in a trailing comment
+# (the `workflow hygiene` job fails on one that is not), no secrets are used, and the token is read-only except in
+# the one `publish` job that creates the release.
+#
+# Native runners, no cross-compilation: each target builds on a machine of its own architecture. Linux builds on
+# Ubuntu 22.04 (glibc 2.35) rather than `latest`, so the binary also runs on older distributions. The Linux binary
+# links `libdbus-1` dynamically (the keyring dependency), so the machine running it needs that library installed.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  # A pull request that touches this file builds linux x86_64 as a check that the workflow still works, and uploads
+  # artifacts only. Nothing is published except from a tag.
+  pull_request:
+    paths: [".github/workflows/release.yml"]
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: "Targets to build, comma separated, or `all`"
+        default: "x86_64-unknown-linux-gnu"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # Kept equal to `rust-version` in Cargo.toml and to ci.yml; the build step fails if they drift apart.
+  RUST_TOOLCHAIN: 1.95.0
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      # A tag the gate refuses fails here, before any runner time goes on building it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          persist-credentials: false
+
+      - name: Release gate
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: python3 scripts/release-gate.py
+
+      - id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          TARGETS: ${{ inputs.targets }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          all_targets = [
+              {"target": "x86_64-unknown-linux-gnu", "os": "ubuntu-22.04"},
+              {"target": "aarch64-unknown-linux-gnu", "os": "ubuntu-22.04-arm"},
+              {"target": "aarch64-apple-darwin", "os": "macos-15"},
+              {"target": "x86_64-apple-darwin", "os": "macos-15-intel"},
+          ]
+          if os.environ["EVENT"] == "push":
+              chosen = all_targets
+          else:
+              want = [t.strip() for t in (os.environ["TARGETS"] or "x86_64-unknown-linux-gnu").split(",") if t.strip()]
+              chosen = all_targets if want == ["all"] else [t for t in all_targets if t["target"] in want]
+              unknown = set(want) - {t["target"] for t in all_targets} - {"all"}
+              if unknown or not chosen:
+                  print(f"::error::unknown or empty targets: {sorted(unknown) or want}")
+                  sys.exit(1)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write("matrix=" + json.dumps({"include": chosen}) + "\n")
+          PY
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Tag matches the crate and plugin versions
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          [ "${GITHUB_REF_NAME}" = "v${version}" ] \
+            || { echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}"; exit 1; }
+          plugin=$(python3 -c 'import json; print(json.load(open(".claude-plugin/plugin.json"))["version"])')
+          [ "${GITHUB_REF_NAME}" = "v${plugin}" ] \
+            || { echo "::error::tag ${GITHUB_REF_NAME} does not match .claude-plugin/plugin.json version ${plugin}"; exit 1; }
+
+      - name: Install Rust
+        run: |
+          grep -qx "rust-version = \"${RUST_TOOLCHAIN}\"" Cargo.toml \
+            || { echo "::error file=Cargo.toml::rust-version does not match RUST_TOOLCHAIN (${RUST_TOOLCHAIN}) in release.yml"; exit 1; }
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
+          rustup default "${RUST_TOOLCHAIN}"
+          rustc --version
+
+      - name: System libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
+
+      - name: Build
+        run: cargo build --release --locked --target "${{ matrix.target }}"
+
+      - name: Package
+        run: |
+          name="vta-agent-memory-${{ matrix.target }}"
+          mkdir -p "dist/${name}"
+          cp "target/${{ matrix.target }}/release/vta-agent-memory" "dist/${name}/"
+          tar -C "dist/${name}" -czf "dist/${name}.tar.gz" vta-agent-memory
+          cd dist
+          if command -v sha256sum > /dev/null; then sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256"
+          else shasum -a 256 "${name}.tar.gz" > "${name}.tar.gz.sha256"; fi
+          cat "${name}.tar.gz.sha256"
+
+      # A binary that cannot even print its version is not worth a release.
+      - name: Smoke test
+        run: |
+          "dist/vta-agent-memory-${{ matrix.target }}/vta-agent-memory" --version
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vta-agent-memory-${{ matrix.target }}
+          path: |
+            dist/vta-agent-memory-${{ matrix.target }}.tar.gz
+            dist/vta-agent-memory-${{ matrix.target }}.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  # Tag only. The one job with a write token; it runs the release gate (the same check ci.yml makes) so a tag cannot
+  # publish without the native-reader approvals, and publishes only when every target built.
+  publish:
+    name: publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Release gate
+        run: python3 scripts/release-gate.py
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Combine checksums
+        run: |
+          cd dist
+          [ "$(ls -1 ./*.tar.gz | wc -l)" -eq 4 ] || { echo "::error::expected 4 archives"; ls; exit 1; }
+          cat ./*.tar.gz.sha256 | sort -k2 > SHA256SUMS
+          rm ./*.tar.gz.sha256
+          sha256sum --check SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --repo "${GITHUB_REPOSITORY}" --title "${GITHUB_REF_NAME}" --generate-notes
