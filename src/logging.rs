@@ -9,7 +9,9 @@
 //! The file is `vta-agent-memory.log` beside the config, appended to by every process for that config. Its mode is
 //! 0600, or when the config directory itself gives its group access, `0660` less the process umask, so another account
 //! in that group (a shared machine) can read it; never anything for others. One
-//! older generation is kept: past [`MAX_LOG_BYTES`] at open it is renamed to `vta-agent-memory.log.1`.
+//! older generation is kept: past [`MAX_LOG_BYTES`] it is renamed to `vta-agent-memory.log.1`, checked as each line is
+//! written ([`RotatingLog`]), so a `serve` or daemon that runs for weeks does not grow it without bound, and a writer
+//! whose file another process rotated away moves to the new one.
 //! `VTA_AGENT_MEMORY_LOG=off` turns it off. Nothing here can fail a command: a log that cannot be opened is skipped.
 
 use std::path::{Path, PathBuf};
@@ -91,6 +93,79 @@ pub fn open_log(path: &Path, max_bytes: u64) -> Option<std::fs::File> {
     Some(file)
 }
 
+/// The log file as a `tracing` writer that keeps it bounded while the process runs: before each line, a file past
+/// `max_bytes`, or one another process has rotated away (the path names another file, or none), is reopened through
+/// [`open_log`], which rotates it. A line that cannot be written is dropped; logging never fails the process.
+pub struct RotatingLog {
+    path: PathBuf,
+    max_bytes: u64,
+    file: std::sync::Mutex<Option<std::fs::File>>,
+}
+
+impl RotatingLog {
+    pub fn open(path: &Path, max_bytes: u64) -> Option<Self> {
+        let file = open_log(path, max_bytes)?;
+        Some(Self {
+            path: path.to_path_buf(),
+            max_bytes,
+            file: std::sync::Mutex::new(Some(file)),
+        })
+    }
+
+    /// Whether `file` is still the one at `path` and under the limit.
+    fn current(&self, file: &std::fs::File) -> bool {
+        let (Ok(open), Ok(at_path)) = (file.metadata(), std::fs::metadata(&self.path)) else {
+            return false;
+        };
+        if open.len() > self.max_bytes {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            open.ino() == at_path.ino() && open.dev() == at_path.dev()
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = at_path;
+            true
+        }
+    }
+
+    fn write_line(&self, buf: &[u8]) -> std::io::Result<usize> {
+        use std::io::Write;
+        let Ok(mut slot) = self.file.lock() else {
+            return Ok(buf.len());
+        };
+        if !slot.as_ref().is_some_and(|f| self.current(f)) {
+            *slot = open_log(&self.path, self.max_bytes);
+        }
+        if let Some(f) = slot.as_mut() {
+            let _ = f.write_all(buf);
+        }
+        Ok(buf.len())
+    }
+}
+
+/// One line's writer for [`RotatingLog`].
+pub struct RotatingWriter<'a>(&'a RotatingLog);
+
+impl std::io::Write for RotatingWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write_line(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for RotatingLog {
+    type Writer = RotatingWriter<'a>;
+    fn make_writer(&'a self) -> Self::Writer {
+        RotatingWriter(self)
+    }
+}
+
 /// The timestamp each line starts with, and the process id after it, so two processes for one agent are told apart.
 pub struct TimeAndPid;
 
@@ -116,10 +191,10 @@ pub fn init(config_path: Option<&Path>) {
         .with_writer(std::io::stderr)
         .with_filter(EnvFilter::from_default_env());
     let file = config_path
-        .and_then(|p| open_log(&path_beside(p), MAX_LOG_BYTES))
-        .map(|f| {
+        .and_then(|p| RotatingLog::open(&path_beside(p), MAX_LOG_BYTES))
+        .map(|log| {
             fmt::layer()
-                .with_writer(std::sync::Mutex::new(f))
+                .with_writer(log)
                 .with_ansi(false)
                 .with_timer(TimeAndPid)
                 .with_filter(EnvFilter::new(FILE_FILTER))
@@ -226,5 +301,24 @@ mod tests {
         let path = path_beside(&dir.path().join("absent").join("config.json"));
         assert!(open_log(&path, MAX_LOG_BYTES).is_none());
         assert!(!dir.path().join("absent").exists());
+    }
+
+    #[test]
+    fn a_long_running_writer_rotates_when_the_file_grows() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vta-agent-memory.log");
+        let log = RotatingLog::open(&path, 64).unwrap();
+        let mut w = tracing_subscriber::fmt::MakeWriter::make_writer(&log);
+        for _ in 0..10 {
+            w.write_all(b"0123456789012345678901234567890123456789\n")
+                .unwrap();
+        }
+        let rotated = dir.path().join("vta-agent-memory.log.1");
+        assert!(
+            rotated.exists(),
+            "the file was rotated while the writer ran"
+        );
+        assert!(std::fs::metadata(&path).unwrap().len() <= 64 + 41);
     }
 }
