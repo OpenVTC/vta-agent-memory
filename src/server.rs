@@ -780,8 +780,42 @@ impl MemoryMcp {
     }
 }
 
+/// Tools that only a paired agent can use. An agent that is not paired does not list them: they could only answer
+/// "not paired", and `reply` is always loaded, so listing it puts a tool that cannot work in every session.
+const PAIRED_ONLY_TOOLS: &[&str] = &["reply", "inbox"];
+
+impl MemoryMcp {
+    /// The tools this server lists: every tool for a paired agent, the memory tools alone otherwise.
+    fn visible_tools(&self) -> Vec<rmcp::model::Tool> {
+        let paired = self.connect.is_some();
+        Self::tool_router()
+            .list_all()
+            .into_iter()
+            .filter(|t| paired || !PAIRED_ONLY_TOOLS.contains(&t.name.as_ref()))
+            .collect()
+    }
+}
+
 #[tool_handler]
 impl ServerHandler for MemoryMcp {
+    async fn list_tools(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ListToolsResult, McpError> {
+        let supports_cache_hints = context
+            .protocol_version()
+            .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
+        Ok(rmcp::model::ListToolsResult {
+            result_type: Some(rmcp::model::ResultType::COMPLETE),
+            tools: self.visible_tools(),
+            meta: None,
+            next_cursor: None,
+            ttl_ms: supports_cache_hints.then_some(0),
+            cache_scope: supports_cache_hints.then_some(rmcp::model::CacheScope::Public),
+        })
+    }
+
     fn get_info(&self) -> ServerConfig {
         // `Implementation` / `InitializeResult` are `#[non_exhaustive]`, so
         // build them via constructors plus field assignment.
@@ -1003,6 +1037,21 @@ mod tests {
         }
         let store = Store::new(VtaClient::loopback(Arc::new(keyspace)), "ctx").with_signer(signer);
         MemoryMcp::new(Arc::new(LazyStore::connected(store)))
+    }
+
+    #[test]
+    fn an_agent_that_is_not_paired_does_not_list_the_paired_only_tools() {
+        let listed: Vec<String> = unconfigured_server()
+            .visible_tools()
+            .into_iter()
+            .map(|t| t.name.to_string())
+            .collect();
+        for name in PAIRED_ONLY_TOOLS {
+            assert!(!listed.iter().any(|n| n == name), "{name} is listed");
+        }
+        // Control: the memory tools are all still there.
+        assert!(listed.iter().any(|n| n == "memory_recall"));
+        assert!(listed.iter().any(|n| n == "memory_save"));
     }
 
     /// A server with no config at all, so any call that reaches the store fails

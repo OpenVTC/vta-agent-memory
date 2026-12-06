@@ -298,7 +298,10 @@ fn the_configuration_is_for_the_paired_agent_and_keeps_what_the_previous_one_cho
         vec!["notes".to_string(), "work".to_string()]
     );
     assert_eq!(fresh.identity.vta_did, VTA);
-    assert_eq!(fresh.identity.session_key, format!("connect:{VTA}"));
+    assert_eq!(
+        fresh.identity.session_key,
+        format!("connect:{VTA}@AAAAAAAAAAAAAAAAAAAAAA")
+    );
     assert!(!fresh.identity.operator_login);
 
     let mut previous = fresh.clone();

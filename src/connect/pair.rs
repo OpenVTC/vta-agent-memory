@@ -106,7 +106,7 @@ pub fn begin(args: PairArgs, now: u64, sessions_dir: PathBuf) -> anyhow::Result<
     let deadline = link_deadline(now, args.lifetime_secs)?;
     let link_id = new_request_id()?;
 
-    let session_key = super::keys::session_key_for_pairing(&args.vta_did);
+    let session_key = super::keys::session_key_for_pairing(&args.vta_did, &link_id);
     let onboarding = vti_secrets::onboarding::IntegrationOnboarding::with_default_backend(
         crate::enrol::SERVICE_NAME,
         sessions_dir.clone(),

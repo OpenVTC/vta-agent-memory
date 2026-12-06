@@ -18,10 +18,17 @@ use crate::config::write_owner_only;
 
 const PENDING_PAIRING_VERSION: u8 = 1;
 
-/// Session key for a pairing's agent at `vta_did`. Its own namespace, so it never collides with a memory agent's
-/// (`agent:<context>`, [`crate::enrol::session_key_for`]) or with `pnm`'s (`vta:`).
-pub fn session_key_for_pairing(vta_did: &str) -> String {
-    format!("connect:{vta_did}")
+/// Session key for one pairing's agent at `vta_did`, named by the pairing link's own `link_id`. Its own namespace, so
+/// it never collides with a memory agent's (`agent:<context>`, [`crate::enrol::session_key_for`]) or with `pnm`'s
+/// (`vta:`).
+///
+/// **One key per pairing, never one per VTA.** Minting a pairing stores its throwaway `K_t` under this key at once
+/// (`IntegrationOnboarding::begin`), long before the owner approves anything. Were the key the same for every pairing
+/// at a VTA, pairing again (or `pair --force`) would overwrite the working agent's `K_a` there and then, and a link
+/// that expired or a grant that failed its checks would leave this machine with no identity that signs in. With a key
+/// of its own, the working pairing is untouched until the new one is confirmed and its config written.
+pub fn session_key_for_pairing(vta_did: &str, link_id: &str) -> String {
+    format!("connect:{vta_did}@{link_id}")
 }
 
 /// What the agent asks for in the pairing link: the phone shows it on Approve as a starting choice the owner can
@@ -73,12 +80,13 @@ impl PendingPairing {
         sessions_dir: PathBuf,
     ) -> Self {
         let pinned_vta_did = pinned_vta_did.into();
+        let link_id = link_id.into();
         Self {
             version: PENDING_PAIRING_VERSION,
             ephemeral_did: ephemeral_did.into(),
-            session_key: session_key_for_pairing(&pinned_vta_did),
+            session_key: session_key_for_pairing(&pinned_vta_did, &link_id),
             pinned_vta_did,
-            link_id: link_id.into(),
+            link_id,
             link_exp,
             requested,
             sessions_dir,
@@ -173,7 +181,10 @@ mod tests {
         }
         let back = PendingPairing::load(&path).unwrap();
         assert_eq!(back.ephemeral_did, "did:key:z6MkTemp");
-        assert_eq!(back.session_key, "connect:did:webvh:owner.example:vta");
+        assert_eq!(
+            back.session_key,
+            "connect:did:webvh:owner.example:vta@Zp3kq9X2mT8vL1sR6wYb0a"
+        );
         assert_eq!(back.requested, pending().requested);
     }
 
@@ -222,12 +233,23 @@ mod tests {
 
     #[test]
     fn pairing_sessions_never_collide_with_memory_agents_or_pnm() {
-        let key = session_key_for_pairing("did:webvh:owner.example:vta");
+        let key = session_key_for_pairing("did:webvh:owner.example:vta", "link1");
         assert!(!key.starts_with("agent:"));
         assert!(!key.starts_with("vta:"));
         assert_ne!(
             key,
             crate::enrol::session_key_for("did:webvh:owner.example:vta")
         );
+    }
+
+    #[test]
+    fn each_pairing_has_a_session_key_of_its_own() {
+        // Pairing again at the same VTA must not mint over the working agent's key.
+        let vta = "did:webvh:owner.example:vta";
+        assert_ne!(
+            session_key_for_pairing(vta, "link1"),
+            session_key_for_pairing(vta, "link2")
+        );
+        assert!(session_key_for_pairing(vta, "link1").starts_with("connect:"));
     }
 }

@@ -162,7 +162,7 @@ fn run(script: Vec<Connect>) -> World {
         &mut source,
         &mut Nowhere,
         &mut refusals,
-        move || w.borrow().connects >= total && w.borrow().resets >= total,
+        move || w.borrow().connects >= total && w.borrow().sleeps.len() >= total,
     ));
     drop(source);
     Rc::try_unwrap(world).ok().unwrap().into_inner()
@@ -194,6 +194,8 @@ fn the_outbox_is_cleared_after_each_successful_connect_and_not_after_a_failed_on
     );
     // The successful connect cleared it before the session ran.
     assert!(seen("session 3"), "a new session sends again");
+    // Only the two sessions that ran were reset: a failed connect must not close the store the memory tools share.
+    assert_eq!(w.resets, 2, "a failed connect resets nothing");
 }
 
 #[test]

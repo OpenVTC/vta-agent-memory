@@ -466,7 +466,8 @@ pub trait SessionSource {
     fn now(&self) -> std::time::Instant;
 }
 
-/// `serve`'s owner loop: connect, run the owner until the session ends, then reset, wait and connect again, until
+/// `serve`'s owner loop: connect, run the owner until the session ends, then reset (a session that ran, never a failed
+/// connect), wait and connect again, until
 /// `stop` says so. A dead session is rebuilt (the SDK reports one with an error, `didcomm_session.rs:905-922`).
 ///
 /// - **After every successful connect the outbox is cleared**, and after no other step: a new session makes the
@@ -496,12 +497,17 @@ pub async fn run_reconnecting<S: SessionSource>(
                 }
                 match run_owner(&port, &mediator_did, inbound, refusals, &mut stop).await {
                     Stopped::Asked => return,
-                    Stopped::Session(e) => format!("the session ended: {e}"),
+                    Stopped::Session(e) => {
+                        // Only a session that ran and died is reset. A connect that failed (the VTA's DID document did
+                        // not resolve, say) opened nothing of its own, and the store it would reset is the one the
+                        // memory tools share: resetting it would close their working socket under a call in flight.
+                        source.reset().await;
+                        format!("the session ended: {e}")
+                    }
                 }
             }
             Err(e) => format!("could not connect: {e}"),
         };
-        source.reset().await;
         wait = next_backoff(wait, source.now().saturating_duration_since(started));
         tracing::warn!(%why, wait_secs = wait.as_secs(), "the agent's mediator session is down; reconnecting");
         source.sleep(wait).await;
