@@ -22,8 +22,11 @@
 //! - Fire-and-forget. The answer to a request is always `{}`, so a refusal, an older mediator and a failure all look
 //!   the same and are ignored. Nothing here changes whether the reply was sent or what the caller is told.
 //! - The reply is never held for a wake: the request is spawned after the reply's send has returned.
-//! - If the wake-capable send itself fails, [`send_chat`] says so and the caller sends the reply the old way, so
-//!   waking never costs a reply.
+//! - If the wake-capable send fails before anything was sent (sign-in, packing, or an error from the send), [`send_chat`]
+//!   says so and the caller sends the reply the old way, so waking never costs a reply.
+//! - A send that started and did not answer within [`SEND_BUDGET`] is *unconfirmed*: the mediator may already hold the
+//!   message, so [`send_chat`] reports it as handled and the caller does not send it a second time. No wake is
+//!   requested for it, since the stored id is not known.
 //! - Our own coalescing: at most one request per chat DID per [`MIN_INTERVAL`], on top of the mediator's own limits.
 //! - Only for a reply to the owner's own message (the chat), so the urgency is always `interactive`. Room replies do
 //!   not travel this way (they go to the room host, over HTTPS, with no mediator stored id) and are not covered.
@@ -45,8 +48,16 @@ pub const WAKE_ENV: &str = "VTA_AGENT_MEMORY_WAKE";
 /// addressee pair, so a request sooner than this would only be refused.
 pub const MIN_INTERVAL: Duration = Duration::from_secs(60);
 
-/// How long the wake-capable send may take (sign-in included) before the caller sends the reply the old way.
+/// How long sign-in and packing may take together, before anything is sent. When it runs out nothing is on the wire,
+/// so the caller sends the reply the old way.
+pub const SIGN_IN_BUDGET: Duration = Duration::from_secs(20);
+
+/// How long the send itself may take once it has started. When it runs out the message may already be queued, so the
+/// outcome is [`UNCONFIRMED`] and the caller does not send the reply again.
 pub const SEND_BUDGET: Duration = Duration::from_secs(20);
+
+/// The name of the outcome of a send that started and was not confirmed within [`SEND_BUDGET`].
+pub const UNCONFIRMED: &str = "unconfirmed";
 
 /// How long a wake request may take to hand over. It runs in the background, so nothing waits on it.
 pub const REQUEST_BUDGET: Duration = Duration::from_secs(15);
@@ -159,6 +170,8 @@ impl<W: Wire + 'static> Waker<W> {
 
     /// Send the chat reply with its bytes known, then (unless coalesced) ask the mediator to ring the phone in the
     /// background. `Err` is the name of why the reply did not go by this route; the caller then sends it the old way.
+    /// A send the wire reports as [`UNCONFIRMED`] is `Ok(None)`: it may have gone, so it is not repeated, and no wake
+    /// is requested.
     /// The handle is the background request, for a caller that wants to wait on it (tests); dropping it is fine.
     #[allow(clippy::too_many_arguments)]
     pub async fn send_chat(
@@ -171,25 +184,23 @@ impl<W: Wire + 'static> Waker<W> {
         body: Value,
         now: Instant,
     ) -> Result<Option<tokio::task::JoinHandle<()>>, String> {
-        let packed = match tokio::time::timeout(
-            SEND_BUDGET,
-            self.wire
-                .send_chat(agent, mediator_did, chat_did, msg_id, msg_type, body),
-        )
-        .await
+        let packed = match self
+            .wire
+            .send_chat(agent, mediator_did, chat_did, msg_id, msg_type, body)
+            .await
         {
-            Ok(Ok(packed)) => packed,
-            Ok(Err(name)) => {
-                tracing::debug!(stage = "wake-send", outcome = %name, "the reply did not go by the wake route");
-                return Err(name);
-            }
-            Err(_) => {
+            Ok(packed) => packed,
+            Err(name) if name == UNCONFIRMED => {
                 tracing::debug!(
                     stage = "wake-send",
-                    outcome = "timeout",
-                    "the reply did not go by the wake route"
+                    outcome = UNCONFIRMED,
+                    "the reply may have gone by the wake route; it is not sent again"
                 );
-                return Err("timeout".into());
+                return Ok(None);
+            }
+            Err(name) => {
+                tracing::debug!(stage = "wake-send", outcome = %name, "the reply did not go by the wake route");
+                return Err(name);
             }
         };
         let claimed = self
@@ -295,29 +306,43 @@ impl Wire for AtmWire {
         body: Value,
     ) -> Result<String, String> {
         use affinidi_tdk::didcomm::message::Message;
-        let (atm, profile) = self.session(agent, mediator_did).await?;
+        // Nothing is on the wire until the forward starts, so a timeout here still allows the old route. Sign-in and
+        // packing share one deadline, so together they take no longer than SIGN_IN_BUDGET.
+        let before_send = tokio::time::Instant::now() + SIGN_IN_BUDGET;
+        let (atm, profile) =
+            tokio::time::timeout_at(before_send, self.session(agent, mediator_did))
+                .await
+                .map_err(|_| "timeout".to_string())??;
         let msg = Message::build(msg_id.to_string(), msg_type.to_string(), body)
             .from(agent.did.to_string())
             .to(chat_did.to_string())
             .finalize();
         let packed = async {
-            let (packed, _) = atm
-                .pack_encrypted(&msg, chat_did, Some(agent.did), Some(agent.did))
-                .await
-                .map_err(|e| super::prefetch::error_name(&e))?;
-            // `forward_and_send_message` wraps `packed` in a routing forward whose attachment is `data.base64`.
-            atm.forward_and_send_message(
-                &profile,
-                false,
-                &packed,
-                Some(msg_id),
-                mediator_did,
-                chat_did,
-                None,
-                None,
-                false,
+            let (packed, _) = tokio::time::timeout_at(
+                before_send,
+                atm.pack_encrypted(&msg, chat_did, Some(agent.did), Some(agent.did)),
             )
             .await
+            .map_err(|_| "timeout".to_string())?
+            .map_err(|e| super::prefetch::error_name(&e))?;
+            // `forward_and_send_message` wraps `packed` in a routing forward whose attachment is `data.base64`.
+            // From here the message may be on the wire: a timeout is unconfirmed, not a failure.
+            tokio::time::timeout(
+                SEND_BUDGET,
+                atm.forward_and_send_message(
+                    &profile,
+                    false,
+                    &packed,
+                    Some(msg_id),
+                    mediator_did,
+                    chat_did,
+                    None,
+                    None,
+                    false,
+                ),
+            )
+            .await
+            .map_err(|_| UNCONFIRMED.to_string())?
             .map_err(|e| super::prefetch::error_name(&e))?;
             Ok::<String, String>(packed)
         }
@@ -387,6 +412,7 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         fail_send: bool,
+        unconfirmed: bool,
         fail_wake: bool,
         sent: Mutex<Vec<(String, String, String)>>,
         wakes: Mutex<Vec<(String, String, Vec<String>)>>,
@@ -404,6 +430,15 @@ mod tests {
         ) -> Result<String, String> {
             if self.fail_send {
                 return Err("TransportError".into());
+            }
+            if self.unconfirmed {
+                // The send started and did not answer in time: it is recorded, since it may have gone.
+                self.sent.lock().unwrap().push((
+                    mediator_did.into(),
+                    chat_did.into(),
+                    msg_id.into(),
+                ));
+                return Err(UNCONFIRMED.into());
             }
             self.sent
                 .lock()
@@ -609,6 +644,63 @@ mod tests {
             stored_id(&packed),
             stored_id(std::str::from_utf8(&bytes).unwrap())
         );
+    }
+    /// A send that started and was not confirmed is not repeated: the caller is told the reply is handled (so it does
+    /// not send it a second time), and no wake is requested for it.
+    #[tokio::test]
+    async fn an_unconfirmed_send_is_not_repeated_and_asks_for_no_wake() {
+        let w = Waker::new(Fake {
+            unconfirmed: true,
+            ..Fake::default()
+        });
+        reply(&w, "did:peer:chat", "m1", Instant::now())
+            .await
+            .expect("an unconfirmed send is not an error, so the caller does not send again");
+        assert_eq!(w.wire.sent.lock().unwrap().len(), 1);
+        assert!(w.wire.wakes.lock().unwrap().is_empty());
+    }
+
+    /// A failure before anything was sent (sign-in timeout included) is an error, so the caller falls back.
+    #[tokio::test]
+    async fn a_failure_before_the_send_still_falls_back() {
+        for name in ["timeout", "TransportError"] {
+            struct Failing(&'static str);
+            impl Wire for Failing {
+                async fn send_chat(
+                    &self,
+                    _: &Agent<'_>,
+                    _: &str,
+                    _: &str,
+                    _: &str,
+                    _: &str,
+                    _: Value,
+                ) -> Result<String, String> {
+                    Err(self.0.into())
+                }
+                async fn wake_request(
+                    &self,
+                    _: &Agent<'_>,
+                    _: &str,
+                    _: &str,
+                    _: Vec<String>,
+                ) -> Result<(), String> {
+                    Ok(())
+                }
+            }
+            let w = Waker::new(Failing(name));
+            let got = w
+                .send_chat(
+                    &AGENT,
+                    "did:web:m",
+                    "did:peer:chat",
+                    "m1",
+                    "t",
+                    Value::Null,
+                    Instant::now(),
+                )
+                .await;
+            assert_eq!(got.err().as_deref(), Some(name));
+        }
     }
 
     /// `forget` empties the session slot and shuts the dropped session's ATM down (its deletion handler stops),
