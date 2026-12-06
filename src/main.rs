@@ -71,6 +71,11 @@ enum Command {
         no_channel: bool,
     },
 
+    /// The stdio end of the daemon's memory tools for a daemon turn (`daemon --provider claude`): copies bytes to
+    /// and from the daemon's memory socket. Opens no connection to the VTA or the mediator; not run by hand.
+    #[command(hide = true)]
+    MemoryBridge,
+
     /// Run headless, with no terminal and no MCP host (plan §3.12, step 7.19): own the agent's mediator session as
     /// `serve` does, and hand each message from your Keyring to a turn command, one model turn per message. The
     /// command reads the event as one JSON line on stdin and writes its answer on stdout, which goes back to your
@@ -311,6 +316,18 @@ enum Command {
     /// Check the configured connection and context access.
     Doctor,
 
+    /// Print the instructions the MCP server gives its host, for a host that ignores server instructions: append
+    /// them to its own `AGENTS.md`. Connects to nothing. Plain memory by default; name how a paired agent's messages
+    /// reach the host to add that part.
+    Instructions {
+        /// The paired agent's messages are listed by the `inbox` tool, which the host polls (`serve --no-channel`).
+        #[arg(long, conflicts_with = "channel")]
+        inbox: bool,
+        /// The paired agent's messages are pushed as channel notifications (Claude Code's `serve`).
+        #[arg(long)]
+        channel: bool,
+    },
+
     /// Print the events from your Keyring app not yet shown, one JSON line each, and mark them shown. Never connects:
     /// `serve` owns the agent's mediator session; this reads the inbox it keeps.
     Inbox {
@@ -504,9 +521,25 @@ async fn main() -> anyhow::Result<()> {
                     "`--model` names the model of a `--provider`; give one, or drop `--model`"
                 );
             }
+            let mut memory = false;
             let (turn, input) = match provider {
-                Some(name) => vta_agent_memory::provider::by_name(&name)?
-                    .turn_command(model.as_deref(), timeout)?,
+                Some(name) => {
+                    let p = vta_agent_memory::provider::by_name(&name)?;
+                    if p.strict_mcp.is_some() {
+                        // The turn gets the memory tools through the daemon's own session, never a second one.
+                        let exe = std::env::current_exe()?;
+                        let mcp =
+                            vta_agent_memory::turn_memory::TurnMemory::write(&exe, &config_path)?;
+                        memory = true;
+                        p.turn_command_with_memory(model.as_deref(), timeout, &mcp)?
+                    } else {
+                        tracing::warn!(
+                            provider = p.name,
+                            "this provider has no strict MCP flag: its turns run without the memory tools"
+                        );
+                        p.turn_command(model.as_deref(), timeout)?
+                    }
+                }
                 None => {
                     let (program, args) = turn_command.split_first().ok_or_else(|| {
                         anyhow::anyhow!("name the turn command after `--`, or a `--provider`")
@@ -521,12 +554,16 @@ async fn main() -> anyhow::Result<()> {
                     )
                 }
             };
-            daemon(&config_path, turn, input).await
+            daemon(&config_path, turn, input, memory).await
         }
         Command::RoomSession { print, claude_args } => {
             room_session(&config_path, print, &claude_args)
         }
         Command::HookGate => hook_gate(),
+        #[cfg(unix)]
+        Command::MemoryBridge => vta_agent_memory::turn_memory::bridge(&config_path).await,
+        #[cfg(not(unix))]
+        Command::MemoryBridge => anyhow::bail!("the daemon's memory bridge needs a unix socket"),
         Command::Recall {
             query,
             kind,
@@ -545,6 +582,16 @@ async fn main() -> anyhow::Result<()> {
         } => import(&config_path, &file, replace, dry_run, &filter).await,
         Command::Rooms { action } => rooms(&config_path, action),
         Command::Doctor => doctor(&config_path).await,
+        Command::Instructions { inbox, channel } => {
+            use vta_agent_memory::server::{Delivery, instructions_text};
+            let delivery = match (inbox, channel) {
+                (true, _) => Some(Delivery::Inbox),
+                (_, true) => Some(Delivery::Channel),
+                _ => None,
+            };
+            println!("{}", instructions_text(delivery));
+            Ok(())
+        }
         Command::Inbox { follow } => {
             let paths = vta_agent_memory::connect::inbox::Paths::beside(&config_path);
             let mut out = std::io::stdout().lock();
@@ -778,6 +825,7 @@ async fn daemon(
     config_path: &std::path::Path,
     turn: vta_agent_memory::daemon::TurnCommand,
     input: vta_agent_memory::daemon::TurnInput,
+    memory: bool,
 ) -> anyhow::Result<()> {
     use vta_agent_memory::daemon::{CommandHost, WATCH_EVERY, deliver_pending};
     if paired_session(config_path).is_none() {
@@ -813,6 +861,27 @@ async fn daemon(
     let outbox = Arc::new(std::sync::Mutex::new(
         vta_agent_memory::connect::mediator::Outbox::new(),
     ));
+    // The memory tools for the turn, served here over the one session's store, bound before any turn can start and
+    // before the owner's session is opened: a bind that fails (a socket path past the platform's limit, a
+    // permissions error) then returns before there is a mediator client to shut down.
+    let mut memory_socket = None;
+    let mut turn_env = Vec::new();
+    #[cfg(unix)]
+    if memory {
+        let listener = vta_agent_memory::turn_memory::bind(config_path)?;
+        memory_socket = Some(tokio::spawn(vta_agent_memory::turn_memory::serve_socket(
+            listener,
+            lazy.clone(),
+        )));
+        turn_env.push((
+            vta_agent_memory::room_server::ROLE_ENV.to_string(),
+            vta_agent_memory::turn_memory::TURN_ROLE.to_string(),
+        ));
+    }
+    #[cfg(not(unix))]
+    if memory {
+        anyhow::bail!("the turn's memory tools need a unix socket; this platform has none");
+    }
     let owner = {
         let lazy = lazy.clone();
         let config_path = config_path.to_path_buf();
@@ -825,7 +894,7 @@ async fn daemon(
     };
 
     let paths = vta_agent_memory::connect::inbox::Paths::beside(config_path);
-    let host = Arc::new(CommandHost::with_input(turn, input));
+    let host = Arc::new(CommandHost::with_input(turn, input).with_env(turn_env));
     let stop = shutdown_signal();
     tokio::pin!(stop);
     loop {
@@ -838,7 +907,11 @@ async fn daemon(
         }
         let pass = {
             let (paths, host) = (paths.clone(), host.clone());
-            tokio::task::spawn_blocking(move || deliver_pending(&paths, &*host)).await?
+            // A pass that panicked is reported like one that failed, and the daemon goes on: a bare `?` here left
+            // the owner's mediator client running and never shut down.
+            tokio::task::spawn_blocking(move || deliver_pending(&paths, &*host))
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("the inbox pass stopped: {e}")))
         };
         if let Err(e) = pass {
             tracing::warn!(error = %e, "the inbox could not be read; it is tried again");
@@ -853,6 +926,9 @@ async fn daemon(
             _ = &mut stop => break,
             _ = tokio::time::sleep(WATCH_EVERY) => {}
         }
+    }
+    if let Some(socket) = memory_socket {
+        socket.abort();
     }
     owner.abort();
     let _ = owner.await;
@@ -1146,7 +1222,10 @@ async fn recall(
     // wants to know it failed, and wants to be told the context is empty.
     let hook_mode = format == OutputFormat::Json;
     // The room-only session (plan D56) loads no memory: its `SessionStart` hook gets nothing to inject.
-    if vta_agent_memory::room_server::is_room_role() {
+    // So is a daemon turn's: the daemon's own session holds the connection, and a second would take it over.
+    if vta_agent_memory::room_server::is_room_role()
+        || vta_agent_memory::turn_memory::is_turn_role()
+    {
         return Ok(());
     }
 

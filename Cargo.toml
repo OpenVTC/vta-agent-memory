@@ -55,7 +55,7 @@ vti-secrets = { version = "0.52", default-features = false, features = ["onboard
 
 rmcp = { version = "3", features = ["server", "transport-io", "macros", "schemars"] }
 schemars = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "net", "io-util", "io-std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"

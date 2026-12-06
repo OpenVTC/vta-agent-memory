@@ -409,6 +409,20 @@ step 7.25): `claude` (`claude -p`), `codex` (`codex exec -`), `ollama` (`ollama 
 stdin and its stdout is the answer. Which hosts and providers pass the conformance suite, offline and live, and on
 which versions, is recorded in [`docs/host-matrix.md`](docs/host-matrix.md).
 
+With `--provider claude` or `--provider codex`, the turn has the memory tools (`memory_recall`, `memory_save`, ...) and nothing else of the
+plugin. The daemon serves them itself, over its own session, on a socket in `daemon-turn/` beside the config that only
+you can open, and runs `claude` with `--strict-mcp-config` and a generated MCP configuration naming one server,
+`vta-memory`, whose process (`memory-bridge`) only copies bytes to that socket. So the turn never starts the plugin's
+`serve`, which would open a second mediator socket for the agent and take the daemon's over, and the plugin's
+`SessionStart` recall is skipped for it (`VTA_AGENT_MEMORY_ROLE=daemon-turn`). This needs a unix socket. Codex has no
+MCP configuration flag, so `codex exec` is run with `--ignore-user-config` (none of your own MCP servers; its
+sign-in is kept), `-s read-only`, and the same server given in line as `-c mcp_servers.vta-memory.*` overrides, its
+tools approved ahead. The `ollama` and `llm` providers have no such route, so their turns run without the memory
+tools, and the daemon logs a warning at start. `reply` and `inbox` are not offered to a turn: its stdout is the reply.
+
+`vta-agent-memory instructions [--inbox|--channel]` prints the instructions the MCP server gives its host, for a host
+that ignores server instructions: append them to its own `AGENTS.md`. It connects to nothing.
+
 `recall --format json` emits the `hookSpecificOutput.additionalContext` envelope
 Claude Code reads from a `SessionStart` hook. That is why this is a CLI as well
 as an MCP server: hooks are shell commands, not MCP calls.
