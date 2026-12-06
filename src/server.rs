@@ -425,11 +425,17 @@ impl MemoryMcp {
     /// The Data Rooms configured for recall; none if the config cannot be read
     /// (personal recall will then say why).
     async fn rooms(&self) -> Vec<RoomSource> {
-        self.lazy
+        let configured = self
+            .lazy
             .config()
             .await
             .map(|c| c.rooms.clone())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // A paired agent also reads the rooms Keyring offered it, from their registry, read on each call.
+        match &self.connect {
+            Some(side) => crate::connect::room_offer::with_offered(configured, &side.config_path),
+            None => configured,
+        }
     }
 
     async fn recall_limit(&self) -> usize {

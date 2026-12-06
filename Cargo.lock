@@ -5578,6 +5578,7 @@ checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 name = "vta-agent-memory"
 version = "0.8.3"
 dependencies = [
+ "affinidi-did-resolver-cache-sdk",
  "anyhow",
  "base64 0.23.1",
  "chrono",
@@ -5588,6 +5589,7 @@ dependencies = [
  "multibase",
  "proptest",
  "qrcode",
+ "regex",
  "rmcp",
  "rqrr",
  "schemars 1.2.3",
@@ -5600,6 +5602,8 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "unicode-normalization",
+ "url",
  "vta-sdk",
  "vti-secrets",
 ]

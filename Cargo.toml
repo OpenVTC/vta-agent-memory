@@ -82,6 +82,18 @@ multibase = "0.9"
 # A sealed room record's body arrives base64url (`rooms/keys/read`), and is
 # verified here, so it is decoded here (#34). Already in the graph.
 base64 = "0.23"
+# The room writer (D52) checks a host's endpoint is `https` with a domain name, never an IP literal. Already in the
+# graph (reqwest's).
+url = "2"
+# The room writer keeps the DID client its host port starts with, so it names the type. Already in the graph
+# (vta-sdk's, at this version); its features come from there.
+affinidi-did-resolver-cache-sdk = { version = "0.9", default-features = false }
+# A mention is matched by Keyring's own pattern (`\p{L}`, `\p{M}`, `\p{N}`, Unicode simple case folding), so the
+# plugin and the app agree on every text. Already in the graph, at this version.
+regex = "1"
+# A member's name is at most 64 code points after NFC, as upstream's member-profile check counts it. Already in the
+# graph, at this version.
+unicode-normalization = "0.1"
 
 [dev-dependencies]
 tempfile = "3"

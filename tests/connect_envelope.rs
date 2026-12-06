@@ -59,7 +59,7 @@ async fn run(case: &Value) -> Result<(), String> {
 async fn every_valid_document_is_accepted() {
     let v = vectors();
     let valid = v["valid"].as_array().unwrap();
-    assert_eq!(valid.len(), 8);
+    assert_eq!(valid.len(), 10);
     for case in valid {
         assert_eq!(run(case).await, Ok(()), "{}", case["name"]);
     }

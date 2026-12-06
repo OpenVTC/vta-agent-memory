@@ -55,6 +55,16 @@ pub fn introduction_path(config_path: &Path) -> PathBuf {
     config_path.with_file_name("connect-introduction.json")
 }
 
+/// The messages the owner has queued and not yet seen sent, kept so a restart sends them.
+///
+/// **At least once, up to the mediator.** A message leaves the file only when the session reports it sent
+/// ([`InboundSink::sent`]): the mediator took the frame. A refusal the mediator sends later (`limits.queue.*`,
+/// `authorization.send*`) is threaded to a message id the SDK does not return, so it is not matched to a message and
+/// that message is not sent again. Matching refusals to messages is a later item.
+pub fn outgoing_path(config_path: &Path) -> PathBuf {
+    config_path.with_file_name("connect-outgoing.json")
+}
+
 fn load<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
     std::fs::read_to_string(path)
         .ok()
@@ -102,6 +112,20 @@ pub fn start_after_pairing(
     std::fs::remove_file(granter_path(config_path)).ok();
     let declared = parse_granter_did(granter_did)?;
     std::fs::remove_file(introduction_path(config_path)).ok();
+    // The room registry belongs to the pairing that offered its rooms, and so does the send queue.
+    std::fs::remove_file(super::room_offer::registry_path(config_path)).ok();
+    std::fs::remove_file(outgoing_path(config_path)).ok();
+    // The owner's report of others' mentions belongs to the pairing too, and so do the agent's name records.
+    for path in [
+        super::others::windows::windows_path(config_path),
+        super::others::windows::reports_path(config_path),
+        super::others::windows::reports_cursor_path(config_path),
+        // The agent's name records and the pair they carry (RM6).
+        super::profile::delegation_path(config_path),
+        super::profile::state_path(config_path),
+    ] {
+        std::fs::remove_file(path).ok();
+    }
     super::seen::SeenIds::ensure(
         &super::seen::path_beside(config_path),
         link_shown_at - super::seen::MAX_AHEAD,
@@ -170,6 +194,14 @@ pub enum Handled {
     Dropped(Dropped),
     /// A `vdc-grant` the inbox kept, and what became of the grant.
     Vdc(super::inbox::Event, VdcOutcome),
+    /// A `room-offer` the inbox kept, and what became of the offer.
+    RoomOffer(
+        super::inbox::Event,
+        Result<super::room_offer::OfferOutcome, super::room_offer::OfferRefusal>,
+    ),
+    /// A `room-offer` the inbox kept whose registry write failed: the line is kept, and the offer is applied again
+    /// from it when the owner next opens.
+    RoomOfferNotRecorded(super::inbox::Event, String),
 }
 
 /// What became of a VDC grant the inbox kept (plan §11 Q7(b): the grant and its acceptance travel over the chat).
@@ -185,6 +217,9 @@ pub enum VdcOutcome {
     PersonaNotResolved(String),
     /// This owner was opened without the agent's key, so it signs nothing.
     NoKey,
+    /// The grant passed, but its acceptance could not be built or signed: nothing is queued, and the grant's line is
+    /// kept. Keyring sends the grant again after each re-issue.
+    NotAnswered(String),
 }
 
 /// The owner's inbound side.
@@ -198,6 +233,11 @@ pub struct Owner {
     /// `K_a`'s key, for the VDC acceptance and its envelope; `None` for an owner that signs nothing.
     agent_key: Option<vta_sdk::trust_task_sign::HolderKey>,
     outgoing: std::collections::VecDeque<super::mediator::Outgoing>,
+    /// Every message queued and not yet reported sent, whether still in `outgoing` or taken for sending: what
+    /// `connect-outgoing.json` holds.
+    unconfirmed: Vec<super::mediator::Outgoing>,
+    /// The queue file was there, unreadable, and could not be moved aside: it is left as it is and not written.
+    queue_file_unusable: bool,
 }
 
 impl Owner {
@@ -208,7 +248,7 @@ impl Owner {
         vta_did: impl Into<String>,
         now: DateTime<Utc>,
     ) -> anyhow::Result<Self> {
-        Ok(Self {
+        let owner = Self {
             config_path: config_path.to_path_buf(),
             inbox: Inbox::open(config_path, now)?,
             agent_did: agent_did.into(),
@@ -217,7 +257,160 @@ impl Owner {
             introduced: load(&introduction_path(config_path)),
             agent_key: None,
             outgoing: std::collections::VecDeque::new(),
-        })
+            unconfirmed: Vec::new(),
+            queue_file_unusable: false,
+        };
+        let mut owner = owner;
+        owner.reload_outgoing(now);
+        owner.reapply_room_offers();
+        Ok(owner)
+    }
+
+    /// The queue kept across a restart: messages to the current introduction's `chatDid` only, so one queued for an
+    /// earlier pairing is not sent to this one.
+    ///
+    /// A file that is there and cannot be read is moved aside (`connect-outgoing.json.unreadable-<when>`) and logged,
+    /// never written over: the queue starts empty and what it held is kept for a person to look at.
+    fn reload_outgoing(&mut self, now: DateTime<Utc>) {
+        let Some(chat_did) = self.introduced.as_ref().map(|i| i.chat_did.clone()) else {
+            return;
+        };
+        let path = outgoing_path(&self.config_path);
+        let kept: Vec<super::mediator::Outgoing> = match std::fs::read_to_string(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            read => match read
+                .map_err(anyhow::Error::from)
+                .and_then(|raw| serde_json::from_str(&raw).map_err(anyhow::Error::from))
+            {
+                Ok(kept) => kept,
+                Err(e) => {
+                    let aside = crate::config::aside_path(&path, now);
+                    let moved = std::fs::rename(&path, &aside);
+                    tracing::warn!(
+                        error = %e,
+                        aside = %aside.display(),
+                        moved = moved.is_ok(),
+                        "the owner's kept send queue could not be read, so it is moved aside and the queue starts empty"
+                    );
+                    if moved.is_err() {
+                        // Not moved, so not written over either: nothing is kept on disk until it is.
+                        self.queue_file_unusable = true;
+                    }
+                    Vec::new()
+                }
+            },
+        };
+        let current: Vec<_> = kept
+            .into_iter()
+            .filter(|o| o.recipient == chat_did)
+            .collect();
+        self.outgoing = current.iter().cloned().collect();
+        self.unconfirmed = current;
+        self.persist_outgoing();
+    }
+
+    /// Whether the introduction on disk is still the one this process holds. A `pair` run while this process serves
+    /// removes it (and the queue file); a newer introduction replaces it.
+    fn pairing_is_current(&self) -> bool {
+        let Some(mine) = self.introduced.as_ref() else {
+            return false;
+        };
+        load::<Introduction>(&introduction_path(&self.config_path))
+            .is_some_and(|on_disk| on_disk.id == mine.id)
+    }
+
+    /// Whether a `pair` has replaced this process's pairing: the introduction on disk is gone, or names another id. A
+    /// file that is there and cannot be read or parsed answers no, and is logged: it says nothing about a re-pair.
+    fn pairing_replaced(&self) -> bool {
+        let Some(mine) = self.introduced.as_ref() else {
+            return false;
+        };
+        match std::fs::read_to_string(introduction_path(&self.config_path)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(e) => {
+                tracing::warn!(error = %e, "the introduction could not be read, so the send queue is kept");
+                false
+            }
+            Ok(raw) => match serde_json::from_str::<Introduction>(&raw) {
+                Ok(on_disk) => on_disk.id != mine.id,
+                Err(e) => {
+                    tracing::warn!(error = %e, "the introduction could not be parsed, so the send queue is kept");
+                    false
+                }
+            },
+        }
+    }
+
+    /// Write [`Self::unconfirmed`] through a temporary file renamed over `connect-outgoing.json`, then sync the folder.
+    /// A write that fails is logged: the message is still sent from memory, and only a restart before it goes would
+    /// lose it.
+    ///
+    /// **Only while this process's pairing is current** ([`Self::pairing_is_current`]): a `serve` still running when
+    /// `pair` removed the queue does not write its old queue back. The check and the write are not one step, so a
+    /// `pair` that lands between them can still meet one last write; the next open reads only the current
+    /// introduction's `chatDid` from it ([`Self::reload_outgoing`]).
+    fn persist_outgoing(&self) {
+        if self.queue_file_unusable {
+            return;
+        }
+        if !self.pairing_is_current() {
+            tracing::warn!(
+                "this process's pairing is no longer the current one, so its send queue is not written to disk"
+            );
+            return;
+        }
+        let path = outgoing_path(&self.config_path);
+        let written = serde_json::to_string_pretty(&self.unconfirmed)
+            .map_err(anyhow::Error::from)
+            .and_then(|raw| {
+                let mut tmp = path.as_os_str().to_owned();
+                tmp.push(".tmp");
+                let tmp = PathBuf::from(tmp);
+                crate::config::write_owner_only(&tmp, &raw)?;
+                std::fs::rename(&tmp, &path).inspect_err(|_| {
+                    std::fs::remove_file(&tmp).ok();
+                })?;
+                // The rename is durable once the folder is.
+                crate::config::sync_folder_of(&path)?;
+                Ok(())
+            });
+        if let Err(e) = written {
+            tracing::warn!(error = %e, "the owner's send queue could not be kept on disk");
+        }
+    }
+
+    /// Apply again every room offer the inbox kept, oldest first: one whose registry write failed is recorded now,
+    /// and one already recorded is `Ignored`, since an offer replaces a room's record only when it is newer.
+    fn reapply_room_offers(&self) {
+        // Only the current pairing's offers: those from the introduction's `chatDid`. Before an introduction there
+        // is none, and a line from an earlier pairing is left alone.
+        let Some(chat_did) = self.introduced.as_ref().map(|i| i.chat_did.clone()) else {
+            return;
+        };
+        let paths = super::inbox::Paths::beside(&self.config_path);
+        let events = match super::inbox::read_events(&paths.inbox) {
+            Ok(events) => events,
+            Err(e) => {
+                tracing::warn!(error = %e, "the inbox could not be read, so kept room offers are not applied again");
+                return;
+            }
+        };
+        for event in events.iter().filter(|e| {
+            super::envelope::base_type(&e.kind) == "keyring/agent/room-offer"
+                && e.issuer == chat_did
+        }) {
+            // A line kept before the inbox kept `issuedAt` cannot be ordered, so it is not applied again.
+            if event.issued_at.is_none() {
+                tracing::debug!(
+                    seq = event.seq,
+                    "a kept room offer has no issuedAt, so it is not applied again"
+                );
+                continue;
+            }
+            if let Err(e) = self.apply_room_offer(event) {
+                tracing::warn!(seq = event.seq, error = %e, "a kept room offer is still not recorded; it is tried again at the next start");
+            }
+        }
     }
 
     /// The agent's key `K_a`, so this owner answers a VDC grant with a signed acceptance.
@@ -263,12 +456,52 @@ impl Owner {
                 Ok(Taken::Kept(event))
                     if super::envelope::base_type(&event.kind) == "keyring/agent/vdc-grant" =>
                 {
-                    let outcome = self.answer_vdc_grant(&event, now).await?;
+                    let outcome = match self.answer_vdc_grant(&event, now).await {
+                        Ok(outcome) => outcome,
+                        Err(e) => VdcOutcome::NotAnswered(e.to_string()),
+                    };
                     Handled::Vdc(event, outcome)
+                }
+                Ok(Taken::Kept(event))
+                    if super::envelope::base_type(&event.kind) == "keyring/agent/room-offer" =>
+                {
+                    match self.apply_room_offer(&event) {
+                        Ok(outcome) => Handled::RoomOffer(event, outcome),
+                        Err(e) => Handled::RoomOfferNotRecorded(event, e.to_string()),
+                    }
                 }
                 Ok(taken) => Handled::Taken(taken),
                 Err(dropped) => Handled::Dropped(dropped),
             },
+        )
+    }
+
+    /// Record a kept `room-offer` in the room registry ([`super::room_offer`]), against the memories this agent's
+    /// configuration binds.
+    fn apply_room_offer(
+        &self,
+        event: &super::inbox::Event,
+    ) -> anyhow::Result<Result<super::room_offer::OfferOutcome, super::room_offer::OfferRefusal>>
+    {
+        let payload = event
+            .payload
+            .as_ref()
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let bound = crate::config::Config::load(&self.config_path)
+            .map(|c| c.bound_contexts)
+            .ok();
+        let issued_at = event
+            .issued_at
+            .ok_or_else(|| anyhow::anyhow!("a room offer kept without its issuedAt"))?;
+        super::room_offer::apply(
+            &self.config_path,
+            &payload,
+            &event.issuer,
+            issued_at,
+            &event.id,
+            bound.as_deref(),
         )
     }
 
@@ -325,17 +558,27 @@ impl Owner {
             Ok(a) => a,
             Err(problem) => return Ok(VdcOutcome::Refused(problem.code().into())),
         };
+        // RM6: the pair the agent's name records carry in its rooms (plan §3.16). Not kept is logged, not fatal: the
+        // acceptance still goes to Keyring, and the name records keep the pair they had.
+        if let Err(e) =
+            super::profile::keep(&self.config_path, &introduced.chat_did, &grant, &acceptance)
+        {
+            tracing::warn!(error = %e, "the accepted VDC was not kept for the agent's name records");
+        }
         let mut payload = serde_json::Map::new();
         payload.insert("vdc".into(), acceptance);
         let id = super::envelope::new_envelope_id()?;
         let kind = super::envelope::types::VDC_ACCEPTANCE;
         let body =
             super::envelope::sign(&key, kind, &id, &introduced.chat_did, now, payload).await?;
-        self.outgoing.push_back(super::mediator::Outgoing {
+        let queued = super::mediator::Outgoing {
             recipient: introduced.chat_did,
             msg_type: kind.to_string(),
             body,
-        });
+        };
+        self.outgoing.push_back(queued.clone());
+        self.unconfirmed.push(queued);
+        self.persist_outgoing();
         Ok(VdcOutcome::Accepted)
     }
 
@@ -382,7 +625,18 @@ impl Owner {
             self.inbox.seen_mut().release(&introduced.id)?;
             return Err(e);
         }
+        // Nothing more goes to an earlier chat identity: a new `chatDid` drops what was queued for the old one.
+        let before = self.unconfirmed.len() + self.outgoing.len();
+        self.outgoing.retain(|o| o.recipient == introduced.chat_did);
+        self.unconfirmed
+            .retain(|o| o.recipient == introduced.chat_did);
         self.introduced = Some(introduced.clone());
+        if self.unconfirmed.len() + self.outgoing.len() != before {
+            tracing::info!(
+                "a new chat identity was introduced, so messages queued for the earlier one are dropped"
+            );
+        }
+        self.persist_outgoing();
         Ok(Handled::Introduced(introduced))
     }
 }
@@ -409,6 +663,17 @@ impl InboundSink for Owner {
                         "inbox: kept a VDC grant, and its acceptance is queued for Keyring"
                     )
                 }
+                Ok(Handled::RoomOffer(e, Ok(outcome))) => {
+                    tracing::info!(seq = e.seq, ?outcome, "inbox: kept a room offer")
+                }
+                Ok(Handled::RoomOffer(e, Err(refusal))) => {
+                    tracing::warn!(
+                        seq = e.seq,
+                        refused = refusal.code(),
+                        ?refusal,
+                        "inbox: kept a room offer, and did not take it"
+                    )
+                }
                 Ok(Handled::Vdc(e, outcome)) => {
                     tracing::warn!(
                         seq = e.seq,
@@ -417,12 +682,86 @@ impl InboundSink for Owner {
                     )
                 }
                 Ok(Handled::Dropped(d)) => tracing::warn!(dropped = ?d, "inbox: dropped"),
-                // The message was not kept and its id, if any, released: the mediator's next copy is taken.
+                Ok(Handled::RoomOfferNotRecorded(e, why)) => {
+                    tracing::warn!(seq = e.seq, %why, "inbox: kept a room offer, not yet recorded; it is applied again at the next start")
+                }
+                // The inbox did not keep the message, and its id, if any, was released: the mediator's next copy is
+                // taken. (A kept room offer or VDC grant whose own step fails is an outcome above, not this.)
                 Err(e) => tracing::warn!(error = %e, "inbox: could not keep a message"),
             }
         }
     }
+    /// What is queued, unless a `pair` has replaced this process's pairing ([`Self::pairing_replaced`]): a `serve`
+    /// still running when `pair` ran sends nothing more from memory to the old chat identity, and forgets its queue.
+    /// An introduction that cannot be read keeps the queue.
+    /// The reports of others' mentions the rooms reader queued ([`super::others::windows`]): each for the current
+    /// pairing is signed as a `mention-report` and joins the send queue, kept on disk; one for an earlier pairing is
+    /// passed over. The reports' cursor moves after the queue is kept, so a stop in between sends one report twice
+    /// (at least once), never none.
+    async fn refill(&mut self) {
+        let (Some(introduced), Some(key)) = (self.introduced.clone(), self.agent_key.clone())
+        else {
+            return;
+        };
+        let reports = match super::others::windows::pending_reports(&self.config_path) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(error = %e, "the mention reports could not be read");
+                return;
+            }
+        };
+        for report in reports {
+            if report.offered_by == introduced.chat_did {
+                let kind = super::others::report::MENTION_REPORT;
+                // The same report has the same id however often it is queued, so a resend is one document to Keyring.
+                let id = report_envelope_id(&introduced.chat_did, report.seq);
+                let signed = super::envelope::sign(
+                    &key,
+                    kind,
+                    &id,
+                    &introduced.chat_did,
+                    Utc::now(),
+                    report.payload.clone(),
+                )
+                .await;
+                match signed {
+                    Ok(body) => {
+                        let queued = super::mediator::Outgoing {
+                            recipient: introduced.chat_did.clone(),
+                            msg_type: kind.to_string(),
+                            body,
+                        };
+                        self.outgoing.push_back(queued.clone());
+                        self.unconfirmed.push(queued);
+                        self.persist_outgoing();
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "a mention report could not be signed; it is tried again");
+                        return;
+                    }
+                }
+            } else {
+                tracing::info!(
+                    seq = report.seq,
+                    "a mention report of an earlier pairing is not sent"
+                );
+            }
+            if let Err(e) = super::others::windows::reports_done(&self.config_path, report.seq) {
+                tracing::warn!(error = %e, "the mention reports' place could not be kept");
+                return;
+            }
+        }
+    }
     fn take_outgoing(&mut self) -> Vec<super::mediator::Outgoing> {
+        if !self.outgoing.is_empty() && self.pairing_replaced() {
+            tracing::warn!(
+                dropped = self.outgoing.len(),
+                "this process's pairing is no longer the current one, so its queued messages are not sent"
+            );
+            self.outgoing.clear();
+            self.unconfirmed.clear();
+            return Vec::new();
+        }
         self.outgoing.drain(..).collect()
     }
     fn hand_back(&mut self, unsent: Vec<super::mediator::Outgoing>) {
@@ -430,6 +769,33 @@ impl InboundSink for Owner {
             self.outgoing.push_front(o);
         }
     }
+    fn sent(&mut self, sent: &super::mediator::Outgoing) {
+        if let Some(i) = self.unconfirmed.iter().position(|o| o == sent) {
+            self.unconfirmed.remove(i);
+            self.persist_outgoing();
+        }
+    }
+}
+
+/// A mention report's envelope id, fixed by the pairing (`chat_did`) and the report's sequence number: a `urn:uuid`
+/// in RFC 9562's version 8 layout, from SHA-256 of the two.
+pub fn report_envelope_id(chat_did: &str, seq: u64) -> String {
+    use sha2::{Digest, Sha256};
+    let digest =
+        Sha256::digest(format!("keyring/agent/mention-report\n{chat_did}\n{seq}").as_bytes());
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&digest[..16]);
+    b[6] = (b[6] & 0x0f) | 0x80;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!(
+        "urn:uuid:{}-{}-{}-{}-{}",
+        &h[..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..]
+    )
 }
 
 /// The refusal side: the outbox learns of it, and the owner's terminal log carries the plan's line.

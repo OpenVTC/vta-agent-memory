@@ -14,6 +14,15 @@ use serde_json::{Map, Value};
 /// The locales Keyring is localised in; anything else is read as `en`.
 pub const LOCALES: [&str; 3] = ["en", "fr", "pt-br"];
 
+/// A handle as Keyring derives one (plan §3.6): one or more of `a-z`, `0-9` and `-`. Anything else is not taken, so
+/// the plugin never matches a handle Keyring's own rule could not give; the handle already known stays.
+pub fn handle_allowed(handle: &str) -> bool {
+    !handle.is_empty()
+        && handle
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 /// The file, beside the configuration.
 pub fn path_beside(config_path: &Path) -> PathBuf {
     config_path.with_file_name("connect-settings.json")
@@ -55,7 +64,7 @@ impl Settings {
     }
 
     /// The settings an accepted `settings` payload sets. `answersOthers` is the one member the envelope requires; a
-    /// missing or unknown `locale` reads as `en`, and a missing `handle` keeps the one already known.
+    /// missing or unknown `locale` reads as `en`, and a missing `handle`, or one outside `a-z`, `0-9` and `-` ([`handle_allowed`]), keeps the one already known.
     pub fn applied(&self, payload: &Map<String, Value>) -> Self {
         let locale = payload
             .get("locale")
@@ -72,8 +81,67 @@ impl Settings {
             handle: payload
                 .get("handle")
                 .and_then(Value::as_str)
+                .filter(|h| handle_allowed(h))
                 .map(str::to_string)
                 .or_else(|| self.handle.clone()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn answers_others_is_on_only_for_the_boolean_true() {
+        let with = |v: Value| {
+            Settings::default()
+                .applied(json!({ "answersOthers": v }).as_object().unwrap())
+                .answers_others
+        };
+        for not_a_boolean in [
+            json!("true"),
+            json!(1),
+            json!(null),
+            json!(["true"]),
+            json!({ "on": true }),
+        ] {
+            assert!(!with(not_a_boolean.clone()), "{not_a_boolean}");
+        }
+        assert!(!with(json!(false)));
+        // Control: the boolean true turns it on.
+        assert!(with(json!(true)));
+    }
+
+    #[test]
+    fn only_a_handle_keyrings_rule_could_give_is_taken() {
+        let with = |h: &str| {
+            json!({ "answersOthers": false, "handle": h })
+                .as_object()
+                .unwrap()
+                .clone()
+        };
+        let s = Settings::default().applied(&with("notes-helper-7f3k"));
+        assert_eq!(s.handle.as_deref(), Some("notes-helper-7f3k"));
+        for bad in [
+            "Notes-Helper-7f3k",
+            "notes helper",
+            "notes-helper-7f3k!",
+            "café-7f3k",
+            "",
+        ] {
+            // A bad handle is not taken: the one already known stays.
+            assert_eq!(
+                s.applied(&with(bad)).handle.as_deref(),
+                Some("notes-helper-7f3k"),
+                "{bad:?}"
+            );
+            assert_eq!(
+                Settings::default().applied(&with(bad)).handle,
+                None,
+                "{bad:?}"
+            );
         }
     }
 }

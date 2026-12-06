@@ -438,6 +438,34 @@ struct VdcFixture {
     chat: HolderKey,
     agent_did: String,
     now: DateTime<Utc>,
+    /// The granter that signed the introduction, so a test can introduce again.
+    granter: HolderKey,
+    persona: String,
+}
+
+/// An introduction of `agent_did` to `chat_did` and `persona`, signed by `granter`.
+async fn introduction_doc(
+    granter: &HolderKey,
+    agent_did: &str,
+    vta: &str,
+    chat_did: &str,
+    persona: &str,
+    id: &str,
+    issued_at: &str,
+) -> Value {
+    let mut doc = intro()["valid"][0]["document"].clone();
+    doc.as_object_mut().unwrap().remove("proof");
+    doc["issuer"] = json!(granter.holder_did());
+    doc["recipient"] = json!(agent_did);
+    doc["id"] = json!(id);
+    doc["issuedAt"] = json!(issued_at);
+    doc["payload"]["chatDid"] = json!(chat_did);
+    doc["payload"]["ownerPersonaDid"] = json!(persona);
+    doc["payload"]["vtaDid"] = json!(vta);
+    vta_sdk::trust_task_sign::sign_object_for_assertion(&mut doc, granter)
+        .await
+        .unwrap();
+    doc
 }
 
 /// An owner that is `vdc.json`'s agent, holding its key, introduced (by a granter this test holds) to a chat identity
@@ -470,18 +498,16 @@ async fn vdc_owner(persona: &str) -> VdcFixture {
         .as_str()
         .unwrap()
         .to_string();
-    let mut doc = intro()["valid"][0]["document"].clone();
-    doc.as_object_mut().unwrap().remove("proof");
-    doc["issuer"] = json!(granter_did);
-    doc["recipient"] = json!(agent_did);
-    doc["id"] = json!("urn:uuid:00000000-0000-4000-8000-000000000901");
-    doc["issuedAt"] = json!("2026-11-20T11:00:30Z");
-    doc["payload"]["chatDid"] = json!(chat_did);
-    doc["payload"]["ownerPersonaDid"] = json!(persona);
-    doc["payload"]["vtaDid"] = json!(vta);
-    vta_sdk::trust_task_sign::sign_object_for_assertion(&mut doc, &granter)
-        .await
-        .unwrap();
+    let doc = introduction_doc(
+        &granter,
+        &agent_did,
+        &vta,
+        &chat_did,
+        persona,
+        "urn:uuid:00000000-0000-4000-8000-000000000901",
+        "2026-11-20T11:00:30Z",
+    )
+    .await;
     let mut owner = Owner::open(&config, &agent_did, &vta, DateTime::UNIX_EPOCH)
         .unwrap()
         .with_agent_key(agent);
@@ -495,6 +521,8 @@ async fn vdc_owner(persona: &str) -> VdcFixture {
         chat,
         agent_did,
         now,
+        granter,
+        persona: persona.to_string(),
     }
 }
 
@@ -553,6 +581,12 @@ async fn the_vectors_grant_is_accepted_and_its_acceptance_queued_for_chat_did_on
         a
     };
     assert_eq!(without_proof(&acceptance), without_proof(&v["acceptance"]));
+    // RM6: the pair is kept for the agent's name records, from this pairing's chatDid, with the acceptance sent.
+    let kept =
+        vta_agent_memory::connect::profile::kept(&f._dir.path().join("config.json")).unwrap();
+    assert_eq!(kept.chat_did, chat_did);
+    assert_eq!(kept.grant, v["grant"]);
+    assert_eq!(kept.acceptance, acceptance);
     assert_eq!(
         vta_agent_memory::connect::vdc::check_acceptance(
             &acceptance,
@@ -627,4 +661,737 @@ async fn a_grant_whose_proof_names_another_did_is_refused_before_anything_is_res
         f.owner.handle(&msg, f.now).await.unwrap(),
         Handled::Vdc(_, VdcOutcome::Accepted)
     ));
+}
+
+#[tokio::test]
+async fn a_room_offer_from_chat_did_is_recorded_and_one_of_another_tier_is_not() {
+    use vta_agent_memory::connect::room_offer::{OfferOutcome, OfferRefusal, offered};
+    let v = vdc_vectors();
+    let f = vdc_owner(v["ownerPersonaDid"].as_str().unwrap()).await;
+    let mut owner = f.owner;
+    let send = |tier: &str, n: u32, issued: DateTime<Utc>| {
+        let payload = json!({ "roomId": "did:webvh:QmRoom:rooms.example", "hostDid": "did:webvh:QmHost:community.example",
+                              "tier": tier, "handleToMention": "notes-helper-qvi7", "contexts": [] })
+        .as_object()
+        .unwrap()
+        .clone();
+        let chat = f.chat.clone();
+        let agent = f.agent_did.clone();
+        async move {
+            let doc = sign(
+                &chat,
+                types::ROOM_OFFER,
+                &format!("urn:uuid:00000000-0000-4000-8000-{n:012}"),
+                &agent,
+                issued,
+                payload,
+            )
+            .await
+            .unwrap();
+            json!({ "id": doc["id"], "type": doc["type"], "body": doc }).to_string()
+        }
+    };
+    let config = f._dir.path().join("config.json");
+    // Another tier first: refused, and nothing recorded.
+    let msg = send("attributed", 910, f.now - Duration::seconds(20)).await;
+    assert!(matches!(
+        owner.handle(&msg, f.now).await.unwrap(),
+        Handled::RoomOffer(_, Err(OfferRefusal::TierNotOffered(t))) if t == "attributed"
+    ));
+    assert!(offered(&config).is_empty());
+    // Control: an open offer, issued later, is recorded.
+    let msg = send("open", 911, f.now - Duration::seconds(10)).await;
+    assert!(matches!(
+        owner.handle(&msg, f.now).await.unwrap(),
+        Handled::RoomOffer(_, Ok(OfferOutcome::Added { .. }))
+    ));
+    assert_eq!(offered(&config).len(), 1);
+}
+
+#[tokio::test]
+async fn a_kept_room_offer_whose_registry_write_failed_is_recorded_when_the_owner_opens_again() {
+    use vta_agent_memory::connect::room_offer::{offered, registry_path};
+    let v = vdc_vectors();
+    let f = vdc_owner(v["ownerPersonaDid"].as_str().unwrap()).await;
+    let config = f._dir.path().join("config.json");
+    let agent_did = f.agent_did.clone();
+    let vta = intro()["valid"][0]["receiver"]["vtaDid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut owner = f.owner;
+    let payload = json!({ "roomId": "did:webvh:QmRoom:rooms.example", "hostDid": "did:webvh:QmHost:community.example",
+                          "tier": "open", "contexts": [] })
+    .as_object()
+    .unwrap()
+    .clone();
+    let doc = sign(
+        &f.chat,
+        types::ROOM_OFFER,
+        "urn:uuid:00000000-0000-4000-8000-000000000920",
+        &agent_did,
+        f.now - Duration::seconds(10),
+        payload,
+    )
+    .await
+    .unwrap();
+    let msg = json!({ "id": doc["id"], "type": doc["type"], "body": doc }).to_string();
+    // The registry cannot be written: a folder stands where it would be renamed to.
+    std::fs::create_dir(registry_path(&config)).unwrap();
+    assert!(matches!(
+        owner.handle(&msg, f.now).await.unwrap(),
+        Handled::RoomOfferNotRecorded(..)
+    ));
+    assert!(offered(&config).is_empty());
+    // Once it can be written, the next start records the offer from the kept line.
+    std::fs::remove_dir(registry_path(&config)).unwrap();
+    drop(owner);
+    let reopened = Owner::open(&config, &agent_did, &vta, DateTime::UNIX_EPOCH).unwrap();
+    assert_eq!(offered(&config).len(), 1, "recorded at the next start");
+    // Control: opening again changes nothing, as the recorded offer is not newer than itself.
+    drop(reopened);
+    Owner::open(&config, &agent_did, &vta, DateTime::UNIX_EPOCH).unwrap();
+    assert_eq!(offered(&config).len(), 1);
+}
+
+/// A room offer from `chat` to `agent_did`, as Keyring's carrier sends it.
+async fn room_offer_message(
+    chat: &HolderKey,
+    agent_did: &str,
+    room: &str,
+    n: u32,
+    issued: DateTime<Utc>,
+    contexts: Value,
+) -> String {
+    let payload = json!({ "roomId": room, "hostDid": "did:webvh:QmHost:community.example", "tier": "open", "contexts": contexts })
+        .as_object()
+        .unwrap()
+        .clone();
+    let doc = sign(
+        chat,
+        types::ROOM_OFFER,
+        &format!("urn:uuid:00000000-0000-4000-8000-{n:012}"),
+        agent_did,
+        issued,
+        payload,
+    )
+    .await
+    .unwrap();
+    json!({ "id": doc["id"], "type": doc["type"], "body": doc }).to_string()
+}
+
+#[tokio::test]
+async fn the_room_registry_belongs_to_the_current_pairing() {
+    use vta_agent_memory::connect::introduction::Introduction;
+    use vta_agent_memory::connect::room_offer::{apply, offered, with_offered};
+    let v = vdc_vectors();
+    let f = vdc_owner(v["ownerPersonaDid"].as_str().unwrap()).await;
+    let config = f._dir.path().join("config.json");
+    let agent_did = f.agent_did.clone();
+    let vta = intro()["valid"][0]["receiver"]["vtaDid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let room_x = "did:webvh:QmRoom:x.example";
+    let mut owner = f.owner;
+    // Pairing A offers room X. Control: under pairing A, recall reads X.
+    let msg = room_offer_message(
+        &f.chat,
+        &agent_did,
+        room_x,
+        930,
+        f.now - Duration::seconds(10),
+        json!([]),
+    )
+    .await;
+    assert!(matches!(
+        owner.handle(&msg, f.now).await.unwrap(),
+        Handled::RoomOffer(_, Ok(_))
+    ));
+    assert!(
+        with_offered(Vec::new(), &config)
+            .iter()
+            .any(|r| r.room_id == room_x)
+    );
+    drop(owner);
+    // Re-pair, then pairing B is introduced.
+    start_after_pairing(&config, f.now, Some("did:key:zGranterB")).unwrap();
+    // Between the re-pair and the next introduction there is no current pairing, so no offered room is read, even
+    // one the registry holds.
+    let between = json!({ "roomId": "did:webvh:QmRoom:between.example", "hostDid": "did:webvh:QmHost:community.example", "tier": "open" });
+    apply(
+        &config,
+        between.as_object().unwrap(),
+        f.chat.holder_did(),
+        f.now,
+        "urn:uuid:00000000-0000-4000-8000-000000000934",
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(offered(&config).len(), 1);
+    assert!(
+        with_offered(Vec::new(), &config).is_empty(),
+        "no introduction, no offered room"
+    );
+    std::fs::remove_file(vta_agent_memory::connect::room_offer::registry_path(
+        &config,
+    ))
+    .unwrap();
+    let (chat_b, _) = common::did_key();
+    let b = Introduction {
+        id: "urn:uuid:00000000-0000-4000-8000-000000000931".into(),
+        issued_at: f.now,
+        chat_did: chat_b.clone(),
+        owner_persona_did: v["ownerPersonaDid"].as_str().unwrap().into(),
+        mediator_did: "did:webvh:QmMediator:mailbox.example.org".into(),
+        vta_did: vta.clone(),
+    };
+    std::fs::write(
+        introduction_path(&config),
+        serde_json::to_string(&b).unwrap(),
+    )
+    .unwrap();
+    // The owner opens under B: A's kept offer is not applied again, and recall does not read X.
+    let reopened = Owner::open(&config, &agent_did, &vta, DateTime::UNIX_EPOCH).unwrap();
+    assert!(
+        offered(&config).is_empty(),
+        "A's room is not restored from its inbox line"
+    );
+    assert!(
+        !with_offered(Vec::new(), &config)
+            .iter()
+            .any(|r| r.room_id == room_x)
+    );
+    // Even a registry entry A wrote is not read while B is the pairing.
+    let payload = json!({ "roomId": room_x, "hostDid": "did:webvh:QmHost:community.example", "tier": "open" });
+    apply(
+        &config,
+        payload.as_object().unwrap(),
+        f.chat.holder_did(),
+        f.now,
+        "urn:uuid:00000000-0000-4000-8000-000000000932",
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(offered(&config).len(), 1);
+    assert!(
+        with_offered(Vec::new(), &config).is_empty(),
+        "an entry from another pairing is not read"
+    );
+    // Control: B's own offer of the same room is read.
+    apply(
+        &config,
+        payload.as_object().unwrap(),
+        &chat_b,
+        f.now + Duration::seconds(1),
+        "urn:uuid:00000000-0000-4000-8000-000000000933",
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        with_offered(Vec::new(), &config)
+            .iter()
+            .any(|r| r.room_id == room_x)
+    );
+    drop(reopened);
+}
+
+#[tokio::test]
+async fn an_owner_whose_configuration_cannot_be_read_marks_no_offer_as_differing() {
+    use vta_agent_memory::connect::room_offer::offered;
+    let v = vdc_vectors();
+    let f = vdc_owner(v["ownerPersonaDid"].as_str().unwrap()).await;
+    let config = f._dir.path().join("config.json");
+    assert!(!config.exists(), "this fixture writes no configuration");
+    let agent_did = f.agent_did.clone();
+    let mut owner = f.owner;
+    let others = json!(["keyring-memory-zzzzz99999"]);
+    let msg = room_offer_message(
+        &f.chat,
+        &agent_did,
+        "did:webvh:QmRoom:a.example",
+        940,
+        f.now - Duration::seconds(20),
+        others.clone(),
+    )
+    .await;
+    owner.handle(&msg, f.now).await.unwrap();
+    assert!(
+        !offered(&config)[0].contexts_differ,
+        "nothing to compare with"
+    );
+    // Control: once the configuration names this agent's memories, an offer naming others differs.
+    vta_agent_memory::config::Config {
+        version: vta_agent_memory::config::CONFIG_VERSION,
+        context_id: "keyring-memory-abcde12345".into(),
+        identity: vta_agent_memory::config::Identity {
+            service_name: "vta-agent-memory-test".into(),
+            session_key: "connect:test".into(),
+            sessions_dir: f._dir.path().join("sessions"),
+            vta_did: "did:webvh:QmVta:vta.example.org".into(),
+            operator_login: false,
+        },
+        recall_limit: 8,
+        purpose: None,
+        rooms: Vec::new(),
+        bound_contexts: vec!["keyring-memory-abcde12345".into()],
+    }
+    .save(&config)
+    .unwrap();
+    let msg = room_offer_message(
+        &f.chat,
+        &agent_did,
+        "did:webvh:QmRoom:b.example",
+        941,
+        f.now - Duration::seconds(10),
+        others,
+    )
+    .await;
+    owner.handle(&msg, f.now).await.unwrap();
+    let b = offered(&config)
+        .into_iter()
+        .find(|r| r.room_id == "did:webvh:QmRoom:b.example")
+        .unwrap();
+    assert!(b.contexts_differ);
+}
+
+#[tokio::test]
+async fn a_re_pair_to_the_same_chat_did_brings_its_rooms_back() {
+    use vta_agent_memory::connect::introduction::Introduction;
+    use vta_agent_memory::connect::room_offer::{offered, with_offered};
+    let v = vdc_vectors();
+    let f = vdc_owner(v["ownerPersonaDid"].as_str().unwrap()).await;
+    let config = f._dir.path().join("config.json");
+    let agent_did = f.agent_did.clone();
+    let vta = intro()["valid"][0]["receiver"]["vtaDid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let room_x = "did:webvh:QmRoom:x.example";
+    let mut owner = f.owner;
+    let msg = room_offer_message(
+        &f.chat,
+        &agent_did,
+        room_x,
+        950,
+        f.now - Duration::seconds(10),
+        json!([]),
+    )
+    .await;
+    assert!(matches!(
+        owner.handle(&msg, f.now).await.unwrap(),
+        Handled::RoomOffer(_, Ok(_))
+    ));
+    drop(owner);
+    start_after_pairing(&config, f.now, Some("did:key:zGranterA")).unwrap();
+    assert!(
+        offered(&config).is_empty(),
+        "the re-pair removed the registry"
+    );
+    // The same chat identity is introduced again: one chatDid is one connection.
+    let again = Introduction {
+        id: "urn:uuid:00000000-0000-4000-8000-000000000951".into(),
+        issued_at: f.now,
+        chat_did: f.chat.holder_did().into(),
+        owner_persona_did: v["ownerPersonaDid"].as_str().unwrap().into(),
+        mediator_did: "did:webvh:QmMediator:mailbox.example.org".into(),
+        vta_did: vta.clone(),
+    };
+    std::fs::write(
+        introduction_path(&config),
+        serde_json::to_string(&again).unwrap(),
+    )
+    .unwrap();
+    Owner::open(&config, &agent_did, &vta, DateTime::UNIX_EPOCH).unwrap();
+    assert_eq!(
+        offered(&config).len(),
+        1,
+        "its kept offer is applied again at open"
+    );
+    assert!(
+        with_offered(Vec::new(), &config)
+            .iter()
+            .any(|r| r.room_id == room_x)
+    );
+}
+
+// --- the send queue across a restart -------------------------------------------------------------------------------
+
+/// An owner of `vdc.json`'s agent with one VDC acceptance queued for its chat identity, and what it needs to reopen.
+async fn owner_with_a_queued_acceptance() -> (VdcFixture, std::path::PathBuf, String) {
+    use vta_agent_memory::connect::owner::VdcOutcome;
+    let v = vdc_vectors();
+    let mut f = vdc_owner(v["ownerPersonaDid"].as_str().unwrap()).await;
+    let msg = grant_message(&f, &v["grant"], 960).await;
+    assert!(matches!(
+        f.owner.handle(&msg, f.now).await.unwrap(),
+        Handled::Vdc(_, VdcOutcome::Accepted)
+    ));
+    let config = f._dir.path().join("config.json");
+    let vta = intro()["valid"][0]["receiver"]["vtaDid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    (f, config, vta)
+}
+
+fn reopen(config: &std::path::Path, agent_did: &str, vta: &str) -> Owner {
+    Owner::open(config, agent_did, vta, DateTime::UNIX_EPOCH).unwrap()
+}
+
+#[tokio::test]
+async fn a_queued_acceptance_survives_a_restart_until_it_is_reported_sent() {
+    use vta_agent_memory::connect::mediator::InboundSink;
+    let (f, config, vta) = owner_with_a_queued_acceptance().await;
+    let agent_did = f.agent_did.clone();
+    let chat_did = f.chat.holder_did().to_string();
+    // serve stops before the queue is sent.
+    drop(f.owner);
+    let mut owner = reopen(&config, &agent_did, &vta);
+    let queued = owner.take_outgoing();
+    assert_eq!(queued.len(), 1, "kept across the restart");
+    assert_eq!(queued[0].recipient, chat_did);
+    // Taken for sending, then the process stops before the send is reported: it is still kept (at least once).
+    drop(owner);
+    let mut owner = reopen(&config, &agent_did, &vta);
+    let again = owner.take_outgoing();
+    assert_eq!(again, queued, "an unreported send is kept");
+    // Control: once reported sent, a restart no longer has it.
+    owner.sent(&again[0]);
+    drop(owner);
+    let mut owner = reopen(&config, &agent_did, &vta);
+    assert!(owner.take_outgoing().is_empty());
+}
+
+#[tokio::test]
+async fn a_queue_for_another_pairing_is_not_sent_and_a_re_pair_drops_the_queue() {
+    use vta_agent_memory::connect::mediator::{InboundSink, Outgoing};
+    use vta_agent_memory::connect::owner::outgoing_path;
+    let (f, config, vta) = owner_with_a_queued_acceptance().await;
+    let agent_did = f.agent_did.clone();
+    drop(f.owner);
+    // A message kept for another chat identity is not sent to this pairing's.
+    let kept: Vec<Outgoing> =
+        serde_json::from_str(&std::fs::read_to_string(outgoing_path(&config)).unwrap()).unwrap();
+    let mut mixed = kept.clone();
+    mixed.push(Outgoing {
+        recipient: "did:key:z6MkiCYBdNEg4Mi2tLFFt2RXjDZbechGkR4UbYu1ZL7JqFYh".into(),
+        msg_type: types::VDC_ACCEPTANCE.into(),
+        body: json!({}),
+    });
+    std::fs::write(
+        outgoing_path(&config),
+        serde_json::to_string(&mixed).unwrap(),
+    )
+    .unwrap();
+    let mut owner = reopen(&config, &agent_did, &vta);
+    assert_eq!(
+        owner.take_outgoing(),
+        kept,
+        "only the current pairing's message"
+    );
+    drop(owner);
+    // A re-pair removes the queue.
+    start_after_pairing(&config, f.now, Some("did:key:zGranterB")).unwrap();
+    assert!(!outgoing_path(&config).exists());
+}
+
+#[tokio::test]
+async fn a_new_chat_identity_drops_what_was_queued_for_the_old_one() {
+    use vta_agent_memory::connect::mediator::{InboundSink, Outgoing};
+    use vta_agent_memory::connect::owner::outgoing_path;
+    let (mut f, config, vta) = owner_with_a_queued_acceptance().await;
+    let old_chat = f.chat.holder_did().to_string();
+    let kept = |config: &std::path::Path| -> Vec<Outgoing> {
+        serde_json::from_str(&std::fs::read_to_string(outgoing_path(config)).unwrap()).unwrap()
+    };
+    assert_eq!(kept(&config).len(), 1);
+    // Control: introduced again to the SAME chat identity, the queue stays.
+    let same = introduction_doc(
+        &f.granter,
+        &f.agent_did,
+        &vta,
+        &old_chat,
+        &f.persona,
+        "urn:uuid:00000000-0000-4000-8000-000000000902",
+        "2026-11-20T11:00:40Z",
+    )
+    .await;
+    assert!(matches!(
+        f.owner.handle(&wrap(&same), f.now).await.unwrap(),
+        Handled::Introduced(_)
+    ));
+    assert_eq!(
+        kept(&config).len(),
+        1,
+        "the same chat identity keeps its queue"
+    );
+    // A new chat identity in the same process: nothing more goes to the old one, in memory or on disk.
+    let (new_chat, _) = common::did_key();
+    let new = introduction_doc(
+        &f.granter,
+        &f.agent_did,
+        &vta,
+        &new_chat,
+        &f.persona,
+        "urn:uuid:00000000-0000-4000-8000-000000000903",
+        "2026-11-20T11:00:50Z",
+    )
+    .await;
+    assert!(matches!(
+        f.owner.handle(&wrap(&new), f.now).await.unwrap(),
+        Handled::Introduced(_)
+    ));
+    assert!(
+        f.owner.take_outgoing().is_empty(),
+        "nothing is sent to the old chat identity"
+    );
+    assert!(kept(&config).is_empty(), "nor kept for it");
+    drop(f.owner);
+    let mut owner = reopen(&config, &f.agent_did, &vta);
+    assert!(owner.take_outgoing().is_empty());
+}
+
+#[tokio::test]
+async fn a_serve_still_running_through_a_re_pair_does_not_write_its_old_queue_back() {
+    use vta_agent_memory::connect::mediator::InboundSink;
+    use vta_agent_memory::connect::owner::outgoing_path;
+    // Control: with no re-pair, reporting the send rewrites the file, now empty.
+    let (mut f, config, _vta) = owner_with_a_queued_acceptance().await;
+    let taken = f.owner.take_outgoing();
+    f.owner.sent(&taken[0]);
+    assert_eq!(
+        std::fs::read_to_string(outgoing_path(&config))
+            .unwrap()
+            .trim(),
+        "[]"
+    );
+    // `pair` runs in another process while this one serves: the queue and the introduction are removed.
+    let (mut f, config, _vta) = owner_with_a_queued_acceptance().await;
+    let taken = f.owner.take_outgoing();
+    f.owner.hand_back(taken);
+    let taken = f.owner.take_outgoing();
+    start_after_pairing(&config, f.now, Some("did:key:zGranterB")).unwrap();
+    assert!(!outgoing_path(&config).exists());
+    // This process still holds the old queue in memory: handed back, it is not sent again to the old chat identity,
+    // and reporting the earlier send writes nothing back.
+    let old = taken[0].clone();
+    f.owner.hand_back(taken);
+    assert!(
+        f.owner.take_outgoing().is_empty(),
+        "nothing more goes to the old chat identity"
+    );
+    f.owner.sent(&old);
+    assert!(
+        !outgoing_path(&config).exists(),
+        "the old queue is not written back"
+    );
+}
+
+#[test]
+fn the_send_queue_file_is_owner_only() {
+    // A helper-free check on the file itself, written the way the owner writes it.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (_f, config, _vta) = rt.block_on(owner_with_a_queued_acceptance());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use vta_agent_memory::connect::owner::outgoing_path;
+        let mode = std::fs::metadata(outgoing_path(&config))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0, "{mode:o}");
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_queue_file_is_moved_aside_never_written_over() {
+    use vta_agent_memory::connect::mediator::InboundSink;
+    use vta_agent_memory::connect::owner::outgoing_path;
+    let (f, config, vta) = owner_with_a_queued_acceptance().await;
+    let agent_did = f.agent_did.clone();
+    drop(f.owner);
+    std::fs::write(outgoing_path(&config), "{ not json").unwrap();
+    let mut owner = reopen(&config, &agent_did, &vta);
+    assert!(owner.take_outgoing().is_empty());
+    let aside: Vec<_> = std::fs::read_dir(config.parent().unwrap())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("connect-outgoing.json.unreadable-")
+        })
+        .collect();
+    assert_eq!(aside.len(), 1, "moved aside");
+    assert_eq!(
+        std::fs::read_to_string(aside[0].path()).unwrap(),
+        "{ not json"
+    );
+    // Control: a readable file is taken as it is, and nothing is moved aside.
+    drop(owner);
+    std::fs::remove_file(aside[0].path()).unwrap();
+    let (f2, config2, vta2) = owner_with_a_queued_acceptance().await;
+    let agent2 = f2.agent_did.clone();
+    drop(f2.owner);
+    let mut owner2 = reopen(&config2, &agent2, &vta2);
+    assert_eq!(owner2.take_outgoing().len(), 1);
+    assert!(
+        !std::fs::read_dir(config2.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains("unreadable"))
+    );
+}
+
+#[tokio::test]
+async fn an_introduction_that_cannot_be_read_keeps_the_queue_and_only_a_re_pair_drops_it() {
+    use vta_agent_memory::connect::mediator::InboundSink;
+    // An introduction file that is there and is not an introduction says nothing about a re-pair: the queue is sent.
+    let (mut f, config, _vta) = owner_with_a_queued_acceptance().await;
+    std::fs::write(introduction_path(&config), "{ not an introduction").unwrap();
+    assert_eq!(f.owner.take_outgoing().len(), 1, "kept and sent");
+    // Control: removed, as `pair` removes it, the queue is dropped.
+    let (mut f, config, _vta) = owner_with_a_queued_acceptance().await;
+    std::fs::remove_file(introduction_path(&config)).unwrap();
+    assert!(f.owner.take_outgoing().is_empty());
+}
+
+#[tokio::test]
+async fn an_introduction_naming_another_id_drops_the_queue_and_the_same_id_keeps_it() {
+    use vta_agent_memory::connect::introduction::Introduction;
+    use vta_agent_memory::connect::mediator::InboundSink;
+    // A re-pair whose new introduction is already on disk: another id, so the old queue is not sent.
+    let (mut f, config, _vta) = owner_with_a_queued_acceptance().await;
+    let mut on_disk: Introduction =
+        serde_json::from_str(&std::fs::read_to_string(introduction_path(&config)).unwrap())
+            .unwrap();
+    on_disk.id = "urn:uuid:00000000-0000-4000-8000-000000000999".into();
+    std::fs::write(
+        introduction_path(&config),
+        serde_json::to_string(&on_disk).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        f.owner.take_outgoing().is_empty(),
+        "another pairing's introduction"
+    );
+    // Control: the same introduction, untouched, keeps the queue.
+    let (mut f, _config, _vta) = owner_with_a_queued_acceptance().await;
+    assert_eq!(f.owner.take_outgoing().len(), 1);
+}
+
+#[tokio::test]
+async fn a_queued_mention_report_of_this_pairing_is_signed_and_sent_and_an_earlier_pairings_is_not()
+{
+    use vta_agent_memory::connect::mediator::InboundSink;
+    use vta_agent_memory::connect::others::report::{MENTION_REPORT, build};
+    use vta_agent_memory::connect::others::windows::{pending_reports, queue_report};
+    let (mut f, config, _vta) = owner_with_a_queued_acceptance().await;
+    let chat = f.chat.holder_did().to_string();
+    let payload = build("Ana", "Book club", 3, true).unwrap();
+    queue_report(&config, "did:key:z6MkEarlierChat", payload.clone()).unwrap();
+    queue_report(&config, &chat, payload).unwrap();
+    f.owner.refill().await;
+    let out = f.owner.take_outgoing();
+    let reports: Vec<_> = out
+        .iter()
+        .filter(|o| o.msg_type == MENTION_REPORT)
+        .collect();
+    assert_eq!(reports.len(), 1, "only this pairing's");
+    assert_eq!(reports[0].recipient, chat);
+    assert_eq!(reports[0].body["type"], MENTION_REPORT);
+    assert_eq!(reports[0].body["payload"]["member"], "Ana");
+    assert_eq!(reports[0].body["payload"]["count"], 3);
+    assert!(reports[0].body.get("proof").is_some(), "signed");
+    assert!(
+        pending_reports(&config).unwrap().is_empty(),
+        "both passed by the cursor"
+    );
+    // Control: refilled again, nothing more is queued.
+    f.owner.hand_back(out);
+    let _ = f.owner.take_outgoing();
+    f.owner.refill().await;
+    assert!(
+        f.owner
+            .take_outgoing()
+            .iter()
+            .all(|o| o.msg_type != MENTION_REPORT)
+    );
+}
+
+#[test]
+fn a_re_pair_drops_the_mention_reports_and_their_windows() {
+    use vta_agent_memory::connect::others::windows::{
+        reports_cursor_path, reports_path, windows_path,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    for p in [
+        windows_path(&config),
+        reports_path(&config),
+        reports_cursor_path(&config),
+    ] {
+        std::fs::write(&p, "x").unwrap();
+    }
+    start_after_pairing(&config, at("2026-11-29T12:00:00Z"), None).unwrap();
+    for p in [
+        windows_path(&config),
+        reports_path(&config),
+        reports_cursor_path(&config),
+    ] {
+        assert!(!p.exists(), "{}", p.display());
+    }
+}
+
+#[test]
+fn a_mention_reports_envelope_id_is_fixed_by_its_pairing_and_sequence() {
+    use vta_agent_memory::connect::envelope::is_urn_uuid;
+    use vta_agent_memory::connect::owner::report_envelope_id;
+    let a = report_envelope_id("did:key:z6MkChat", 7);
+    assert!(is_urn_uuid(&a), "{a}");
+    assert_eq!(
+        a,
+        report_envelope_id("did:key:z6MkChat", 7),
+        "a resend is the same document"
+    );
+    // Control: another report, or another pairing, is another id.
+    assert_ne!(a, report_envelope_id("did:key:z6MkChat", 8));
+    assert_ne!(a, report_envelope_id("did:key:z6MkOther", 7));
+}
+
+#[tokio::test]
+async fn a_report_queued_again_after_a_stop_is_sent_under_the_same_id() {
+    use vta_agent_memory::connect::mediator::InboundSink;
+    use vta_agent_memory::connect::others::report::{MENTION_REPORT, build};
+    use vta_agent_memory::connect::others::windows::{queue_report, reports_cursor_path};
+    let (mut f, config, _vta) = owner_with_a_queued_acceptance().await;
+    let chat = f.chat.holder_did().to_string();
+    queue_report(&config, &chat, build("Ana", "Book club", 1, false).unwrap()).unwrap();
+    f.owner.refill().await;
+    let first: Vec<_> = f
+        .owner
+        .take_outgoing()
+        .into_iter()
+        .filter(|o| o.msg_type == MENTION_REPORT)
+        .collect();
+    // A stop before the cursor was kept: the next refill queues it again.
+    std::fs::remove_file(reports_cursor_path(&config)).unwrap();
+    f.owner.refill().await;
+    let again: Vec<_> = f
+        .owner
+        .take_outgoing()
+        .into_iter()
+        .filter(|o| o.msg_type == MENTION_REPORT)
+        .collect();
+    assert_eq!(first.len(), 1);
+    assert_eq!(again.len(), 1);
+    assert_eq!(
+        first[0].body["id"], again[0].body["id"],
+        "Keyring drops the repeat by its id"
+    );
 }

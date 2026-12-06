@@ -22,7 +22,7 @@ async fn every_valid_document_verifies_as_signed_by_its_issuer() {
     let v = vectors();
     let resolver = TrustTaskVmResolver::did_key_only();
     let valid = v["valid"].as_array().expect("valid");
-    assert_eq!(valid.len(), 8);
+    assert_eq!(valid.len(), 10);
     for case in valid {
         let doc = &case["document"];
         let signer = verify_trust_task_proof_value(doc, &resolver)

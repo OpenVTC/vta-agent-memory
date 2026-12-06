@@ -14,6 +14,13 @@
 //! id is released and the next copy is taken. `connect-inbox.cursor` (`{ seq }`) is the last line handed to a session;
 //! the inbox never moves it, its readers do ([`advance_cursor`]), so a line is never lost between them.
 //!
+//! **The room inbox is a file of its own** (`connect-room-inbox.jsonl`, with `connect-room-inbox.cursor`;
+//! [`Paths::room_beside`]). The room reader keeps the owner's room mentions there ([`keep_room_mention`]), never in
+//! `connect-inbox.jsonl`, so the chat's readers (the channel, the `inbox` tool and `inbox` on the command line) never
+//! open it, and the room-only session (plan D56) reads it alone, with its own cursor. Each append holds the file's
+//! exclusive lock from reading the last `seq` to its write, and the file is created owner-only without truncating,
+//! so two writers never give two lines one `seq` and never lose a line.
+//!
 //! **What is applied, not kept.** `settings` sets the plugin's own settings file ([`super::settings`]) and adds no line.
 //!
 //! **Caps.** A message over [`MAX_MESSAGE_BYTES`] is dropped unread; chat text over [`MAX_TEXT_BYTES`] is dropped
@@ -65,6 +72,17 @@ impl Paths {
             settings: settings::path_beside(config_path),
         }
     }
+
+    /// The room inbox's files: the room-only session's lines and its own cursor, apart from the chat's. Its `seen` and
+    /// `settings` are the chat's, which nothing here writes through these paths.
+    pub fn room_beside(config_path: &Path) -> Self {
+        Self {
+            inbox: config_path.with_file_name("connect-room-inbox.jsonl"),
+            cursor: config_path.with_file_name("connect-room-inbox.cursor"),
+            seen: super::seen::path_beside(config_path),
+            settings: settings::path_beside(config_path),
+        }
+    }
 }
 
 /// One line of the inbox file.
@@ -76,6 +94,10 @@ pub struct Event {
     pub id: String,
     pub kind: String,
     pub issuer: String,
+    /// The envelope's own `issuedAt`, for a reader that orders by it (a room offer). Absent on lines written before it
+    /// was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued_at: Option<DateTime<Utc>>,
     /// A chat event's text, fenced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
@@ -117,7 +139,6 @@ pub struct Inbox {
     paths: Paths,
     seen: SeenIds,
     settings: Settings,
-    last_seq: u64,
 }
 
 impl Inbox {
@@ -127,15 +148,10 @@ impl Inbox {
         let paths = Paths::beside(config_path);
         let seen = SeenIds::open(&paths.seen, now)?;
         let settings = Settings::load(&paths.settings);
-        let last_seq = read_events(&paths.inbox)?
-            .last()
-            .map(|e| e.seq)
-            .unwrap_or(0);
         Ok(Self {
             paths,
             seen,
             settings,
-            last_seq,
         })
     }
 
@@ -212,17 +228,13 @@ impl Inbox {
             now,
         };
         let paths = self.paths.clone();
-        let next_seq = self.last_seq + 1;
         let current = self.settings.clone();
         let outcome = envelope::receive(doc, &expect, &mut self.seen, |accepted| async move {
-            take(&paths, accepted, next_seq, &current, now)
+            take(&paths, accepted, &current, now)
         })
         .await?;
         Ok(match outcome {
-            Ok(Taken::Kept(event)) => {
-                self.last_seq = event.seq;
-                Ok(Taken::Kept(event))
-            }
+            Ok(Taken::Kept(event)) => Ok(Taken::Kept(event)),
             Ok(Taken::Settings(s)) => {
                 self.settings = s.clone();
                 Ok(Taken::Settings(s))
@@ -243,7 +255,6 @@ fn is_kind(kind: &str, of: &str) -> bool {
 fn take(
     paths: &Paths,
     accepted: Accepted,
-    seq: u64,
     current: &Settings,
     now: DateTime<Utc>,
 ) -> anyhow::Result<Taken> {
@@ -262,29 +273,204 @@ fn take(
             .unwrap_or_default();
         Fence::new(Provenance::Chat).wrap(said)
     });
-    let event = Event {
-        seq,
-        received_at: now.to_rfc3339_opts(SecondsFormat::Secs, true),
-        id: accepted.id,
-        kind: accepted.kind.clone(),
-        issuer: accepted.issuer,
-        text,
-        payload: (!chat).then_some(Value::Object(accepted.payload)),
-    };
-    append(&paths.inbox, &event)?;
+    let event = append_next(&paths.inbox, |seq| {
+        Some(Event {
+            seq,
+            received_at: now.to_rfc3339_opts(SecondsFormat::Secs, true),
+            id: accepted.id,
+            kind: accepted.kind.clone(),
+            issuer: accepted.issuer,
+            issued_at: Some(accepted.issued_at),
+            text,
+            payload: (!chat).then_some(Value::Object(accepted.payload)),
+        })
+    })?
+    .expect("a chat or control event is always kept");
     Ok(Taken::Kept(event))
 }
 
-fn append(path: &Path, event: &Event) -> anyhow::Result<()> {
-    if !path.exists() {
-        crate::config::write_owner_only(path, "")?;
+/// Append the line `build` makes for the next `seq`, holding the file's exclusive lock from reading the last `seq` to
+/// the write, so two writers (the mediator session and the room reader) never give two lines one `seq`. `build` sees
+/// the lines already kept, and answers `None` to keep nothing.
+fn append_next(
+    path: &Path,
+    build: impl FnOnce(u64) -> Option<Event>,
+) -> anyhow::Result<Option<Event>> {
+    append_next_seeing(path, |seq, _| build(seq))
+}
+
+fn append_next_seeing(
+    path: &Path,
+    build: impl FnOnce(u64, &[Event]) -> Option<Event>,
+) -> anyhow::Result<Option<Event>> {
+    append_locked(path, |e: &Event| e.seq, build)
+}
+
+/// Append the line `build` makes for the next `seq` to the JSON-lines file at `path`, holding its exclusive lock from
+/// reading the lines already there to the write. The file is created owner-only if missing and never truncated, so two
+/// writers never give two lines one `seq` and never lose a line. `build` sees the lines already kept, and answers
+/// `None` to keep nothing. Shared by the inboxes and the room outbox.
+pub(crate) fn append_locked<T: Serialize + for<'de> Deserialize<'de>>(
+    path: &Path,
+    seq_of: impl Fn(&T) -> u64,
+    build: impl FnOnce(u64, &[T]) -> Option<T>,
+) -> anyhow::Result<Option<T>> {
+    use std::io::{Read, Seek};
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
     }
-    let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
-    let mut line = serde_json::to_string(event)?;
+    // Created owner-only if missing, never truncated: a second writer that finds no file must not empty one the
+    // first has just written.
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).append(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.lock()?;
+    let mut raw = String::new();
+    file.seek(std::io::SeekFrom::Start(0))?;
+    file.read_to_string(&mut raw)?;
+    let kept: Vec<T> = raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).map_err(anyhow::Error::from))
+        .collect::<anyhow::Result<_>>()?;
+    let next = kept.last().map(&seq_of).unwrap_or(0) + 1;
+    let Some(item) = build(next, &kept) else {
+        return Ok(None);
+    };
+    let mut line = serde_json::to_string(&item)?;
     line.push('\n');
     file.write_all(line.as_bytes())?;
     file.sync_data()?;
-    Ok(())
+    Ok(Some(item))
+}
+
+/// A room line's id: `room:<len>:<roomId>:<len>:<key>:<version>`, each part's length (in bytes) before it, so no two
+/// records share one: a room `did:x:a` with key `b` is not a room `did:x` with key `a:b`.
+pub fn room_line_id(room_id: &str, key: &str, version: u64) -> String {
+    format!(
+        "room:{}:{room_id}:{}:{key}:{version}",
+        room_id.len(),
+        key.len()
+    )
+}
+
+/// The kind of a line the room reader keeps: the owner mentioned this agent in a room (plan §3.6). Not an envelope
+/// type: it is the plugin's own, and nothing arrives under it from Keyring.
+pub const ROOM_MENTION: &str = "room-mention";
+
+/// The id of a line kept for another member's mention: `room-other:` and the first 16 bytes of SHA-256 of
+/// [`room_line_id`], in hex. A record's key is text its writer chose, and a line's id is shown to the room session
+/// outside the fence, so another member's line never carries the key: its id is this digest, and the room and the
+/// record it answers are read from the kept line.
+pub fn other_room_line_id(room_id: &str, key: &str, version: u64) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(room_line_id(room_id, key, version).as_bytes());
+    let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{OTHER_ID_PREFIX}{hex}")
+}
+
+const OTHER_ID_PREFIX: &str = "room-other:";
+
+/// Whether `id` has the shape [`other_room_line_id`] gives: the prefix and 32 lower-case hex digits, nothing else.
+pub fn is_other_room_line_id(id: &str) -> bool {
+    id.strip_prefix(OTHER_ID_PREFIX).is_some_and(|hex| {
+        hex.len() == 32
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// The kind of a line kept for another member's mention of this agent, while "Answers other people" is on (plan
+/// §3.13). A third party's request: the room session is shown it with `senderRole` `other`, and only while the
+/// setting is still on ([`room_line_shown`]).
+pub const ROOM_MENTION_OTHER: &str = "room-mention-other";
+
+/// Whether a room-inbox line may be shown to the room session now: an owner's mention always, another member's only
+/// while "Answers other people" is on in `settings_path`. A setting file that cannot be read is off.
+pub fn room_line_shown(event: &Event, settings_path: &Path) -> bool {
+    event.kind != ROOM_MENTION_OTHER || Settings::load(settings_path).answers_others
+}
+
+/// Keep another member's mention of this agent as the next room-inbox line (plan §3.13, "Answers other people" on),
+/// its text fenced as a third party's ([`Provenance::RoomOther`]): `issuer` the author as the host recorded it, and
+/// the payload [`keep_room_mention`]'s. That it is a third party's is said by the line's kind alone, which is what
+/// the room session's view reads; the payload says nothing of it. The line's id is [`other_room_line_id`], never the
+/// record's key. Called only while the setting is on. Answers the line kept, or `None` for one already there.
+#[allow(clippy::too_many_arguments)]
+pub fn keep_other_room_mention(
+    config_path: &Path,
+    room_id: &str,
+    key: &str,
+    version: u64,
+    author: &str,
+    offered_by: &str,
+    text: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<Event>> {
+    let id = other_room_line_id(room_id, key, version);
+    let paths = Paths::room_beside(config_path);
+    append_next_seeing(&paths.inbox, |seq, kept| {
+        if kept.iter().any(|e| e.id == id) {
+            return None;
+        }
+        Some(Event {
+            seq,
+            received_at: now.to_rfc3339_opts(SecondsFormat::Secs, true),
+            id: id.clone(),
+            kind: ROOM_MENTION_OTHER.to_string(),
+            issuer: author.to_string(),
+            issued_at: None,
+            text: Some(Fence::new(Provenance::RoomOther).wrap(text)),
+            payload: Some(
+                json!({ "roomId": room_id, "key": key, "version": version, "offeredBy": offered_by }),
+            ),
+        })
+    })
+}
+
+/// Keep the owner's mention of this agent in a room as the next line, its text fenced as a room message
+/// ([`Provenance::Room`]): `issuer` the record's author as the host recorded it, `payload` the room, the record and the
+/// `chatDid` that offered the room (`offeredBy`, so a reply is refused once another pairing is current), as
+/// identifiers. It goes to the room inbox beside `config_path` ([`Paths::room_beside`]), never to the chat's.
+///
+/// The line's id is [`room_line_id`], and a line already kept under it is not kept twice, since the reader reads a
+/// record at least once. Answers the line kept, or `None` for one already there.
+#[allow(clippy::too_many_arguments)]
+pub fn keep_room_mention(
+    config_path: &Path,
+    room_id: &str,
+    key: &str,
+    version: u64,
+    author: &str,
+    offered_by: &str,
+    text: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<Event>> {
+    let id = room_line_id(room_id, key, version);
+    let paths = Paths::room_beside(config_path);
+    append_next_seeing(&paths.inbox, |seq, kept| {
+        if kept.iter().any(|e| e.id == id) {
+            return None;
+        }
+        Some(Event {
+            seq,
+            received_at: now.to_rfc3339_opts(SecondsFormat::Secs, true),
+            id: id.clone(),
+            kind: ROOM_MENTION.to_string(),
+            issuer: author.to_string(),
+            issued_at: None,
+            text: Some(Fence::new(Provenance::Room).wrap(text)),
+            payload: Some(
+                json!({ "roomId": room_id, "key": key, "version": version, "offeredBy": offered_by }),
+            ),
+        })
+    })
 }
 
 /// Every line of the inbox file, in order. A missing file is an empty inbox.

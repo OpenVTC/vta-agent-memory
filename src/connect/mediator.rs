@@ -199,12 +199,22 @@ pub trait InboundSink {
     fn take_outgoing(&mut self) -> Vec<Outgoing> {
         Vec::new()
     }
+    /// Before each [`InboundSink::take_outgoing`]: anything the sink queues from elsewhere (the owner's report of
+    /// others' mentions, which the rooms reader hands it). Nothing by default.
+    fn refill(&mut self) -> impl Future<Output = ()> {
+        std::future::ready(())
+    }
     /// One [`run_owner`] could not send yet, handed back to be tried again, at the front.
     fn hand_back(&mut self, _unsent: Vec<Outgoing>) {}
+    /// One [`run_owner`] sent: the mediator took the frame, and the sink may forget it now. Until then a sink that
+    /// keeps its queue across a restart still holds it, so a message reaches the mediator at least once. A refusal
+    /// the mediator sends later is not matched to a message ([`SendRefusal`]), so it does not bring one back.
+    fn sent(&mut self, _sent: &Outgoing) {}
 }
 
 /// A message the owner sends on its own: to one recipient, of one type, with a signed body.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Outgoing {
     pub recipient: String,
     pub msg_type: String,
@@ -257,6 +267,7 @@ pub async fn run_owner<P: MediatorPort>(
             Ok(None) => {}
             Err(e) => return Stopped::Session(e),
         }
+        inbox.refill().await;
         let mut pending: std::collections::VecDeque<Outgoing> = inbox.take_outgoing().into();
         while let Some(next) = pending.front() {
             if !refusals.may_send() {
@@ -267,7 +278,9 @@ pub async fn run_owner<P: MediatorPort>(
                 .await
             {
                 Ok(()) => {
-                    pending.pop_front();
+                    if let Some(done) = pending.pop_front() {
+                        inbox.sent(&done);
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, kind = %next.msg_type, "a message the owner sends did not go; it is tried again");
