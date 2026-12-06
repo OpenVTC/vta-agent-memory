@@ -48,8 +48,8 @@ pub const WAKE_ENV: &str = "VTA_AGENT_MEMORY_WAKE";
 /// addressee pair, so a request sooner than this would only be refused.
 pub const MIN_INTERVAL: Duration = Duration::from_secs(60);
 
-/// How long sign-in and packing may take, before anything is sent. When it runs out nothing is on the wire, so the
-/// caller sends the reply the old way.
+/// How long sign-in and packing may take together, before anything is sent. When it runs out nothing is on the wire,
+/// so the caller sends the reply the old way.
 pub const SIGN_IN_BUDGET: Duration = Duration::from_secs(20);
 
 /// How long the send itself may take once it has started. When it runs out the message may already be queued, so the
@@ -301,9 +301,11 @@ impl Wire for AtmWire {
         body: Value,
     ) -> Result<String, String> {
         use affinidi_tdk::didcomm::message::Message;
-        // Nothing is on the wire until the forward starts, so a timeout here still allows the old route.
+        // Nothing is on the wire until the forward starts, so a timeout here still allows the old route. Sign-in and
+        // packing share one deadline, so together they take no longer than SIGN_IN_BUDGET.
+        let before_send = tokio::time::Instant::now() + SIGN_IN_BUDGET;
         let (atm, profile) =
-            tokio::time::timeout(SIGN_IN_BUDGET, self.session(agent, mediator_did))
+            tokio::time::timeout_at(before_send, self.session(agent, mediator_did))
                 .await
                 .map_err(|_| "timeout".to_string())??;
         let msg = Message::build(msg_id.to_string(), msg_type.to_string(), body)
@@ -311,8 +313,8 @@ impl Wire for AtmWire {
             .to(chat_did.to_string())
             .finalize();
         let packed = async {
-            let (packed, _) = tokio::time::timeout(
-                SIGN_IN_BUDGET,
+            let (packed, _) = tokio::time::timeout_at(
+                before_send,
                 atm.pack_encrypted(&msg, chat_did, Some(agent.did), Some(agent.did)),
             )
             .await
