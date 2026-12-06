@@ -37,19 +37,23 @@ fn now() -> DateTime<Utc> {
 
 #[test]
 fn the_reply_is_englishs_until_a_wording_is_reviewed() {
+    const FR: &str =
+        "Je suis un agent IA et je ne peux répondre qu'à la personne pour qui je travaille.";
+    const PT_BR: &str = "Sou um agente de IA e só posso responder à pessoa para quem trabalho.";
     assert_eq!(fixed_reply("en"), EN);
-    // fr and pt-br are PROPOSED in the vector: the reply stays English.
-    assert_eq!(fixed_reply("fr"), EN);
-    assert_eq!(fixed_reply("pt-br"), EN);
+    // fr and pt-br are reviewed in the vector: each is sent in its own locale.
+    assert_eq!(fixed_reply("fr"), FR);
+    assert_eq!(fixed_reply("pt-br"), PT_BR);
     assert_eq!(fixed_reply("de"), EN, "a locale not there at all");
-    // Control: once a wording is marked reviewed, it is the one sent.
+    // Control: a wording not marked reviewed is never sent; the reply stays English.
     let mut v: Value = serde_json::from_str(MESSAGES).unwrap();
-    v["source"]["fr"] = json!({ "reviewed": "2026-12-01" });
+    v["source"]["fr"] = json!("PROPOSED");
+    assert_eq!(reply_in(&v, "fr"), EN);
     assert_eq!(
-        reply_in(&v, "fr"),
-        "Je suis un agent IA et je ne peux répondre qu'à la personne pour qui je travaille."
+        reply_in(&v, "pt-br"),
+        PT_BR,
+        "only the unreviewed one falls back"
     );
-    assert_eq!(reply_in(&v, "pt-br"), EN, "only the reviewed one");
 }
 
 #[test]
@@ -204,7 +208,8 @@ async fn the_fixed_reply_goes_to_the_rooms_host_in_reply_to_the_mention_with_no_
     assert_eq!(payload["key"], fixed_reply_key(ROOM, "m1"));
     assert_eq!(
         payload["cleartext"],
-        json!({ "body": EN, "inReplyTo": { "key": "m1" } })
+        json!({ "body": fixed_reply("fr"), "inReplyTo": { "key": "m1" } }),
+        "in the owner's locale, now that its wording is reviewed"
     );
     let body = payload["cleartext"].to_string();
     assert!(!body.contains('@') && payload["cleartext"].get("mentions").is_none());

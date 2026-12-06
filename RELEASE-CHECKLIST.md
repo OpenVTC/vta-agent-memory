@@ -27,6 +27,6 @@ Fill in a row once its reader has approved the wording:
 <!-- release-gate:readers:begin -->
 | Locale | Reader | Approved | Wording |
 | ------ | ------ | -------- | ------- |
-| fr     |        |          | Je suis un agent IA et je ne peux répondre qu'à la personne pour qui je travaille. |
-| pt-br  |        |          | Sou um agente de IA e só posso responder à pessoa para quem trabalho. |
+| fr     | Glenn Gore | 2026-12-06 | Je suis un agent IA et je ne peux répondre qu'à la personne pour qui je travaille. |
+| pt-br  | Glenn Gore | 2026-12-06 | Sou um agente de IA e só posso responder à pessoa para quem trabalho. |
 <!-- release-gate:readers:end -->

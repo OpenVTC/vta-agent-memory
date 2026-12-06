@@ -45,8 +45,9 @@ crate's builder and check to every case.
 `src/connect/others/messages.json` (not under `tests/`, since the plugin sends it) is Keyring's
 `packages/core/src/modules/connected-agents/vectors/others-reply.json` copied unchanged, as of `05b2173cb` on
 `feat/agent-connect` (wallet pull request #1233's squash, which corrects the path its description gives for this
-copy; blob `0a7ad087b36720f293a9f18f67eacec48fe7f9c8`). Its `source` says
-which wordings are reviewed; `tests/connect_others.rs` holds that only a reviewed one is sent.
+copy; blob `0a7ad087b36720f293a9f18f67eacec48fe7f9c8`), with one change since: its `source` marks the fr and pt-br
+wordings reviewed on 2026-12-06, as recorded in `RELEASE-CHECKLIST.md`, and Keyring's copy takes the same change. Its
+`source` says which wordings are reviewed; `tests/connect_others.rs` holds that only a reviewed one is sent.
 
 `profile-record.json` is **produced here**, not copied: the agent's `memberProfile` record as this plugin writes it
 (RM6; plan step 7.15, §3.16), built from `vdc.json`'s grant and acceptance (its `source` names that file's blob).
