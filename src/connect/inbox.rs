@@ -128,6 +128,9 @@ pub enum Dropped {
     Envelope(Refusal),
     /// Chat text over [`MAX_TEXT_BYTES`].
     TextTooLong(usize),
+    /// A chat envelope whose payload `type` is `reaction`: an emoji on a message, not a message to the agent. Nothing
+    /// is kept and nothing wakes the agent.
+    Reaction,
 }
 
 /// What happened to a message that was taken.
@@ -240,6 +243,9 @@ impl Inbox {
             return Ok(Err(Dropped::KindNotTaken(kind)));
         }
         if is_kind(&kind, types::CHAT) {
+            if doc.pointer("/payload/type").and_then(Value::as_str) == Some("reaction") {
+                return Ok(Err(Dropped::Reaction));
+            }
             let text_len = doc
                 .pointer("/payload/content/text")
                 .and_then(Value::as_str)
