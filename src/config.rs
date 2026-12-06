@@ -270,6 +270,60 @@ impl Config {
         }
     }
 
+    /// [`to_agent_connect`](Self::to_agent_connect) for a long-running session that owns the agent's chat (`serve`
+    /// with a pairing, the headless daemon): the DIDComm connect keeps the mediator inbox instead of flushing it, so
+    /// what was queued while the agent was away (the owner's introduction, a grant, a chat, a room offer) arrives
+    /// through the live stream. Without this, the SDK's connect deletes every queued message before the stream opens.
+    pub fn to_agent_connect_keeping_inbox(&self) -> vta_sdk::agent_connect::AgentConnect {
+        self.to_agent_connect().keep_inbox()
+    }
+
+    /// Whether this identity is a paired agent's (`pair` mints its keys under `connect:`): its mediator mailbox
+    /// carries its owner's chat, introductions, grants and room offers, which only the process holding the chat may
+    /// take.
+    pub fn is_paired(&self) -> bool {
+        self.identity.session_key.starts_with("connect:")
+    }
+
+    /// The connect for a command, hook or tool that only needs the VTA's memory API and does not own the agent's chat
+    /// (`recall`, `list`, `export`, `doctor`, a standby `serve`).
+    ///
+    /// - **A paired agent: REST only.** Any mediator session here would lose the owner's mail: the default flushes the
+    ///   inbox at connect, and one that keeps it turns live delivery on, so the mediator hands the backlog and every
+    ///   new chat to a process that drops them (and takes the one socket per DID from the running `serve`). The SDK
+    ///   has no session that leaves the mailbox alone, so there is no mediator fallback.
+    /// - **Any other identity: the SDK's own choice**, as before agent connect: its mailbox carries nothing anybody
+    ///   waits for.
+    pub fn mailbox_free_connect(&self) -> vta_sdk::agent_connect::AgentConnect {
+        if self.is_paired() {
+            self.to_agent_connect()
+                .transport(vta_sdk::session::TransportChoice::Rest)
+        } else {
+            self.to_agent_connect()
+        }
+    }
+
+    /// Connect for the memory API only, leaving the agent's mailbox alone
+    /// ([`mailbox_free_connect`](Self::mailbox_free_connect)). A paired agent whose VTA cannot be reached over REST
+    /// gets an error saying where memory does work, never a mediator session that would eat its owner's messages.
+    pub async fn connect_without_mailbox(
+        &self,
+    ) -> Result<vta_sdk::client::VtaClient, vta_sdk::error::VtaError> {
+        let paired = self.is_paired();
+        self.mailbox_free_connect().connect().await.map_err(|e| {
+            if paired {
+                vta_sdk::error::VtaError::UnsupportedTransport(format!(
+                    "outside the process that holds this paired agent's chat, memory is reached over the VTA's REST \
+                     API, and that failed ({e}). A mediator session here would take the chat's socket and the \
+                     owner's queued messages with it, so none is opened. Use memory from the Claude Code session or \
+                     daemon that holds the chat."
+                ))
+            } else {
+                e
+            }
+        })
+    }
+
     /// The key this identity signs the memory records it saves with: the
     /// session's own `did:key` and private key, read from the session store.
     ///
@@ -404,6 +458,39 @@ mod tests {
         cfg.save(&path).unwrap();
         let err = Config::load(&path).unwrap_err();
         assert!(err.to_string().contains("upgrade the binary"), "{err}");
+    }
+
+    #[test]
+    fn only_the_chat_owning_connect_keeps_the_inbox() {
+        let cfg = agent_config();
+        assert!(cfg.to_agent_connect().connect_options.flush_inbox);
+        let keeping = cfg.to_agent_connect_keeping_inbox();
+        assert!(!keeping.connect_options.flush_inbox);
+        // Nothing else about the connect changes.
+        assert_eq!(
+            keeping.mode().unwrap(),
+            cfg.to_agent_connect().mode().unwrap()
+        );
+    }
+
+    #[test]
+    fn a_connect_that_does_not_own_the_chat_never_opens_a_paired_agents_mailbox() {
+        use vta_sdk::session::TransportChoice;
+        let mut paired = agent_config();
+        paired.identity.session_key = "connect:did:webvh:vta.example@link".into();
+        assert!(paired.is_paired());
+        // REST only: no mediator session, so no flush and no live delivery into a process that drops what it gets.
+        assert_eq!(
+            paired.mailbox_free_connect().transport,
+            TransportChoice::Rest
+        );
+        // Control: a memory agent that is not paired connects as it always did.
+        let plain = agent_config();
+        assert!(!plain.is_paired());
+        assert_eq!(
+            plain.mailbox_free_connect().transport,
+            plain.to_agent_connect().transport
+        );
     }
 
     #[test]

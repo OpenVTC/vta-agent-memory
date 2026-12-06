@@ -370,16 +370,15 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!(error = %e, "no OS keyring available; `pnm` session reuse will not work");
     }
 
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
-
     let cli = Cli::parse();
     let config_path = match &cli.config {
         Some(p) => p.clone(),
         None => Config::default_path()?,
     };
+    // stderr as `RUST_LOG` says, and the log file beside the config, so who connected as the agent can be read
+    // afterwards (`vta_agent_memory::logging`).
+    vta_agent_memory::logging::init(Some(&config_path));
+    tracing::info!(config = %config_path.display(), "started");
 
     match cli.command.unwrap_or(Command::Serve {
         room: false,
@@ -548,7 +547,7 @@ async fn open(config_path: &std::path::Path) -> anyhow::Result<(Config, Store)> 
     let cfg = Config::load(config_path)?;
     cfg.identity
         .ensure_permitted(operator_login_allowed_by_env())?;
-    let client = cfg.to_agent_connect().connect().await?;
+    let client = cfg.connect_without_mailbox().await?;
     // After connecting, which is what rotates a freshly enrolled key.
     let signer = match cfg.signer() {
         Ok(s) => s,
@@ -657,6 +656,11 @@ async fn serve(config_path: &std::path::Path, channel: bool) -> anyhow::Result<(
     } else {
         None
     };
+    // This serve owns the agent's chat: its mediator session keeps what was queued while it was away (before the
+    // owner connects, and before any memory call can open the session without it).
+    if paired.is_some() {
+        lazy.keep_inbox();
+    }
     // One outbox for the owner and `reply`: a refusal the owner hears stops `reply` too.
     let outbox = Arc::new(std::sync::Mutex::new(
         vta_agent_memory::connect::mediator::Outbox::new(),
@@ -763,6 +767,8 @@ async fn daemon(
         ),
     };
     let lazy = Arc::new(vta_agent_memory::lazy::LazyStore::new(config_path));
+    // The headless daemon owns the agent's chat (paired, checked above): keep what was queued while it was away.
+    lazy.keep_inbox();
     let outbox = Arc::new(std::sync::Mutex::new(
         vta_agent_memory::connect::mediator::Outbox::new(),
     ));
@@ -858,15 +864,45 @@ async fn daemon_reply(
         Err(e) => anyhow::bail!("the reply is held: {e:?}"),
     }
     let session_key = lazy.config().await?.identity.session_key.clone();
-    let (key, _) = agent_key(lazy, &session_key).await?;
+    let (key, did) = agent_key(lazy, &session_key).await?;
     let store = lazy.store().await?;
     let (id, doc) =
         envelope::chat_reply(&key, &introduced.chat_did, text, chrono::Utc::now()).await?;
-    store
-        .client()
-        .send_message(&introduced.chat_did, envelope::types::CHAT, doc)
-        .await
-        .map_err(|e| anyhow::anyhow!("the reply did not go: {e}"))?;
+    // With waking on, the reply goes by the route that learns its stored id and then asks the owner's mediator to ring
+    // the phone; if that route does not carry it, it goes the usual way.
+    let private_key = {
+        let cfg = lazy.config().await?;
+        vta_sdk::session::SessionStore::new(
+            &cfg.identity.service_name,
+            cfg.identity.sessions_dir.clone(),
+        )
+        .loaded_session(&session_key)
+        .map(|s| s.private_key_multibase)
+    };
+    let by_wake_route = match private_key {
+        Some(private_key_multibase) => {
+            vta_agent_memory::connect::wake::send_chat(
+                &vta_agent_memory::connect::wake::Agent {
+                    did: &did,
+                    private_key_multibase: &private_key_multibase,
+                },
+                &introduced.mediator_did,
+                &introduced.chat_did,
+                &id,
+                envelope::types::CHAT,
+                doc.clone(),
+            )
+            .await
+        }
+        None => false,
+    };
+    if !by_wake_route {
+        store
+            .client()
+            .send_message(&introduced.chat_did, envelope::types::CHAT, doc)
+            .await
+            .map_err(|e| anyhow::anyhow!("the reply did not go: {e}"))?;
+    }
     Ok(id)
 }
 
@@ -967,7 +1003,10 @@ async fn run_connect_owner(
             cfg.identity.vta_did.clone(),
             chrono::Utc::now(),
         )?
-        .with_agent_key(agent_key);
+        .with_agent_key(agent_key)
+        // This process runs the agent's session (`serve` holding the chat, or `daemon`): it alone tells Keyring the
+        // agent is there.
+        .with_heartbeat();
         let mut refusals = owner::Refusals(outbox.clone());
         let mut source = ServeSession {
             lazy,
@@ -1376,7 +1415,7 @@ async fn doctor(config_path: &std::path::Path) -> anyhow::Result<()> {
     cfg.identity
         .ensure_permitted(operator_login_allowed_by_env())?;
 
-    let client = cfg.to_agent_connect().connect().await?;
+    let client = cfg.connect_without_mailbox().await?;
     println!("transport   {:?}", client.trust_task_transport());
 
     let signer = match cfg.signer() {

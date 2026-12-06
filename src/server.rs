@@ -382,11 +382,29 @@ impl MemoryMcp {
             envelope::chat_reply(&key, &introduced.chat_did, &p.text, chrono::Utc::now())
                 .await
                 .map_err(to_mcp)?;
-        store
-            .client()
-            .send_message(&introduced.chat_did, envelope::types::CHAT, doc)
-            .await
-            .map_err(|e| McpError::internal_error(format!("the reply did not go: {e}"), None))?;
+        // With waking on, the reply goes by the route that learns its stored id and then asks the owner's mediator to
+        // ring the phone; if that route does not carry it, it goes the usual way.
+        let by_wake_route = crate::connect::wake::send_chat(
+            &crate::connect::wake::Agent {
+                did: &session.client_did,
+                private_key_multibase: &session.private_key_multibase,
+            },
+            &introduced.mediator_did,
+            &introduced.chat_did,
+            &id,
+            envelope::types::CHAT,
+            doc.clone(),
+        )
+        .await;
+        if !by_wake_route {
+            store
+                .client()
+                .send_message(&introduced.chat_did, envelope::types::CHAT, doc)
+                .await
+                .map_err(|e| {
+                    McpError::internal_error(format!("the reply did not go: {e}"), None)
+                })?;
+        }
         // Handed to the mediator, which can still refuse it: a refusal arrives as a `send-refused` channel event.
         ok_json(serde_json::json!({
             "sent": id,
