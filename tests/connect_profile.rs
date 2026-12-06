@@ -20,7 +20,8 @@ use vta_sdk::trust_task_proof::TrustTaskVmResolver;
 use vta_sdk::trust_task_sign::{HolderKey, build_signed_with};
 
 const ROOM: &str = "did:webvh:QmRoom:rooms.example";
-const ENDPOINT: &str = "https://host.example/trust-tasks";
+/// The base the host DID advertises; the plugin posts to it with `/trust-tasks` appended.
+const BASE: &str = "https://host.example/v1";
 /// The generator's pinned seed for `vdc.json`'s `agentDid`, as `tests/connect_vdc.rs` has it.
 const AGENT_SEED_HEX: &str = "2e300a2408279dc78cb144e112d487702331be147d7967296288bb49ecd02491";
 
@@ -184,7 +185,7 @@ impl FakeHost {
     fn new(signer: HolderKey, agent_did: &str) -> Self {
         Self {
             document: json!({ "id": signer.holder_did(), "service": [
-                { "id": "#tt", "type": "TrustTaskHTTPS", "serviceEndpoint": ENDPOINT } ] }),
+                { "id": "#tt", "type": "TrustTaskHTTPS", "serviceEndpoint": BASE } ] }),
             signer,
             answer_to: agent_did.into(),
             unreachable: RefCell::new(false),
@@ -530,9 +531,16 @@ async fn a_failure_that_may_pass_is_tried_again_and_a_host_refusal_is_not() {
         vec![(ROOM.to_string(), "host-unreachable".to_string())]
     );
     *vta.listed.borrow_mut() = Err(());
-    let pass = write_pending(&s.config, &vta, &s.host, &s.agent, now())
-        .await
-        .unwrap();
+    // After the first wait (30 s).
+    let pass = write_pending(
+        &s.config,
+        &vta,
+        &s.host,
+        &s.agent,
+        now() + chrono::Duration::seconds(30),
+    )
+    .await
+    .unwrap();
     assert!(pass.failed[0].1.starts_with("profile-unreadable"));
     *vta.listed.borrow_mut() = Ok(Some(vec![
         "kind".into(),
@@ -541,9 +549,16 @@ async fn a_failure_that_may_pass_is_tried_again_and_a_host_refusal_is_not() {
     ]));
     *s.host.unreachable.borrow_mut() = false;
     *s.host.refuse.borrow_mut() = Some("rooms/records/put:invalidRecord".into());
-    let pass = write_pending(&s.config, &vta, &s.host, &s.agent, now())
-        .await
-        .unwrap();
+    // After the second wait (60 s more).
+    let pass = write_pending(
+        &s.config,
+        &vta,
+        &s.host,
+        &s.agent,
+        now() + chrono::Duration::seconds(90),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         pass.settled,
         vec![(
@@ -554,11 +569,85 @@ async fn a_failure_that_may_pass_is_tried_again_and_a_host_refusal_is_not() {
         )]
     );
     // Refused: not sent again until the next offer or re-issue.
-    let pass = write_pending(&s.config, &vta, &s.host, &s.agent, now())
-        .await
-        .unwrap();
+    let pass = write_pending(
+        &s.config,
+        &vta,
+        &s.host,
+        &s.agent,
+        now() + chrono::Duration::seconds(91),
+    )
+    .await
+    .unwrap();
     assert_eq!(pass, profile::Pass::default());
     assert_eq!(s.host.posts.borrow().len(), 1);
+}
+
+#[test]
+fn the_wait_after_a_failed_name_write_doubles_from_30_seconds_to_10_minutes() {
+    let secs = |n| profile::retry_delay(n).num_seconds();
+    assert_eq!(
+        [secs(1), secs(2), secs(3), secs(4), secs(5), secs(6)],
+        [30, 60, 120, 240, 480, 600]
+    );
+    assert_eq!(secs(7), 600);
+    assert_eq!(secs(1000), 600, "no overflow, never past 10 minutes");
+    assert_eq!(secs(0), 30);
+}
+
+#[tokio::test]
+async fn a_failing_name_write_backs_off_instead_of_being_tried_every_pass() {
+    let s = setup();
+    let vta = FakeVta::listing(&["kind", "memberProfile", "delegation"]);
+    *s.host.unreachable.borrow_mut() = true;
+    let mut tried = Vec::new();
+    // A pass every 5 s for 20 minutes.
+    for step in 0..240i64 {
+        let at = now() + chrono::Duration::seconds(step * 5);
+        let before = *vta.asked.borrow();
+        write_pending(&s.config, &vta, &s.host, &s.agent, at)
+            .await
+            .unwrap();
+        if *vta.asked.borrow() > before {
+            tried.push(step * 5);
+        }
+    }
+    // 0, +30, +60, +120, +240, +480, then every 600 s: 0, 30, 90, 210, 450, 930, then 1530 is past 1200.
+    assert_eq!(tried, vec![0, 30, 90, 210, 450, 930]);
+    assert!(
+        s.host.posts.borrow().is_empty(),
+        "the host was unreachable throughout"
+    );
+    // A new offer is a new try at once, whatever the wait.
+    let chat = s.chat.clone();
+    let host = s.host.signer.holder_did().to_string();
+    let handle = fixture("profile-record.json")["handleToMention"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    offer(&s.config, &chat, &host, Some(&handle), 2);
+    let before = *vta.asked.borrow();
+    write_pending(
+        &s.config,
+        &vta,
+        &s.host,
+        &s.agent,
+        now() + chrono::Duration::seconds(1195),
+    )
+    .await
+    .unwrap();
+    assert!(*vta.asked.borrow() > before);
+    // Control: once the host answers, the room settles and the wait is forgotten.
+    *s.host.unreachable.borrow_mut() = false;
+    let pass = write_pending(
+        &s.config,
+        &vta,
+        &s.host,
+        &s.agent,
+        now() + chrono::Duration::seconds(5000),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pass.settled.len(), 1);
 }
 
 #[tokio::test]

@@ -21,7 +21,7 @@
 //! like any other row. What was kept for that key stays (an older name, or none), and the newer version is learned
 //! only when that record changes again. Holding the watermark until the host gives it was weighed and refused: a host
 //! that kept refusing one record would hand the room's same mentions back on every pass, so their fixed replies and
-//! the owner's reports would repeat once each hour's limit lapsed, with several times the host traffic, and a record
+//! the owner's reports would repeat on every pass, with several times the host traffic, and a record
 //! refused long enough would stop new mentions being read at all. A stale name only changes how the owner's report
 //! names a member; who wrote a post is always the host-recorded author.
 

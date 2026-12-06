@@ -250,6 +250,14 @@ pub enum Handled {
     /// A `room-offer` the inbox kept whose registry write failed: the line is kept, and the offer is applied again
     /// from it when the owner next opens.
     RoomOfferNotRecorded(super::inbox::Event, String),
+    /// A `room-withdraw` the inbox kept, and what became of it.
+    RoomWithdraw(
+        super::inbox::Event,
+        Result<super::room_offer::WithdrawOutcome, super::room_offer::OfferRefusal>,
+    ),
+    /// A `room-withdraw` the inbox kept whose registry write failed: the line is kept, and it is applied again from it
+    /// when the owner next opens.
+    RoomWithdrawNotRecorded(super::inbox::Event, String),
 }
 
 /// What became of a VDC grant the inbox kept (plan §11 Q7(b): the grant and its acceptance travel over the chat).
@@ -443,10 +451,27 @@ impl Owner {
                 return;
             }
         };
-        for event in events.iter().filter(|e| {
-            super::envelope::base_type(&e.kind) == "keyring/agent/room-offer"
-                && e.issuer == chat_did
-        }) {
+        // Offers and withdrawals together, oldest first: each is ordered against the room's record by its own `issuedAt`,
+        // so a withdrawal is not undone by an older offer applied again.
+        let mut ordered: Vec<&super::inbox::Event> = events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    super::envelope::base_type(&e.kind),
+                    "keyring/agent/room-offer" | "keyring/agent/room-withdraw"
+                ) && e.issuer == chat_did
+            })
+            .collect();
+        ordered.sort_by_key(|e| e.issued_at);
+        for event in ordered {
+            if super::envelope::base_type(&event.kind) == "keyring/agent/room-withdraw" {
+                if event.issued_at.is_some()
+                    && let Err(e) = self.apply_room_withdraw(event)
+                {
+                    tracing::warn!(seq = event.seq, error = %e, "a kept room withdrawal is still not recorded; it is tried again at the next start");
+                }
+                continue;
+            }
             // A line kept before the inbox kept `issuedAt` cannot be ordered, so it is not applied again.
             if event.issued_at.is_none() {
                 tracing::debug!(
@@ -518,10 +543,38 @@ impl Owner {
                         Err(e) => Handled::RoomOfferNotRecorded(event, e.to_string()),
                     }
                 }
+                Ok(Taken::Kept(event))
+                    if super::envelope::base_type(&event.kind) == "keyring/agent/room-withdraw" =>
+                {
+                    match self.apply_room_withdraw(&event) {
+                        Ok(outcome) => Handled::RoomWithdraw(event, outcome),
+                        Err(e) => Handled::RoomWithdrawNotRecorded(event, e.to_string()),
+                    }
+                }
                 Ok(taken) => Handled::Taken(taken),
                 Err(dropped) => Handled::Dropped(dropped),
             },
         )
+    }
+
+    /// Take the room a kept `room-withdraw` names out of the registry. The inbox has already proved the message
+    /// `chatDid`'s (the pairing's owner side, as for every control message); the registry only touches a room that
+    /// same `chatDid` offered.
+    fn apply_room_withdraw(
+        &self,
+        event: &super::inbox::Event,
+    ) -> anyhow::Result<Result<super::room_offer::WithdrawOutcome, super::room_offer::OfferRefusal>>
+    {
+        let payload = event
+            .payload
+            .as_ref()
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let issued_at = event
+            .issued_at
+            .ok_or_else(|| anyhow::anyhow!("a room withdrawal kept without its issuedAt"))?;
+        super::room_offer::withdraw(&self.config_path, &payload, &event.issuer, issued_at)
     }
 
     /// Record a kept `room-offer` in the room registry ([`super::room_offer`]), against the memories this agent's
@@ -721,6 +774,20 @@ impl InboundSink for Owner {
                         ?refusal,
                         "inbox: kept a room offer, and did not take it"
                     )
+                }
+                Ok(Handled::RoomWithdraw(e, Ok(outcome))) => {
+                    tracing::info!(seq = e.seq, "inbox: kept a room withdrawal");
+                    log_withdrawal(&outcome)
+                }
+                Ok(Handled::RoomWithdraw(e, Err(refusal))) => {
+                    tracing::warn!(
+                        seq = e.seq,
+                        refused = refusal.code(),
+                        "inbox: kept a room withdrawal, and did not take it"
+                    )
+                }
+                Ok(Handled::RoomWithdrawNotRecorded(e, why)) => {
+                    tracing::warn!(seq = e.seq, %why, "inbox: kept a room withdrawal, not yet recorded; it is applied again at the next start")
                 }
                 Ok(Handled::Vdc(e, outcome)) => {
                     tracing::warn!(
@@ -930,6 +997,22 @@ pub async fn run_reconnecting<S: SessionSource>(
         wait = next_backoff(wait, source.now().saturating_duration_since(started));
         tracing::warn!(%why, wait_secs = wait.as_secs(), "the agent's mediator session is down; reconnecting");
         source.sleep(wait).await;
+    }
+}
+
+/// What a withdrawal did, for the log: the stage and a short tag of the room, never its id or any content.
+fn log_withdrawal(outcome: &super::room_offer::WithdrawOutcome) {
+    use super::room_offer::{WithdrawOutcome, room_tag};
+    match outcome {
+        WithdrawOutcome::Removed { room_id } => {
+            tracing::info!(room = %room_tag(room_id), "a room was withdrawn: the agent no longer reads or answers there")
+        }
+        WithdrawOutcome::Unknown { room_id } => {
+            tracing::info!(room = %room_tag(room_id), "a room withdrawal named a room that is not recorded: nothing changed")
+        }
+        WithdrawOutcome::Ignored { room_id } => {
+            tracing::info!(room = %room_tag(room_id), "a room withdrawal is older than the room's offer: nothing changed")
+        }
     }
 }
 

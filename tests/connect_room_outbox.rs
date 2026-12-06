@@ -22,7 +22,10 @@ const CHAT: &str = "did:key:z6MkmYfXi4nM8PKsWHzYSta1cwf4pXwXwFWjc8SpqEoRC8XA";
 const EARLIER_CHAT: &str = "did:key:z6MkiCYBdNEg4Mi2tLFFt2RXjDZbechGkR4UbYu1ZL7JqFYh";
 const OWNER: &str = "did:key:z6MkmPWFdqsD1P8hwxfqenM967xtrcCvBh59yAybUV4qJqHC";
 const ROOM: &str = "did:webvh:QmRoom:rooms.example";
-const ENDPOINT: &str = "https://host.example/trust-tasks";
+/// The base the host DID advertises; the plugin posts to it with `/trust-tasks` appended.
+const BASE: &str = "https://host.example/v1";
+/// Where the plugin posts.
+const ENDPOINT: &str = "https://host.example/v1/trust-tasks";
 
 fn now() -> DateTime<Utc> {
     DateTime::parse_from_rfc3339("2026-11-29T12:00:00Z")
@@ -126,7 +129,7 @@ impl FakeHost {
     fn new(host: Party, agent_did: &str) -> Self {
         Self {
             document: json!({ "id": host.did, "service": [
-                { "id": "#tt", "type": "TrustTaskHTTPS", "serviceEndpoint": ENDPOINT } ] }),
+                { "id": "#tt", "type": "TrustTaskHTTPS", "serviceEndpoint": BASE } ] }),
             signer: host,
             answer_to: agent_did.into(),
             unreachable: RefCell::new(false),
@@ -572,27 +575,21 @@ fn a_reply_to_another_members_mention_is_queued_only_while_answers_other_people_
 }
 
 #[test]
-fn a_reply_to_another_member_mentions_nobody_and_is_held_to_the_fixed_replys_limits() {
+fn a_reply_to_another_member_mentions_nobody() {
     let (_dir, config) = offered_room("did:key:z6MkHost");
     answers_others(&config, true);
     let first = other_mention(&config, "s1");
     let queued = queue_reply(&config, &first, "Ask @other-agent-9x2 instead.", now())
         .unwrap()
         .unwrap();
-    // No ASCII `@`, so the reply is no mention of the other agent, and two agents cannot answer each other forever.
+    // No ASCII `@`, so the reply is no mention of the other agent, and two agents cannot keep naming each other.
     assert!(!queued.text.contains('@'), "{}", queued.text);
     assert!(
         !vta_agent_memory::connect::mentions::mentions_handle(&queued.text, "other-agent-9x2"),
         "{}",
         queued.text
     );
-    // The same author in the same room again within the hour: held back.
-    let second = other_mention(&config, "s2");
-    assert!(matches!(
-        queue_reply(&config, &second, "Hello again.", now()).unwrap(),
-        Err(QueueRefusal::Limited(_))
-    ));
-    // Control: the owner's own mention keeps its `@` and no limit applies.
+    // Control: the owner's own mention keeps its `@`.
     let owners = mention(&config, "m1", CHAT);
     let mine = queue_reply(&config, &owners, "Cc @notes-helper-7f3k.", now())
         .unwrap()
@@ -846,4 +843,73 @@ fn another_members_line_whose_id_is_not_a_digest_is_not_shown_as_it_is() {
         queue_reply(&config, "room-other:unreadable", "Hello.", now()).unwrap(),
         Err(QueueRefusal::NoSuchMention)
     );
+}
+
+// --- timing: a queued reply is written at once, on the one connection ------------------------------------------------
+
+#[tokio::test]
+async fn a_reply_queued_between_passes_is_written_within_a_second_not_at_the_next_pass() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use vta_agent_memory::connect::room_poll::{Linked, run_rooms};
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    let h = FakeHost::new(host, &agent.did);
+    let line = mention(&config, "m1", CHAT);
+    let links = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let (key, did) = (agent.key.clone(), agent.did.clone());
+    tokio::join!(
+        run_rooms(
+            &config,
+            &h,
+            &stop,
+            // An hour between passes: only the first pass happens in this test.
+            std::time::Duration::from_secs(3600),
+            || {
+                links.fetch_add(1, Ordering::SeqCst);
+                let (key, did) = (key.clone(), did.clone());
+                async move {
+                    Ok(Linked {
+                        vta: FakeVta,
+                        key,
+                        agent_did: did,
+                    })
+                }
+            }
+        ),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            queue_reply(&config, &line, "Done.", now())
+                .unwrap()
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+            stop.store(true, Ordering::SeqCst);
+        }
+    );
+    // The first pass's own read requests are posts too: count the reply's record.
+    let written: Vec<_> = h
+        .posts
+        .borrow()
+        .iter()
+        .filter(|p| p.1["payload"]["cleartext"]["body"] == "Done.")
+        .cloned()
+        .collect();
+    assert_eq!(written.len(), 1, "written without waiting for a pass");
+    // The first pass, then one connection for the drain: not one per second.
+    assert_eq!(links.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_reply_is_new_only_above_the_cursor_and_what_was_already_tried() {
+    use vta_agent_memory::connect::room_outbox::queued_since;
+    let (_dir, config) = offered_room("did:key:z6MkHost");
+    assert_eq!(queued_since(&config, 0), None, "nothing queued");
+    let line = mention(&config, "m1", CHAT);
+    queue_reply(&config, &line, "one", now()).unwrap().unwrap();
+    assert_eq!(queued_since(&config, 0), Some(1));
+    // Control: already tried (a host that was unreachable) is not new again.
+    assert_eq!(queued_since(&config, 1), None);
+    let line2 = mention(&config, "m2", CHAT);
+    queue_reply(&config, &line2, "two", now()).unwrap().unwrap();
+    assert_eq!(queued_since(&config, 1), Some(2));
 }

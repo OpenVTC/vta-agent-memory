@@ -23,6 +23,12 @@ use serde_json::{Map, Value};
 
 use super::mentions::{self, MentionMatch};
 
+/// The prefix of the record key an agent's fixed reply to another member's mention is written under (plan §3.13). The
+/// key is the marker: unlike a body member, it survives a room profile that lists no extra `recordMembers`, and a
+/// person's client cannot choose it. A reply whose own record carries it is an agent's automatic answer, never a
+/// person's, so it does not wake an agent by the reply link.
+pub const FIXED_REPLY_KEY_PREFIX: &str = "fixed-reply-";
+
 /// A room record as the reader has it: the host's listing (`rooms/records/list`) and, for a live record, its body
 /// (`rooms/records/get`).
 #[derive(Debug, Clone, PartialEq)]
@@ -49,6 +55,8 @@ pub struct Reader<'a> {
     pub owner_persona_did: &'a str,
     /// The handle from Keyring's `settings`; `None` until Keyring has sent one.
     pub handle: Option<&'a str>,
+    /// The keys of the agent's own records in this room ([`super::room_own`]), so a reply to one is a trigger.
+    pub own_keys: Option<&'a std::collections::BTreeSet<String>>,
 }
 
 /// Why a record was dropped before matching.
@@ -65,6 +73,9 @@ pub enum DropReason {
     },
     TextNotAString,
     TextTooLong,
+    /// A reply (by the reply link only) to the agent's own record that is itself an agent's fixed reply
+    /// ([`FIXED_REPLY_KEY_PREFIX`]): two agents answering each other must not wake each other.
+    AgentFixedReply,
 }
 
 impl DropReason {
@@ -77,6 +88,7 @@ impl DropReason {
             Self::Rewritten { .. } => "rewritten",
             Self::TextNotAString => "text-not-a-string",
             Self::TextTooLong => "text-too-long",
+            Self::AgentFixedReply => "agent-fixed-reply",
         }
     }
 }
@@ -135,7 +147,15 @@ pub fn on_record(record: &RoomRecord, reader: &Reader<'_>) -> RoomEvent {
     if text.len() > super::inbox::MAX_TEXT_BYTES {
         return RoomEvent::Dropped(DropReason::TextTooLong);
     }
-    let how = mentions::matches(body, reader.handle, reader.agent_did);
+    let mut how = mentions::matches(body, reader.handle, reader.agent_did);
+    if how == MentionMatch::None && replies_to_own_record(body, reader) {
+        // A reply to the agent's own message is addressed to it, whoever in the room wrote it. The agent cannot answer
+        // itself: its own records (and so its replies to its own records) were dropped above by DID, before this point.
+        if record.key.starts_with(FIXED_REPLY_KEY_PREFIX) {
+            return RoomEvent::Dropped(DropReason::AgentFixedReply);
+        }
+        how = MentionMatch::Reply;
+    }
     if how == MentionMatch::None {
         return RoomEvent::NotForMe;
     }
@@ -155,4 +175,18 @@ pub fn on_record(record: &RoomRecord, reader: &Reader<'_>) -> RoomEvent {
             how,
         }
     }
+}
+
+/// Whether `body`'s `inReplyTo` (a record reference `{ key, version? }`, kept by the host only where the room's profile
+/// lists `inReplyTo` in `recordMembers`) names one of the agent's own records. Nothing else is read: a room whose
+/// profile lacks `inReplyTo` carries no reply link, and a bare string is not a reference Keyring writes.
+fn replies_to_own_record(body: &Map<String, Value>, reader: &Reader<'_>) -> bool {
+    let Some(own) = reader.own_keys else {
+        return false;
+    };
+    body.get("inReplyTo")
+        .and_then(Value::as_object)
+        .and_then(|r| r.get("key"))
+        .and_then(Value::as_str)
+        .is_some_and(|key| own.contains(key))
 }

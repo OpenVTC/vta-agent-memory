@@ -100,6 +100,42 @@ pub trait HostPort {
     fn resolver(&self) -> &TrustTaskVmResolver;
 }
 
+/// How long a host's DID document is kept before it is resolved again. Hosts rarely move their endpoint; if one does, the
+/// first failed POST drops the kept documents ([`DocCache::clear`]), so the wait is a bound, not a delay.
+pub const HOST_DOCUMENT_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Resolved host DID documents kept for [`HOST_DOCUMENT_TTL`], so a pass (and each write) does not resolve the same
+/// host again. The clock is passed in so the expiry is testable.
+#[derive(Default)]
+pub struct DocCache {
+    kept: std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Value)>>,
+}
+
+impl DocCache {
+    /// The document kept for `host_did`, if it was kept less than `ttl` before `now`.
+    pub fn get(
+        &self,
+        host_did: &str,
+        now: std::time::Instant,
+        ttl: std::time::Duration,
+    ) -> Option<Value> {
+        let kept = self.kept.lock().ok()?;
+        let (at, doc) = kept.get(host_did)?;
+        (now.saturating_duration_since(*at) < ttl).then(|| doc.clone())
+    }
+    pub fn put(&self, host_did: &str, now: std::time::Instant, doc: Value) {
+        if let Ok(mut kept) = self.kept.lock() {
+            kept.insert(host_did.to_string(), (now, doc));
+        }
+    }
+    /// Forget every kept document: a request to a host failed, so what was kept may name a moved endpoint.
+    pub fn clear(&self) {
+        if let Ok(mut kept) = self.kept.lock() {
+            kept.clear();
+        }
+    }
+}
+
 /// The real host port: the SDK's shared DID resolver in local mode (never a resolver service named by the
 /// environment), and its hardened foreign-fetch client.
 pub struct NetworkHost {
@@ -107,6 +143,8 @@ pub struct NetworkHost {
     /// The DID client built when the port started, under the host policy of that moment, and the only one its
     /// document lookups use.
     did: affinidi_did_resolver_cache_sdk::DIDCacheClient,
+    /// Host documents kept for [`HOST_DOCUMENT_TTL`], dropped when a request to a host fails.
+    documents: DocCache,
 }
 
 impl NetworkHost {
@@ -123,6 +161,7 @@ impl NetworkHost {
         Ok(Self {
             resolver: TrustTaskVmResolver::new(did.clone()),
             did,
+            documents: DocCache::default(),
         })
     }
 }
@@ -151,9 +190,29 @@ impl HostPort for NetworkHost {
                     .into(),
             );
         }
-        self.lookup(host_did).await
+        let now = std::time::Instant::now();
+        if let Some(doc) = self.documents.get(host_did, now, HOST_DOCUMENT_TTL) {
+            return Ok(doc);
+        }
+        let doc = self.lookup(host_did).await?;
+        self.documents.put(host_did, now, doc.clone());
+        Ok(doc)
     }
     async fn post(&self, url: &str, body: String) -> Result<String, String> {
+        let posted = self.post_once(url, body).await;
+        if posted.is_err() {
+            // The endpoint a kept document names may have moved: resolve afresh on the next try.
+            self.documents.clear();
+        }
+        posted
+    }
+    fn resolver(&self) -> &TrustTaskVmResolver {
+        &self.resolver
+    }
+}
+
+impl NetworkHost {
+    async fn post_once(&self, url: &str, body: String) -> Result<String, String> {
         let answer = vta_sdk::http::foreign_fetch_client()
             .post(url)
             .header("content-type", "application/json")
@@ -161,13 +220,11 @@ impl HostPort for NetworkHost {
             .send()
             .await
             .map_err(|e| format!("the room host did not answer: {e}"))?;
-        answer
-            .text()
-            .await
-            .map_err(|e| format!("the room host's answer could not be read: {e}"))
-    }
-    fn resolver(&self) -> &TrustTaskVmResolver {
-        &self.resolver
+        let status = answer.status().as_u16();
+        let text = answer.text().await.map_err(|e| {
+            format!("the room host's answer could not be read (HTTP {status}): {e}")
+        })?;
+        post_outcome(url, status, text)
     }
 }
 
@@ -215,8 +272,31 @@ impl WriteRefusal {
     }
 }
 
-/// D52's second bound: the `TrustTaskHTTPS` service endpoint the host DID's document names, as a string; `None` when
-/// it names none, or more than one.
+/// What a POST's HTTP status and body come to. A 2xx body is the answer. A non-2xx response whose body is a JSON object
+/// still goes on as the answer, because the host's own refusals are signed Trust Task error documents (HTTPS binding
+/// section 4, for example a 400) and `check_answer` verifies them and names their code. Any other non-2xx response (a 405
+/// with no body, a proxy's 502, a bare 401) has no document to verify: it is an error naming the status. The status is
+/// logged, never a body or a payload.
+pub fn post_outcome(url: &str, status: u16, text: String) -> Result<String, String> {
+    if (200..300).contains(&status) {
+        tracing::debug!(status, "the room host answered");
+        return Ok(text);
+    }
+    tracing::warn!(status, "the room host answered with a non-success status");
+    let is_document = serde_json::from_str::<Value>(&text).is_ok_and(|v| v.is_object());
+    if is_document {
+        Ok(text)
+    } else {
+        Err(format!(
+            "the room host refused the request: HTTP {status} from {url}, with no Trust Task answer"
+        ))
+    }
+}
+
+/// D52's second bound: the URL a Trust Task is POSTed to for the `TrustTaskHTTPS` service the host DID's document names;
+/// `None` when it names none, or more than one. The advertised `serviceEndpoint` is the Trust-Task base (HTTPS binding
+/// 0.3 section 6.1: `<serviceEndpoint>` + `/trust-tasks`, a trailing `/` ignored), so the URL is the base with
+/// `/trust-tasks` appended, unless the base already ends in `/trust-tasks`, which is tolerated rather than doubled.
 pub fn trust_task_endpoint(document: &Value) -> Option<String> {
     let services = document.get("service")?.as_array()?;
     let named: Vec<String> = services
@@ -234,8 +314,19 @@ pub fn trust_task_endpoint(document: &Value) -> Option<String> {
         })
         .collect();
     match named.as_slice() {
-        [one] => Some(one.clone()),
+        [one] => Some(compose_trust_task_url(one)),
         _ => None,
+    }
+}
+
+/// The Trust-Task base with `/trust-tasks` appended (binding 0.3 section 6.1): a trailing `/` on the base is dropped
+/// first, and a base that already ends in `/trust-tasks` is left as it is.
+pub fn compose_trust_task_url(base: &str) -> String {
+    let base = base.trim_end_matches('/');
+    if base.ends_with("/trust-tasks") {
+        base.to_string()
+    } else {
+        format!("{base}/trust-tasks")
     }
 }
 

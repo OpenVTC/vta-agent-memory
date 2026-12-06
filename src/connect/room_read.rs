@@ -60,8 +60,13 @@ pub const LIST: &str = "https://trusttasks.org/spec/rooms/records/list/0.8";
 pub const ORDER: &str = "oldestFirst";
 /// One record with its body.
 pub const GET: &str = "https://trusttasks.org/spec/rooms/records/get/0.3";
-/// How often each room is polled.
+/// How often each room is polled while nothing is going on.
 pub const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+/// How often each room is polled while a conversation is live (see [`LIVE_WINDOW`]).
+pub const LIVE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long after a mention was read or a reply was written the poll stays at [`LIVE_POLL_INTERVAL`]. Each new mention
+/// or reply starts the window again.
+pub const LIVE_WINDOW: std::time::Duration = std::time::Duration::from_secs(3 * 60);
 /// Records asked for per page.
 pub const PAGE_LIMIT: u64 = 100;
 /// Pages read in one poll before the room is taken as a new baseline.
@@ -167,6 +172,24 @@ pub fn place(config_path: &Path, room_id: &str) -> Option<RoomPlace> {
     load_places(config_path).rooms.remove(room_id)
 }
 
+/// Forget `room_id`'s place, so the room, if offered again, starts a new baseline (which delivers nothing).
+pub fn forget(config_path: &Path, room_id: &str) -> anyhow::Result<()> {
+    let mut places = load_places(config_path);
+    if places.rooms.remove(room_id).is_none() {
+        return Ok(());
+    }
+    let path = state_path(config_path);
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    crate::config::write_owner_only(&tmp, &serde_json::to_string_pretty(&places)?)?;
+    std::fs::rename(&tmp, &path).inspect_err(|_| {
+        std::fs::remove_file(&tmp).ok();
+    })?;
+    crate::config::sync_folder_of(&path)?;
+    Ok(())
+}
+
 /// What one poll read.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Polled {
@@ -185,6 +208,9 @@ pub struct Polled {
     pub complete: bool,
     /// Listed records whose body the host would not give, with its code. Passed over.
     pub unread: Vec<(String, String)>,
+    /// The keys of the agent's own live records in the listing, of a baseline too, for [`super::room_own`]: a reply
+    /// to one is addressed to the agent.
+    pub own_keys: Vec<String>,
 }
 
 /// Move `polled.room_id`'s watermark to `polled.through`, once the caller has handled what it read.
@@ -422,6 +448,14 @@ pub async fn poll(
         baseline,
         complete,
         unread: Vec::new(),
+        own_keys: listed
+            .iter()
+            .filter(|m| {
+                text(m, "createdBy").as_deref() == Some(agent_did)
+                    && text(m, "status").as_deref() != Some("retracted")
+            })
+            .filter_map(|m| text(m, "key"))
+            .collect(),
     };
     if !complete {
         tracing::info!(room = %room_id, pages = MAX_PAGES, through, "the room changed by more than a poll reads; what was read is delivered and the next poll continues from it");

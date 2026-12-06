@@ -204,6 +204,7 @@ fn reader() -> Reader<'static> {
         agent_did: AGENT,
         owner_persona_did: OWNER,
         handle: Some(HANDLE),
+        own_keys: None,
     }
 }
 
@@ -380,4 +381,84 @@ fn a_structured_mention_by_the_owner_is_an_owner_mention() {
             ..
         }
     ));
+}
+
+// --- a reply to the agent's own record --------------------------------------------------------------------------------
+
+fn reply(created_by: &str, in_reply_to: Value) -> RoomRecord {
+    let mut r = record(Some(created_by), "thanks, and the second part?");
+    r.cleartext
+        .as_mut()
+        .unwrap()
+        .insert("inReplyTo".into(), in_reply_to);
+    r
+}
+
+fn reader_with<'a>(own: &'a std::collections::BTreeSet<String>) -> Reader<'a> {
+    Reader {
+        own_keys: Some(own),
+        ..reader()
+    }
+}
+
+#[test]
+fn a_reply_to_the_agents_own_record_is_a_mention_from_the_owner_or_anyone_else() {
+    let own: std::collections::BTreeSet<String> = ["agent-rec".to_string()].into();
+    let r = reader_with(&own);
+    // Keyring's reference: `{ key, version }`.
+    let got = on_record(
+        &reply(OWNER, json!({ "key": "agent-rec", "version": 3 })),
+        &r,
+    );
+    assert!(
+        matches!(
+            got,
+            RoomEvent::OwnerMention {
+                how: MentionMatch::Reply,
+                ..
+            }
+        ),
+        "{got:?}"
+    );
+    // Controls: another record, a bare string, no link at all, and the agent's keys unknown.
+    for not in [
+        reply(OWNER, json!({ "key": "someone-elses" })),
+        reply(OWNER, json!("agent-rec")),
+        record(Some(OWNER), "no reply link"),
+    ] {
+        assert_eq!(on_record(&not, &r), RoomEvent::NotForMe, "{not:?}");
+    }
+    assert_eq!(
+        on_record(&reply(OWNER, json!({ "key": "agent-rec" })), &reader()),
+        RoomEvent::NotForMe,
+        "no own keys known"
+    );
+    // Any other member's reply counts too: it reaches the agent as someone else's mention, not the owner's.
+    let got = on_record(&reply(STRANGER, json!({ "key": "agent-rec" })), &r);
+    assert!(
+        matches!(
+            got,
+            RoomEvent::OtherMention {
+                how: MentionMatch::Reply,
+                ..
+            }
+        ),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn the_agent_never_answers_its_own_record_or_its_own_reply_to_itself() {
+    let own: std::collections::BTreeSet<String> = ["agent-rec".to_string()].into();
+    let r = reader_with(&own);
+    let got = on_record(&reply(AGENT, json!({ "key": "agent-rec" })), &r);
+    assert!(matches!(got, RoomEvent::Dropped(_)), "{got:?}");
+    // Even a record written by the agent that mentions itself.
+    let mut own_mention = record(Some(AGENT), "@agent");
+    own_mention
+        .cleartext
+        .as_mut()
+        .unwrap()
+        .insert("mentions".into(), json!([AGENT]));
+    assert!(matches!(on_record(&own_mention, &r), RoomEvent::Dropped(_)));
 }

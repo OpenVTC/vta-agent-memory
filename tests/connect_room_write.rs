@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
 use vta_agent_memory::connect::room_write::{
     HostPort, PUT, RoomVta, WriteRefusal, build_request, check_answer, endpoint_allowed,
-    host_did_allowed, intents, intents_path, trust_task_endpoint, write,
+    host_did_allowed, intents, intents_path, post_outcome, trust_task_endpoint, write,
 };
 use vta_agent_memory::connect::vdc::signed_by;
 use vta_sdk::error::VtaError;
@@ -57,7 +57,10 @@ fn apply(
 }
 
 const ROOM: &str = "did:webvh:QmRoom:rooms.example";
-const ENDPOINT: &str = "https://host.example/trust-tasks";
+/// The base the host DID advertises; the plugin posts to it with `/trust-tasks` appended.
+const BASE: &str = "https://host.example/v1";
+/// Where the plugin posts.
+const ENDPOINT: &str = "https://host.example/v1/trust-tasks";
 
 struct Party {
     did: String,
@@ -149,7 +152,7 @@ impl FakeHost {
     fn new(host: Party, agent_did: &str, config: &Path) -> Self {
         Self {
             document: json!({ "id": host.did, "service": [
-                { "id": "#tt", "type": "TrustTaskHTTPS", "serviceEndpoint": ENDPOINT } ] }),
+                { "id": "#tt", "type": "TrustTaskHTTPS", "serviceEndpoint": BASE } ] }),
             signer: host,
             answer_to: agent_did.to_string(),
             answer_payload: json!({ "key": "k1", "version": 1 }),
@@ -268,9 +271,121 @@ async fn the_request_goes_to_the_endpoint_the_host_document_names_and_nowhere_el
     // Control: one service, as a string or as an object with a `uri`, is the endpoint.
     assert_eq!(
         trust_task_endpoint(
-            &json!({ "service": [{ "type": ["TrustTaskHTTPS"], "serviceEndpoint": { "uri": ENDPOINT } }] })
+            &json!({ "service": [{ "type": ["TrustTaskHTTPS"], "serviceEndpoint": { "uri": BASE } }] })
         ),
         Some(ENDPOINT.into())
+    );
+}
+
+// --- the URL a Trust Task is posted to, and what a non-2xx status says -------------------------------------------
+
+fn endpoint_of(base: &str) -> Option<String> {
+    trust_task_endpoint(
+        &json!({ "service": [{ "type": "TrustTaskHTTPS", "serviceEndpoint": base }] }),
+    )
+}
+
+#[test]
+fn the_base_gets_trust_tasks_appended_and_a_full_path_is_left_alone() {
+    // Binding 0.3 section 6.1: the advertised endpoint is a base; the request URL is the base plus `/trust-tasks`.
+    assert_eq!(
+        endpoint_of("https://h.example"),
+        Some("https://h.example/trust-tasks".into())
+    );
+    assert_eq!(
+        endpoint_of("https://h.example/v1"),
+        Some("https://h.example/v1/trust-tasks".into())
+    );
+    // A trailing slash is ignored, however many.
+    assert_eq!(
+        endpoint_of("https://h.example/v1/"),
+        Some("https://h.example/v1/trust-tasks".into())
+    );
+    assert_eq!(
+        endpoint_of("https://h.example//"),
+        Some("https://h.example/trust-tasks".into())
+    );
+    // A base that already ends in `/trust-tasks` is not doubled, with or without a trailing slash.
+    assert_eq!(
+        endpoint_of("https://h.example/v1/trust-tasks"),
+        Some("https://h.example/v1/trust-tasks".into())
+    );
+    assert_eq!(
+        endpoint_of("https://h.example/v1/trust-tasks/"),
+        Some("https://h.example/v1/trust-tasks".into())
+    );
+}
+
+#[tokio::test]
+async fn a_write_posts_to_the_base_with_trust_tasks_appended() {
+    let (agent, host) = (party(), party());
+    let (_dir, config) = offered_room(&host.did);
+    let h = FakeHost::new(host, &agent.did, &config);
+    // The fixture advertises the bare base `https://host.example/v1`.
+    assert_eq!(h.document["service"][0]["serviceEndpoint"], BASE);
+    write(
+        &config,
+        &FakeVta::default(),
+        &h,
+        &agent.key,
+        ROOM,
+        "k1",
+        body("hi"),
+        now(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(h.posts.borrow()[0].0, ENDPOINT);
+}
+
+#[test]
+fn a_non_success_status_with_no_task_answer_is_an_error_naming_the_status() {
+    let url = "https://host.example/v1/trust-tasks";
+    // The 405 an endpoint without `/trust-tasks` gives, with an empty body.
+    let err = post_outcome(url, 405, String::new()).unwrap_err();
+    assert!(err.contains("405") && err.contains(url), "{err}");
+    // A proxy's HTML 502 and a JSON value that is not an object are no Trust Task answer either.
+    assert!(
+        post_outcome(url, 502, "<html>bad gateway</html>".into())
+            .unwrap_err()
+            .contains("502")
+    );
+    assert!(
+        post_outcome(url, 500, "[]".into())
+            .unwrap_err()
+            .contains("500")
+    );
+    // The error never carries the body.
+    assert!(
+        !post_outcome(url, 502, "SECRET-BODY".into())
+            .unwrap_err()
+            .contains("SECRET-BODY")
+    );
+    // A 2xx body goes through as it is.
+    assert_eq!(post_outcome(url, 200, "{}".into()), Ok("{}".into()));
+    assert_eq!(
+        post_outcome(url, 200, "not json".into()),
+        Ok("not json".into())
+    );
+}
+
+#[tokio::test]
+async fn a_signed_error_on_a_400_keeps_the_hosts_code() {
+    let (agent, host) = (party(), party());
+    let signed = build_signed_with(
+        PUT,
+        json!({ "error": { "code": "malformedRequest" } }),
+        &host.key,
+        &agent.did,
+    )
+    .await
+    .unwrap();
+    let text = post_outcome("https://host.example/v1/trust-tasks", 400, signed).unwrap();
+    let r = TrustTaskVmResolver::did_key_only();
+    assert_eq!(
+        check_answer(&text, &host.did, &agent.did, &r).await,
+        Err(WriteRefusal::HostRefused("malformedRequest".into()))
     );
 }
 

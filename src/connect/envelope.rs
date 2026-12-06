@@ -38,6 +38,7 @@ pub mod types {
     pub const CHAT: &str = "keyring/chat/1.0";
     pub const SETTINGS: &str = "keyring/agent/settings/1.0";
     pub const ROOM_OFFER: &str = "keyring/agent/room-offer/1.0";
+    pub const ROOM_WITHDRAW: &str = "keyring/agent/room-withdraw/1.0";
     pub const REVOKED: &str = "keyring/agent/revoked/1.0";
     pub const VDC_GRANT: &str = "keyring/agent/vdc-grant/1.0";
     pub const VDC_ACCEPTANCE: &str = "keyring/agent/vdc-acceptance/1.0";
@@ -51,6 +52,7 @@ fn needed(base: &str) -> Option<&'static [&'static str]> {
         "keyring/chat" => &["profile", "eventId", "type"],
         "keyring/agent/settings" => &["answersOthers"],
         "keyring/agent/room-offer" => &["roomId", "hostDid", "tier"],
+        "keyring/agent/room-withdraw" => &["roomId"],
         "keyring/agent/revoked" => &["revokedAt"],
         "keyring/agent/vdc-grant" => &["vdc"],
         "keyring/agent/vdc-acceptance" => &["vdc"],

@@ -1421,3 +1421,106 @@ fn a_re_pair_resets_the_connect_settings_and_a_first_pair_leaves_none() {
     assert!(!settings_path.exists());
     assert_eq!(Settings::load(&settings_path), Settings::default());
 }
+
+/// A `room-withdraw` for `room`, signed by `signer`, as Keyring's carrier would send it.
+async fn room_withdraw_message(
+    signer: &HolderKey,
+    agent_did: &str,
+    room: &str,
+    n: u32,
+    issued: DateTime<Utc>,
+) -> String {
+    let payload = json!({ "roomId": room }).as_object().unwrap().clone();
+    let doc = sign(
+        signer,
+        types::ROOM_WITHDRAW,
+        &format!("urn:uuid:00000000-0000-4000-8000-{n:012}"),
+        agent_did,
+        issued,
+        payload,
+    )
+    .await
+    .unwrap();
+    json!({ "id": doc["id"], "type": doc["type"], "body": doc }).to_string()
+}
+
+#[tokio::test]
+async fn a_room_withdrawal_from_chat_did_removes_the_room_and_nobody_elses_does() {
+    use vta_agent_memory::connect::room_offer::{WithdrawOutcome, offered};
+    let v = vdc_vectors();
+    let f = vdc_owner(v["ownerPersonaDid"].as_str().unwrap()).await;
+    let config = f._dir.path().join("config.json");
+    let agent_did = f.agent_did.clone();
+    let room = "did:webvh:QmRoom:w.example";
+    let mut owner = f.owner;
+    let offer = room_offer_message(
+        &f.chat,
+        &agent_did,
+        room,
+        940,
+        f.now - Duration::seconds(30),
+        json!([]),
+    )
+    .await;
+    assert!(matches!(
+        owner.handle(&offer, f.now).await.unwrap(),
+        Handled::RoomOffer(_, Ok(_))
+    ));
+    // A room member (any key but chatDid's) cannot withdraw it: the proof is not chatDid's.
+    let (other_did, other_private) = common::did_key();
+    let other = HolderKey::from_did_key(&other_did, &other_private).unwrap();
+    let forged =
+        room_withdraw_message(&other, &agent_did, room, 941, f.now - Duration::seconds(20)).await;
+    assert!(matches!(
+        owner.handle(&forged, f.now).await.unwrap(),
+        Handled::Dropped(_)
+    ));
+    assert_eq!(
+        offered(&config).len(),
+        1,
+        "a stranger's withdrawal changed nothing"
+    );
+    // chatDid's does.
+    let msg = room_withdraw_message(
+        &f.chat,
+        &agent_did,
+        room,
+        942,
+        f.now - Duration::seconds(10),
+    )
+    .await;
+    assert!(matches!(
+        owner.handle(&msg, f.now).await.unwrap(),
+        Handled::RoomWithdraw(_, Ok(WithdrawOutcome::Removed { .. }))
+    ));
+    assert!(offered(&config).is_empty());
+    // Idempotent: a second withdrawal (a new message) is a no-op.
+    let again =
+        room_withdraw_message(&f.chat, &agent_did, room, 943, f.now - Duration::seconds(5)).await;
+    assert!(matches!(
+        owner.handle(&again, f.now).await.unwrap(),
+        Handled::RoomWithdraw(_, Ok(WithdrawOutcome::Unknown { .. }))
+    ));
+    // A restart applies the kept offer again, older than the withdrawal: the room stays out.
+    let vta = intro()["valid"][0]["receiver"]["vtaDid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    drop(owner);
+    Owner::open(&config, &agent_did, &vta, DateTime::UNIX_EPOCH).unwrap();
+    assert!(
+        offered(&config).is_empty(),
+        "the old offer did not bring it back"
+    );
+    // A later offer is the explicit way back.
+    let mut owner = Owner::open(&config, &agent_did, &vta, DateTime::UNIX_EPOCH).unwrap();
+    let later = room_offer_message(&f.chat, &agent_did, room, 944, f.now, json!([])).await;
+    assert!(matches!(
+        owner
+            .handle(&later, f.now + Duration::seconds(1))
+            .await
+            .unwrap(),
+        Handled::RoomOffer(_, Ok(_))
+    ));
+    assert_eq!(offered(&config).len(), 1);
+}

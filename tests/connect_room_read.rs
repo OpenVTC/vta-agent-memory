@@ -23,7 +23,10 @@ const CHAT: &str = "did:key:z6MkmYfXi4nM8PKsWHzYSta1cwf4pXwXwFWjc8SpqEoRC8XA";
 const OWNER: &str = "did:key:z6MkmPWFdqsD1P8hwxfqenM967xtrcCvBh59yAybUV4qJqHC";
 const STRANGER: &str = "did:key:z6MkiCYBdNEg4Mi2tLFFt2RXjDZbechGkR4UbYu1ZL7JqFYh";
 const ROOM: &str = "did:webvh:QmRoom:rooms.example";
-const ENDPOINT: &str = "https://host.example/trust-tasks";
+/// The base the host DID advertises; the plugin posts to it with `/trust-tasks` appended.
+const BASE: &str = "https://host.example/v1";
+/// Where the plugin posts.
+const ENDPOINT: &str = "https://host.example/v1/trust-tasks";
 const HANDLE: &str = "notes-helper-7f3k";
 
 fn introduce(config: &Path, chat_did: &str, id: &str) {
@@ -162,7 +165,7 @@ impl FakeHost {
     fn new(host: Party, agent_did: &str) -> Self {
         Self {
             document: json!({ "id": host.did, "service": [
-                { "id": "#tt", "type": "TrustTaskHTTPS", "serviceEndpoint": ENDPOINT } ] }),
+                { "id": "#tt", "type": "TrustTaskHTTPS", "serviceEndpoint": BASE } ] }),
             signer: host,
             answer_to: agent_did.to_string(),
             records: RefCell::new(Vec::new()),
@@ -286,6 +289,7 @@ fn reader(agent_did: &str) -> Reader<'_> {
         agent_did,
         owner_persona_did: OWNER,
         handle: Some(HANDLE),
+        own_keys: None,
     }
 }
 
@@ -572,7 +576,7 @@ async fn an_endpoint_on_an_ip_literal_or_not_https_is_refused_and_nothing_is_sen
     );
     // Control: two TrustTaskHTTPS services name no single endpoint either.
     h.document["service"] = json!([
-        { "id": "#a", "type": "TrustTaskHTTPS", "serviceEndpoint": ENDPOINT },
+        { "id": "#a", "type": "TrustTaskHTTPS", "serviceEndpoint": BASE },
         { "id": "#b", "type": "TrustTaskHTTPS", "serviceEndpoint": "https://elsewhere.example/tt" } ]);
     assert!(matches!(
         poll(&config, &vta, &h, &agent.key, &agent.did, ROOM)
@@ -606,7 +610,7 @@ async fn an_answer_signed_by_anyone_but_the_host_or_to_anyone_but_the_agent_is_r
     let (_dir, config) = offered_room(&host.did);
     let vta = FakeVta::default();
     let host_document = json!({ "id": host.did, "service": [
-        { "id": "#tt", "type": "TrustTaskHTTPS", "serviceEndpoint": ENDPOINT } ] });
+        { "id": "#tt", "type": "TrustTaskHTTPS", "serviceEndpoint": BASE } ] });
     // Signed by a stranger, under the host's document.
     let mut h = FakeHost::new(stranger, &agent.did);
     h.document = host_document.clone();
@@ -1596,7 +1600,7 @@ async fn a_members_name_is_read_from_the_room_even_on_a_baseline_and_a_tombstone
 }
 
 #[tokio::test]
-async fn a_mention_the_limiter_held_back_is_still_counted_for_the_owners_report() {
+async fn two_mentions_by_one_stranger_are_both_answered_and_counted_for_the_owners_report() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use vta_agent_memory::connect::others::windows::close_due;
     use vta_agent_memory::connect::room_poll::{Linked, run_rooms};
@@ -1614,7 +1618,7 @@ async fn a_mention_the_limiter_held_back_is_still_counted_for_the_owners_report(
     )
     .await
     .unwrap();
-    // Two mentions by one stranger: the first is answered, the second held back by the limiter.
+    // Two mentions by one stranger: both are answered: there is no limit at beta.
     h.records.borrow_mut().extend([
         held("s1", 1, STRANGER, "@notes-helper-7f3k one"),
         held("s2", 2, STRANGER, "@notes-helper-7f3k two"),
@@ -1645,10 +1649,7 @@ async fn a_mention_the_limiter_held_back_is_still_counted_for_the_owners_report(
     );
     let windows = close_due(&config, chrono::Utc::now() + chrono::Duration::minutes(61)).unwrap();
     assert_eq!(windows.len(), 1);
-    assert_eq!(
-        windows[0].count, 2,
-        "the held-back one counts too, and each once"
-    );
+    assert_eq!(windows[0].count, 2, "both count, each once");
     assert!(windows[0].replied);
 }
 
