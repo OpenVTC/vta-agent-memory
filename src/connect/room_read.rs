@@ -264,6 +264,54 @@ fn text(v: &Value, member: &str) -> Option<String> {
     v.get(member).and_then(Value::as_str).map(str::to_string)
 }
 
+/// What reading an offered room starts from, once D52's first bounds held: the room as offered, the host's endpoint,
+/// and a `read` leaf.
+struct Reach {
+    room: super::room_offer::OfferedRoom,
+    endpoint: String,
+    presentation: Value,
+}
+
+/// D52's bounds 1, 2 and 6, then a `read` leaf: only a room the current pairing offered, before anything is asked of
+/// anyone; the endpoint the host DID's document names, `https` on a public host name; and the leaf, minted only for a
+/// host that passed those checks. Shared by [`poll`] and the recall reads ([`read_records`], [`read_record`]).
+async fn reach(
+    config_path: &Path,
+    vta: &impl ReadVta,
+    host: &impl HostPort,
+    room_id: &str,
+) -> Result<Reach, ReadRefusal> {
+    // 1. Only a room the current pairing offered, before anything is asked of anyone.
+    let Some(room) = super::room_offer::current(config_path)
+        .into_iter()
+        .find(|r| r.room_id == room_id)
+    else {
+        return Err(ReadRefusal::RoomNotOffered(room_id.to_string()));
+    };
+    // 2 and 6. The endpoint the host DID's document names, and only a public host name over https.
+    let document = host
+        .host_document(&room.host_did)
+        .await
+        .map_err(ReadRefusal::NoReachableEndpoint)?;
+    let Some(endpoint) = trust_task_endpoint(&document) else {
+        return Err(ReadRefusal::NoReachableEndpoint(format!(
+            "the host's DID document names no single {} service",
+            super::room_write::HOST_SERVICE
+        )));
+    };
+    endpoint_allowed(&endpoint).map_err(ReadRefusal::NoReachableEndpoint)?;
+    // The leaf is minted only for a host that passed the checks above.
+    let presentation = match vta.present_read(room_id).await {
+        Ok(reply) => reply.get("presentation").cloned().unwrap_or(reply),
+        Err(e) => return Err(ReadRefusal::NoReadLeaf(e.to_string())),
+    };
+    Ok(Reach {
+        room,
+        endpoint,
+        presentation,
+    })
+}
+
 /// Read `room_id` once, within D52's bounds: everything changed since its watermark, with each live record's body.
 pub async fn poll(
     config_path: &Path,
@@ -273,35 +321,17 @@ pub async fn poll(
     agent_did: &str,
     room_id: &str,
 ) -> anyhow::Result<Result<Polled, ReadRefusal>> {
-    // 1. Only a room the current pairing offered, before anything is asked of anyone.
-    let Some(room) = super::room_offer::current(config_path)
-        .into_iter()
-        .find(|r| r.room_id == room_id)
-    else {
-        return Ok(Err(ReadRefusal::RoomNotOffered(room_id.to_string())));
+    let Reach {
+        room,
+        endpoint,
+        presentation,
+    } = match reach(config_path, vta, host, room_id).await {
+        Ok(r) => r,
+        Err(refusal) => return Ok(Err(refusal)),
     };
     let kept = place(config_path, room_id).filter(|p| p.offered_by == room.offered_by);
     let since = kept.as_ref().map(|p| p.watermark);
     let baseline = kept.as_ref().is_none_or(|p| p.baselining);
-    // 2 and 6. The endpoint the host DID's document names, and only a public host name over https.
-    let document = match host.host_document(&room.host_did).await {
-        Ok(d) => d,
-        Err(e) => return Ok(Err(ReadRefusal::NoReachableEndpoint(e))),
-    };
-    let Some(endpoint) = trust_task_endpoint(&document) else {
-        return Ok(Err(ReadRefusal::NoReachableEndpoint(format!(
-            "the host's DID document names no single {} service",
-            super::room_write::HOST_SERVICE
-        ))));
-    };
-    if let Err(why) = endpoint_allowed(&endpoint) {
-        return Ok(Err(ReadRefusal::NoReachableEndpoint(why)));
-    }
-    // The leaf is minted only for a host that passed the checks above.
-    let presentation = match vta.present_read(room_id).await {
-        Ok(reply) => reply.get("presentation").cloned().unwrap_or(reply),
-        Err(e) => return Ok(Err(ReadRefusal::NoReadLeaf(e.to_string()))),
-    };
     // 3 and 4. The listing, page by page, each request signed as K_a and each answer checked as the host's.
     let mut listed: Vec<Value> = Vec::new();
     let mut cursor: Option<String> = None;
@@ -520,4 +550,216 @@ pub async fn poll(
         });
     }
     Ok(Ok(polled))
+}
+
+/// Every live record of an offered room, from its host and within D52's bounds, as [`poll`] reads it but with no
+/// watermark, no baseline and nothing kept: what recall reads of a room Keyring offered this agent. An agent holds
+/// `room-present` and never `room-open` (plan §3.6), so the member's path, `rooms/keys/browse` and `rooms/keys/read`
+/// through the VTA, is refused to it; this is D53's path instead.
+///
+/// The answers are the host's `rooms/records/get/0.3` payloads, newest first and at most `max`. Left out: a retracted
+/// record, a member's name record ([`super::others::names::KIND`]) and the agent's own. A record whose body the host
+/// would not give is passed over. The listing is read oldest first, at most [`MAX_PAGES`] pages, so in a room with more
+/// records than that the newest ones past it are not read.
+#[allow(clippy::too_many_arguments)]
+pub async fn read_records(
+    config_path: &Path,
+    vta: &impl ReadVta,
+    host: &impl HostPort,
+    key_a: &HolderKey,
+    agent_did: &str,
+    room_id: &str,
+    max: usize,
+) -> anyhow::Result<Result<Vec<Value>, ReadRefusal>> {
+    let Reach {
+        room,
+        endpoint,
+        presentation,
+    } = match reach(config_path, vta, host, room_id).await {
+        Ok(r) => r,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let mut listed: Vec<Value> = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_PAGES {
+        let mut payload = json!({ "roomId": room_id, "presentation": presentation, "limit": PAGE_LIMIT, "order": ORDER });
+        if let Some(c) = &cursor {
+            payload["cursor"] = json!(c);
+        }
+        let answer = match ask(
+            host,
+            &endpoint,
+            key_a,
+            agent_did,
+            &room.host_did,
+            LIST,
+            payload,
+        )
+        .await?
+        {
+            Ok(a) => a,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let Some(records) = answer.get("records").and_then(Value::as_array) else {
+            return Ok(Err(ReadRefusal::Malformed(
+                "the listing has no records".into(),
+            )));
+        };
+        listed.extend(records.iter().cloned());
+        match text(&answer, "nextCursor") {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    let mut rows: Vec<(String, u64)> = listed
+        .iter()
+        .filter(|m| text(m, "status").as_deref() != Some("retracted"))
+        .filter(|m| text(m, "kind").as_deref() != Some(super::others::names::KIND))
+        .filter(|m| text(m, "createdBy").as_deref() != Some(agent_did))
+        .filter_map(|m| Some((text(m, "key")?, m.get("version").and_then(Value::as_u64)?)))
+        .collect();
+    rows.sort_by_key(|(_, v)| std::cmp::Reverse(*v));
+    rows.truncate(max);
+    let mut out = Vec::new();
+    for (key, _) in rows {
+        let payload = json!({ "roomId": room_id, "key": key, "presentation": presentation });
+        let got = match ask(
+            host,
+            &endpoint,
+            key_a,
+            agent_did,
+            &room.host_did,
+            GET,
+            payload,
+        )
+        .await?
+        {
+            Ok(g) => g,
+            Err(ReadRefusal::HostRefused(_)) => continue,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if text(&got, "key").as_deref() != Some(key.as_str()) {
+            return Ok(Err(ReadRefusal::Malformed(format!(
+                "the host answered for another record than {key}"
+            ))));
+        }
+        out.push(got);
+    }
+    Ok(Ok(out))
+}
+
+/// One record of an offered room by `key`, from its host, as [`read_records`] reads each: for `memory_get`. `None` when
+/// the host has no such record or will not give it.
+#[allow(clippy::too_many_arguments)]
+pub async fn read_record(
+    config_path: &Path,
+    vta: &impl ReadVta,
+    host: &impl HostPort,
+    key_a: &HolderKey,
+    agent_did: &str,
+    room_id: &str,
+    key: &str,
+) -> anyhow::Result<Result<Option<Value>, ReadRefusal>> {
+    let Reach {
+        room,
+        endpoint,
+        presentation,
+    } = match reach(config_path, vta, host, room_id).await {
+        Ok(r) => r,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let payload = json!({ "roomId": room_id, "key": key, "presentation": presentation });
+    let got = match ask(
+        host,
+        &endpoint,
+        key_a,
+        agent_did,
+        &room.host_did,
+        GET,
+        payload,
+    )
+    .await?
+    {
+        Ok(g) => g,
+        Err(ReadRefusal::HostRefused(_)) => return Ok(Ok(None)),
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    if text(&got, "key").as_deref() != Some(key) {
+        return Ok(Err(ReadRefusal::Malformed(format!(
+            "the host answered for another record than {key}"
+        ))));
+    }
+    Ok(Ok(Some(got)))
+}
+
+/// A paired agent's offered rooms for recall, read from their hosts ([`read_records`], [`read_record`]): any other room
+/// is `None`, and so is read as a member.
+pub struct FromHosts<'a, V, H> {
+    pub config_path: &'a Path,
+    pub vta: &'a V,
+    pub host: &'a H,
+    pub key_a: &'a HolderKey,
+    pub agent_did: &'a str,
+}
+
+impl<V: ReadVta, H: HostPort> FromHosts<'_, V, H> {
+    fn is_offered(&self, room_id: &str) -> bool {
+        super::room_offer::current(self.config_path)
+            .iter()
+            .any(|r| r.room_id == room_id)
+    }
+}
+
+impl<V: ReadVta, H: HostPort> crate::rooms::OfferedRooms for FromHosts<'_, V, H> {
+    async fn read(&self, room_id: &str) -> Option<anyhow::Result<Vec<Value>>> {
+        if !self.is_offered(room_id) {
+            return None;
+        }
+        Some(
+            match read_records(
+                self.config_path,
+                self.vta,
+                self.host,
+                self.key_a,
+                self.agent_did,
+                room_id,
+                crate::rooms::MAX_ROOM_RECORDS,
+            )
+            .await
+            {
+                Ok(Ok(answers)) => Ok(answers),
+                Ok(Err(refusal)) => Err(anyhow::anyhow!(
+                    "the room's host was not read ({}): {refusal:?}",
+                    refusal.code()
+                )),
+                Err(e) => Err(e),
+            },
+        )
+    }
+
+    async fn get(&self, room_id: &str, key: &str) -> Option<anyhow::Result<Option<Value>>> {
+        if !self.is_offered(room_id) {
+            return None;
+        }
+        Some(
+            match read_record(
+                self.config_path,
+                self.vta,
+                self.host,
+                self.key_a,
+                self.agent_did,
+                room_id,
+                key,
+            )
+            .await
+            {
+                Ok(Ok(answer)) => Ok(answer),
+                Ok(Err(refusal)) => Err(anyhow::anyhow!(
+                    "the room's host was not read ({}): {refusal:?}",
+                    refusal.code()
+                )),
+                Err(e) => Err(e),
+            },
+        )
+    }
 }

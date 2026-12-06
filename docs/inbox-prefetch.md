@@ -53,12 +53,13 @@ arrives at the rebuild.
 ## Commands, hooks and tools that do not own the chat
 
 Only the session that owns the agent's chat (`serve` holding the chat lock, the headless daemon) opens the mediator
-session that keeps the inbox. Everything else that only needs the VTA's memory API (`recall` in the SessionStart hook,
-`list`, `forget`, `export`, `import`, `doctor`, the check at the end of `setup`, a standby `serve`, the room and turn
-sessions) connects through `Config::connect_without_mailbox`. For a paired agent that is over REST only, which opens
-no mediator session; when the VTA cannot be reached over REST it fails with an error saying to use memory from the
-session that holds the chat. There is no mediator fallback: one that flushes deletes the owner's queued messages, and
-one that keeps the inbox turns live delivery on, so the mediator hands them to a process that drops them (and takes
-the chat's one socket per DID). A memory agent that is not paired connects as the SDK chooses, as it always did. None
-of them uses the connect that lists the mailbox and removes what it finds (`tests/mailbox_left_alone.rs` checks the
-source for it).
+session that keeps the inbox. The `recall` SessionStart hook connects over REST only (`Config::connect_rest_only`) and
+never opens a mediator session; if REST is unavailable it starts without memory. Everything else that only needs the
+VTA's memory API (`list`, `forget`, `export`, `import`, `doctor`, the check at the end of `setup`, a standby `serve`,
+the room and turn sessions) connects through `Config::connect_without_mailbox`. For a paired agent that is over REST
+only too; when the VTA cannot be reached over REST it fails with an error saying to use memory from the session that
+holds the chat. There is no mediator fallback: one that flushes deletes the owner's queued messages, and one that
+keeps the inbox turns live delivery on, so the mediator hands them to a process that drops them (and takes the chat's
+one socket per DID). A memory agent that is not paired connects as the SDK chooses, as it always did. None of them
+uses the connect that lists the mailbox and removes what it finds (`tests/mailbox_left_alone.rs` checks the source
+for it).

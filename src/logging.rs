@@ -19,8 +19,8 @@ use std::path::{Path, PathBuf};
 /// Past this size at open the log is rotated to `.1`.
 pub const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
 
-/// The filter the log file uses: this crate's lifecycle lines and the SDK's warnings.
-pub const FILE_FILTER: &str = "warn,vta_agent_memory=info";
+/// The filter the log file uses: this crate's lifecycle lines, the SDK's warnings and the SDK's mediator session events.
+pub const FILE_FILTER: &str = "warn,vta_agent_memory=info,vta_sdk::didcomm_session=info";
 
 /// The log file beside the config.
 pub fn path_beside(config_path: &Path) -> PathBuf {
@@ -320,5 +320,11 @@ mod tests {
             "the file was rotated while the writer ran"
         );
         assert!(std::fs::metadata(&path).unwrap().len() <= 64 + 41);
+    }
+
+    #[test]
+    fn the_file_filter_includes_mediator_session_events() {
+        assert!(FILE_FILTER.contains("vta_sdk::didcomm_session=info"));
+        tracing_subscriber::EnvFilter::try_new(FILE_FILTER).unwrap();
     }
 }

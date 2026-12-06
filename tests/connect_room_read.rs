@@ -1867,3 +1867,188 @@ async fn a_record_edited_into_another_kind_before_its_get_does_not_hide_an_older
         "the older name stands"
     );
 }
+
+/// Recall over a room Keyring offered: the member's path, `rooms/keys/browse` and `rooms/keys/read` through the
+/// agent's own VTA, needs `roomOpen`, which a connected agent never holds (plan §3.6). So recall reads an offered room
+/// from its host, as `poll` does (D53). The fake VTA here refuses browse and read as the real one does, so a fake can
+/// no longer hide it.
+mod recall_over_offered_rooms {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use vta_agent_memory::connect::others::names::KIND as NAME_KIND;
+    use vta_agent_memory::connect::room_offer::with_offered;
+    use vta_agent_memory::connect::room_read::{FromHosts, read_records};
+    use vta_agent_memory::rooms::{self, Found, Sources};
+    use vta_agent_memory::store::Store;
+    use vta_sdk::client::VtaClient;
+    use vta_sdk::client::loopback::LoopbackSink;
+
+    /// The agent's own VTA as it answers an entry with `room-present` and no `room-open`.
+    #[derive(Default)]
+    struct NoRoomOpen {
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl LoopbackSink for NoRoomOpen {
+        fn dispatch(&self, type_uri: &str, _payload: &Value) -> Result<Value, VtaError> {
+            self.asked.lock().unwrap().push(type_uri.to_string());
+            if type_uri.contains("/rooms/keys/browse/") || type_uri.contains("/rooms/keys/read/") {
+                return Err(VtaError::Rejected {
+                    code: "permissionDenied".into(),
+                    message: "did:key:z6MkAgent does not carry the RoomOpen capability".into(),
+                    details: None,
+                });
+            }
+            Err(VtaError::Validation(format!(
+                "this VTA was not expected to be asked `{type_uri}`"
+            )))
+        }
+    }
+
+    /// An offered room holding the homework post, beside what recall leaves out: a retracted record, the agent's own
+    /// and a member's name record.
+    fn room_with_homework(host: Party, agent: &Party) -> FakeHost {
+        let h = FakeHost::new(host, &agent.did);
+        h.records.borrow_mut().extend([
+            held("old", 1, OWNER, "welcome to the class"),
+            held("hw", 2, OWNER, "homework: essay due Friday"),
+            Held {
+                status: Some("retracted".into()),
+                ..held("gone", 3, OWNER, "homework withdrawn")
+            },
+            held("mine", 4, &agent.did, "homework reminder from the agent"),
+            Held {
+                kind: Some(NAME_KIND.into()),
+                body: json!({ "kind": NAME_KIND, "title": "homework", "body": "" }),
+                ..held("name", 5, STRANGER, "")
+            },
+        ]);
+        h
+    }
+
+    #[tokio::test]
+    async fn an_offered_rooms_records_are_read_from_its_host_newest_first_with_nothing_kept() {
+        let (agent, host) = (party(), party());
+        let (_dir, config) = offered_room(&host.did);
+        let vta = FakeVta::default();
+        let h = room_with_homework(host, &agent);
+        let got = read_records(&config, &vta, &h, &agent.key, &agent.did, ROOM, 10)
+            .await
+            .unwrap()
+            .unwrap();
+        let keys: Vec<&str> = got.iter().map(|g| g["key"].as_str().unwrap()).collect();
+        assert_eq!(keys, vec!["hw", "old"], "newest first, the rest left out");
+        assert_eq!(got[0]["cleartext"]["body"], "homework: essay due Friday");
+        // Recall is not a poll: no watermark is asked for or kept.
+        assert!(
+            h.posts
+                .borrow()
+                .iter()
+                .all(|(_, r)| r["payload"].get("sinceVersion").is_none())
+        );
+        assert!(!state_path(&config).exists());
+        // `max` keeps the newest.
+        let one = read_records(&config, &vta, &h, &agent.key, &agent.did, ROOM, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0]["key"], "hw");
+        // Control: a room not offered is refused before anything is asked of anyone.
+        let before = h.posts.borrow().len();
+        let other = read_records(
+            &config,
+            &vta,
+            &h,
+            &agent.key,
+            &agent.did,
+            "did:webvh:QmOther:rooms.example",
+            10,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(other, Err(ReadRefusal::RoomNotOffered(_))));
+        assert_eq!(h.posts.borrow().len(), before);
+    }
+
+    #[tokio::test]
+    async fn recall_reads_an_offered_room_from_its_host_where_the_members_path_is_refused() {
+        let (agent, host) = (party(), party());
+        let (_dir, config) = offered_room(&host.did);
+        let vta = FakeVta::default();
+        let h = room_with_homework(host, &agent);
+        let own = Arc::new(NoRoomOpen::default());
+        let store = Store::new(VtaClient::loopback(own.clone()), "own-memory");
+        let sources = Sources {
+            personal: false,
+            rooms: with_offered(Vec::new(), &config),
+        };
+        assert_eq!(sources.rooms.len(), 1);
+        let resolver = TrustTaskVmResolver::did_key_only();
+        let from_hosts = FromHosts {
+            config_path: &config,
+            vta: &vta,
+            host: &h,
+            key_a: &agent.key,
+            agent_did: &agent.did,
+        };
+        let got = rooms::recall_with(
+            &store,
+            &sources,
+            "homework due",
+            None,
+            10,
+            &resolver,
+            &from_hosts,
+        )
+        .await
+        .unwrap();
+        assert!(got.unavailable.is_empty(), "{:?}", got.unavailable);
+        let bodies: Vec<&str> = got
+            .found
+            .iter()
+            .filter_map(|f| match f {
+                Found::Room { record, .. } => Some(record.body.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bodies, vec!["homework: essay due Friday"]);
+        assert!(
+            own.asked.lock().unwrap().is_empty(),
+            "the agent's own VTA was asked {:?}",
+            own.asked.lock().unwrap()
+        );
+        // `memory_get` of an offered room's record takes the same path.
+        let source = &sources.rooms[0];
+        let one = rooms::get_with(store.client(), source, "hw", &resolver, &from_hosts)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(one.body, "homework: essay due Friday");
+
+        // Control: as a member, the path recall took for an offered room before, the agent's own VTA refuses browse
+        // without roomOpen, and the room is only reported unavailable.
+        let member = rooms::recall(&store, &sources, "homework due", None, 10, &resolver)
+            .await
+            .unwrap();
+        assert!(member.found.is_empty());
+        assert_eq!(member.unavailable.len(), 1);
+        let why = &member.unavailable[0].1;
+        assert!(
+            why.contains("RoomOpen") || why.contains("permissionDenied"),
+            "{why}"
+        );
+        assert!(
+            own.asked
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|t| t.contains("/rooms/keys/browse/"))
+        );
+        assert!(
+            rooms::get(store.client(), source, "hw", &resolver)
+                .await
+                .is_err()
+        );
+    }
+}

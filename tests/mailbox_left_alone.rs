@@ -42,3 +42,20 @@ fn no_source_file_connects_with_the_default_that_empties_the_mailbox() {
         "these connect with the default that empties the mailbox; use Config::connect_without_mailbox: {found:?}"
     );
 }
+
+#[test]
+fn the_recall_hook_connects_over_rest_only() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let main = std::fs::read_to_string(src.join("main.rs")).unwrap();
+    assert!(
+        main.contains("open_with(config_path, hook_mode)"),
+        "the recall hook must open its store over REST only (open_with(.., hook_mode))"
+    );
+    let config = std::fs::read_to_string(src.join("config.rs")).unwrap();
+    let start = config.find("pub async fn connect_rest_only").unwrap();
+    let body = &config[start..config[start..].find("\n    }\n").unwrap() + start];
+    assert!(
+        !body.contains("keep_inbox") && !body.contains("didcomm"),
+        "connect_rest_only must not fall back to a mediator session: {body}"
+    );
+}

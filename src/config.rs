@@ -324,6 +324,18 @@ impl Config {
         })
     }
 
+    /// Connect over REST only, for a hook: it never opens a mediator session, because a short-lived process has
+    /// no reader for what the live stream pushes, and the SDK deletes each message once it hands it on. A VTA with
+    /// no REST endpoint is an error here (the hook reports it and starts the session without memory).
+    pub async fn connect_rest_only(
+        &self,
+    ) -> Result<vta_sdk::client::VtaClient, vta_sdk::error::VtaError> {
+        self.to_agent_connect()
+            .transport(vta_sdk::session::TransportChoice::Rest)
+            .connect()
+            .await
+    }
+
     /// The key this identity signs the memory records it saves with: the
     /// session's own `did:key` and private key, read from the session store.
     ///

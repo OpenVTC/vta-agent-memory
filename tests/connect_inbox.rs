@@ -207,6 +207,53 @@ async fn settings_are_applied_in_order_and_add_no_line() {
 }
 
 #[tokio::test]
+async fn the_default_memory_is_kept_with_the_settings_and_cleared_by_newer_ones_without_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut inbox, config) = inbox(dir.path());
+    let k = keyring();
+    let first = message(
+        &k,
+        types::SETTINGS,
+        4,
+        "2026-11-20T11:00:00Z",
+        json!({ "answersOthers": false, "defaultMemory": "ctx-school", "extra": [1] }),
+    )
+    .await;
+    let second = message(
+        &k,
+        types::SETTINGS,
+        5,
+        "2026-11-20T11:30:00Z",
+        json!({ "answersOthers": false }),
+    )
+    .await;
+    inbox
+        .accept(&first, AGENT, Some(&k.did), now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        inbox.settings().default_memory.as_deref(),
+        Some("ctx-school")
+    );
+    drop(inbox);
+    let mut reopened = Inbox::open(&config, DateTime::UNIX_EPOCH).unwrap();
+    assert_eq!(
+        reopened.settings().default_memory.as_deref(),
+        Some("ctx-school")
+    );
+    reopened
+        .accept(&second, AGENT, Some(&k.did), now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reopened.settings().default_memory, None);
+    drop(reopened);
+    let again = Inbox::open(&config, DateTime::UNIX_EPOCH).unwrap();
+    assert_eq!(again.settings().default_memory, None);
+}
+
+#[tokio::test]
 async fn settings_of_another_major_are_refused_and_the_last_good_ones_kept() {
     let dir = tempfile::tempdir().unwrap();
     let (mut inbox, _) = inbox(dir.path());
