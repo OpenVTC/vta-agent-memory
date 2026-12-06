@@ -37,6 +37,8 @@ pub enum GranterSource {
     Vta,
     /// Typed by the owner (`pair --granter-did`), because no VTA answer names it yet. A fixture deviation.
     DeclaredByHand,
+    /// The granter the phone named in a `pair-number` that matched, and the VTA's own `createdBy` confirmed (D63).
+    Paired,
 }
 
 /// The entry's granter, as far as this agent knows it.
@@ -105,6 +107,22 @@ fn save<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
 
 pub fn save_granter(config_path: &Path, granter: &Granter) -> anyhow::Result<()> {
     save(&granter_path(config_path), granter)
+}
+
+/// After a D63 pairing: the granter the phone named and the VTA's `createdBy` confirmed, recorded as the pin's
+/// granter half. [`start_after_pairing`] runs first (it clears the last pairing's granter), so this only adds.
+pub fn record_paired_granter(config_path: &Path, granter_did: &str) -> anyhow::Result<Granter> {
+    let granter = Granter {
+        did: granter_did.to_string(),
+        source: GranterSource::Paired,
+    };
+    save_granter(config_path, &granter)?;
+    Ok(granter)
+}
+
+/// The recorded granter, if any (the pin's granter half).
+pub fn load_granter(config_path: &Path) -> Option<Granter> {
+    load(&granter_path(config_path))
 }
 
 /// `pair --granter-did`, checked before anything is minted: `None` when none was given, else a DID.

@@ -287,3 +287,43 @@ fn a_scope_that_cannot_go_in_the_link_or_a_bad_lifetime_is_refused_before_a_key_
     assert!(!PendingPairing::path_beside(&dir.path().join("config.json")).exists());
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
+
+// --- the no-VTA start (D63) ---------------------------------------------------------------------------------------
+
+#[test]
+fn a_pairing_without_a_vta_writes_nothing_until_the_vta_is_known() {
+    use vta_agent_memory::connect::pair::{OpenArgs, begin_open};
+    use vta_agent_memory::connect::pair_mailbox::TempKey;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let open = OpenArgs {
+        requested: None,
+        lifetime_secs: 300,
+        config_path: config.clone(),
+        force: false,
+        mediator: "wm".into(),
+        name: Some("my agent".into()),
+    };
+    let started = begin_open(&open, TempKey::mint().unwrap(), 1_000).unwrap();
+    assert!(started.link.contains("_m=wm") && started.link.contains("_n=my"));
+    assert!(started.link.contains(&format!("_exp={}", 1_300)));
+    assert!(
+        std::fs::read_dir(dir.path()).unwrap().next().is_none(),
+        "nothing is written before the phone names the VTA"
+    );
+    // A pairing under way still stops a new one, as for `begin`.
+    pending(10_000)
+        .save(&PendingPairing::path_beside(&config))
+        .unwrap();
+    let err = begin_open(&open, TempKey::mint().unwrap(), 9_000)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("already under way"), "{err}");
+    let forced = OpenArgs {
+        force: true,
+        ..open
+    };
+    assert!(begin_open(&forced, TempKey::mint().unwrap(), 9_000).is_ok());
+}

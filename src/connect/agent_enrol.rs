@@ -98,6 +98,60 @@ pub fn granted_from(answer: &Value) -> anyhow::Result<Granted> {
     })
 }
 
+/// The VTA's own record of who made this agent's entry (D63, bam-4 finding 2 step 9; the plan's Q6): the entry's
+/// `createdBy`, read **after the swap**, as `K_a`.
+///
+/// `vta-sdk` 0.98's `rotate_key_over_client` discards the entry `swap_acl_for` returns, and the session store swaps
+/// inside its first sign-in, so the swap's own answer is out of reach. The swap keeps the entry (it changes the
+/// subject, not who created it), so the plugin reads the entry back with `acl/show` for its own subject once it is
+/// `K_a`. An entry with no `createdBy` is refused, never read as "no granter": the check below needs a value.
+pub async fn created_by(client: &VtaClient, subject: &str) -> anyhow::Result<String> {
+    let entry = client.get_acl(subject).await.map_err(|e| {
+        let said = format!("{e:#}");
+        if said.contains("admin or initiator role required") {
+            // Seen on a real VTA (2026-12-02): `acl/show` is for managers, and the agent's entry is
+            // an `application`. The grant exists; the granter cannot be confirmed, so nothing is kept.
+            anyhow::anyhow!(
+                "the VTA does not let this agent read its own entry (`acl/show` needs an administrator), so who made                  the grant cannot be confirmed and nothing was kept. The entry the VTA made still exists: remove it                  in Keyring or at the VTA. ({said})"
+            )
+        } else {
+            anyhow::anyhow!("reading this agent's own entry back from the VTA: {said}")
+        }
+    })?;
+    anyhow::ensure!(
+        entry.did == subject,
+        "the VTA answered with the entry of {}, not this agent's ({subject})",
+        entry.did
+    );
+    anyhow::ensure!(
+        !entry.created_by.trim().is_empty(),
+        "the VTA's record of this agent's entry does not say who made it, so the grant cannot be checked against \
+         the administrator the phone named. Nothing was kept."
+    );
+    Ok(entry.created_by)
+}
+
+/// R5: the VTA's `createdBy` with a `#fragment` removed (a key id names a key of the DID, not another DID), then
+/// compared **exactly** with the granter DID the phone named. No conversion between methods or numalgos.
+pub fn granter_matches(created_by: &str, named_granter: &str) -> bool {
+    let did = created_by.split('#').next().unwrap_or(created_by);
+    did == named_granter
+}
+
+/// The terminal's line when [`granter_matches`] fails (bam-4 finding 2 step 9). The entry exists under `K_a`, so the
+/// line says to remove it.
+pub const GRANTER_MISMATCH_LINE: &str = "The VTA says the grant came from another administrator. Nothing was kept. \
+The entry the VTA made still exists: remove it in Keyring or at the VTA.";
+
+/// Step 9 as one call: `Ok` only when the VTA's `createdBy` names the granter the phone named.
+pub fn check_granter(created_by: &str, named_granter: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        granter_matches(created_by, named_granter),
+        GRANTER_MISMATCH_LINE
+    );
+    Ok(())
+}
+
 /// The entry's **effective** capabilities, as whoami reports them (vta-service `trust_tasks/auth.rs`, `capabilities`
 /// beside `roles` and `scopes`, present from 0.83.0 on), must sit inside [`AGENT_ROLE`]'s own ceiling. The role check
 /// alone cannot see an additive grant: `persona-holder` and `context-create` are derived by no role and are held

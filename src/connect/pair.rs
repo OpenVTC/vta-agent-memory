@@ -18,7 +18,8 @@ use qrcode::QrCode;
 use qrcode::render::unicode::Dense1x2;
 
 use super::keys::{PendingPairing, RequestedScope};
-use super::pairing::{agent_connect_link, encode_scope, link_deadline, new_request_id};
+use super::pair_mailbox::TempKey;
+use super::pairing::{agent_connect_link, encode_scope, link_deadline, new_request_id, pair_link};
 use crate::config::Config;
 
 /// How long after the link's own deadline the command keeps trying to authenticate. The phone refuses a link past
@@ -77,13 +78,11 @@ pub struct Started {
     pub link: String,
 }
 
-/// Start a pairing at `now` (seconds since the epoch): refuse what must not be replaced, mint `K_t` into the session
-/// store, build the link, and save the record. The scope is checked before anything is minted.
-pub fn begin(args: PairArgs, now: u64, sessions_dir: PathBuf) -> anyhow::Result<Started> {
-    let pending_path = PendingPairing::path_beside(&args.config_path);
-    if pending_path.exists() && !args.force {
-        let existing = PendingPairing::load(&pending_path)?;
-        // A link nobody can use any more, never granted, is nothing to keep.
+/// Refuses to start over a pairing still under way, unless `force`: a link nobody can use any more, never granted,
+/// is nothing to keep.
+fn refuse_if_under_way(pending_path: &Path, force: bool, now: u64) -> anyhow::Result<()> {
+    if pending_path.exists() && !force {
+        let existing = PendingPairing::load(pending_path)?;
         let dead = existing.authenticated_at.is_none()
             && existing.link_expired(now.saturating_sub(GRANT_GRACE_SECS));
         if !dead {
@@ -100,6 +99,98 @@ pub fn begin(args: PairArgs, now: u64, sessions_dir: PathBuf) -> anyhow::Result<
             );
         }
     }
+    Ok(())
+}
+
+/// What `pair` starts with when the VTA is not known yet (D63: the phone names it after the number matched).
+pub struct OpenArgs {
+    pub requested: Option<RequestedScope>,
+    pub lifetime_secs: u64,
+    pub config_path: PathBuf,
+    pub force: bool,
+    /// The link's mediator (`_m`): a registry id or a host.
+    pub mediator: String,
+    /// The agent's display name (`_n`), cut to what the link has room for.
+    pub name: Option<String>,
+}
+
+/// A pairing started without a VTA: `K_t` in memory only, the link, and the deadline.
+pub struct OpenStarted {
+    pub key: TempKey,
+    pub request_id: String,
+    pub link: String,
+    /// The link's `_exp`, seconds since the epoch.
+    pub deadline: u64,
+}
+
+/// The no-VTA variant of [`begin`]: nothing is written and nothing is put in the session store, because the session
+/// key names the VTA (`connect:<vta>@<link id>`) and the VTA is not known. Refuses what must not be replaced and builds D63's link (`_m`,
+/// `_n`) for `key` (`K_t`, minted by the caller so its mediator account can exist before the link does, R4). [`OpenStarted::park`] keeps it once the phone has named the VTA.
+pub fn begin_open(args: &OpenArgs, key: TempKey, now: u64) -> anyhow::Result<OpenStarted> {
+    refuse_if_under_way(
+        &PendingPairing::path_beside(&args.config_path),
+        args.force,
+        now,
+    )?;
+    let deadline = link_deadline(now, args.lifetime_secs)?;
+    let request_id = new_request_id()?;
+    let link = pair_link(
+        key.did(),
+        &request_id,
+        deadline,
+        args.requested.as_ref(),
+        &args.mediator,
+        args.name.as_deref(),
+    )
+    .context("the pairing link")?;
+    Ok(OpenStarted {
+        key,
+        request_id,
+        link,
+        deadline,
+    })
+}
+
+impl OpenStarted {
+    /// Once the VTA is known: put `K_t` in the session store as the pending rotation at `vta_did`, under this
+    /// pairing's own key (never the working agent's, so a pairing that fails after this leaves it signing in), and save
+    /// the pairing's record beside the config. From here on the pairing is the same as [`begin`]'s.
+    pub fn park(
+        &self,
+        vta_did: &str,
+        requested: Option<RequestedScope>,
+        config_path: &Path,
+        sessions_dir: PathBuf,
+    ) -> anyhow::Result<PendingPairing> {
+        let session_key = super::keys::session_key_for_pairing(vta_did, &self.request_id);
+        let onboarding = vti_secrets::onboarding::IntegrationOnboarding::with_default_backend(
+            crate::enrol::SERVICE_NAME,
+            sessions_dir.clone(),
+            session_key.clone(),
+        );
+        self.key
+            .park_for(onboarding.session_store(), &session_key, vta_did)?;
+        let pending = PendingPairing::new(
+            self.key.did(),
+            vta_did,
+            self.request_id.clone(),
+            self.deadline,
+            requested,
+            sessions_dir,
+        );
+        let path = PendingPairing::path_beside(config_path);
+        pending
+            .save(&path)
+            .with_context(|| format!("writing {}", path.display()))?;
+        Ok(pending)
+    }
+}
+
+/// Start a pairing at `now` (seconds since the epoch): refuse what must not be replaced, mint `K_t` into the session
+/// store, build the link, and save the record. The scope is checked before anything is minted.
+pub fn begin(args: PairArgs, now: u64, sessions_dir: PathBuf) -> anyhow::Result<Started> {
+    let pending_path = PendingPairing::path_beside(&args.config_path);
+    refuse_if_under_way(&pending_path, args.force, now)?;
     if let Some(scope) = &args.requested {
         encode_scope(scope).context("what this agent asks for cannot go in a pairing link")?;
     }

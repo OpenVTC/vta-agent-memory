@@ -299,11 +299,12 @@ pub enum PairingNotice {
     /// Scan this link with Keyring (or open it there) within `valid_for_secs`.
     Waiting {
         link: String,
-        vta_did: String,
+        /// The VTA this machine is set up for, when it is: a first pairing does not know it until the phone says.
+        vta_did: Option<String>,
         temp_did: String,
         valid_for_secs: u64,
     },
-    /// The number the VTA gives for the owner to type on the phone (`deviceEnrol`).
+    /// The number the owner types on the phone (D63: drawn by this agent when a phone scans the code).
     MatchNumber { number: String },
     /// The owner approved on the phone; the agent now signs in as `agent_did`.
     Approved { agent_did: String },
@@ -317,8 +318,14 @@ impl PairingNotice {
                 vta_did,
                 temp_did,
                 valid_for_secs,
-            } => json!({ "state": "waiting", "link": link, "vtaDid": vta_did, "tempDid": temp_did,
-                         "validForSecs": valid_for_secs }),
+            } => {
+                let mut v = json!({ "state": "waiting", "link": link, "tempDid": temp_did,
+                                    "validForSecs": valid_for_secs });
+                if let (Some(vta), Some(map)) = (vta_did, v.as_object_mut()) {
+                    map.insert("vtaDid".into(), json!(vta));
+                }
+                v
+            }
             PairingNotice::MatchNumber { number } => json!({ "state": "number", "number": number }),
             PairingNotice::Approved { agent_did } => {
                 json!({ "state": "approved", "agentDid": agent_did })

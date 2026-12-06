@@ -21,6 +21,8 @@ pub mod oob;
 pub mod others;
 pub mod owner;
 pub mod pair;
+pub mod pair_mailbox;
+pub mod pair_protocol;
 pub mod pairing;
 pub mod persona;
 pub mod profile;
