@@ -284,9 +284,14 @@ impl AtmWire {
         Ok((atm, profile))
     }
 
-    /// Forget the session after a failure, so the next send signs in afresh.
+    /// Forget the session after a failure, so the next send signs in afresh. The session's ATM is shut down, since
+    /// dropping it does not stop its background task. It is taken out under the lock and shut down after the lock is
+    /// released, so a concurrent send is not held up behind the shutdown.
     async fn forget(&self) {
-        *self.session.lock().await = None;
+        let old = self.session.lock().await.take();
+        if let Some(s) = old {
+            s.atm.graceful_shutdown().await;
+        }
     }
 }
 
@@ -696,5 +701,54 @@ mod tests {
                 .await;
             assert_eq!(got.err().as_deref(), Some(name));
         }
+    }
+
+    /// `forget` empties the session slot and shuts the dropped session's ATM down (its deletion handler stops),
+    /// within a bounded time.
+    #[tokio::test]
+    async fn forget_empties_the_slot_and_shuts_the_atm_down() {
+        use affinidi_tdk::common::TDKSharedState;
+        use affinidi_tdk::messaging::ATM;
+        use affinidi_tdk::messaging::config::ATMConfig;
+        use affinidi_tdk::messaging::profiles::ATMProfile;
+
+        let (agent, _, _) = vta_sdk::did_key::generate_did_key().unwrap();
+        let resolver = vta_sdk::resolver::shared_did_resolver(None).await.unwrap();
+        let cfg = affinidi_tdk::common::config::TDKConfig::builder()
+            .with_did_resolver(resolver)
+            .build()
+            .unwrap();
+        let tdk = Arc::new(TDKSharedState::new(cfg).await.unwrap());
+        let atm = ATM::new(ATMConfig::builder().build().unwrap(), tdk)
+            .await
+            .unwrap();
+        let profile = Arc::new(
+            ATMProfile::new(&atm, None, agent.clone(), None)
+                .await
+                .unwrap(),
+        );
+        // A handle that completes when the ATM's deletion handler is told to stop.
+        let (_to_handler, from_sdk) = tokio::sync::mpsc::channel(1);
+        let (to_sdk, _from_handler) = tokio::sync::mpsc::channel(1);
+        let stopped = atm.start_deletion_handler(from_sdk, to_sdk).await.unwrap();
+        assert!(!stopped.is_finished());
+
+        let wire = AtmWire::default();
+        *wire.session.lock().await = Some(Session {
+            did: agent,
+            mediator: "did:web:m".into(),
+            atm,
+            profile,
+        });
+        tokio::time::timeout(Duration::from_secs(10), wire.forget())
+            .await
+            .expect("forget returns promptly");
+        assert!(wire.session.lock().await.is_none());
+        tokio::time::timeout(Duration::from_secs(5), stopped)
+            .await
+            .expect("the ATM was shut down")
+            .unwrap();
+        // Forgetting again, with nothing cached, is harmless.
+        wire.forget().await;
     }
 }
