@@ -12,8 +12,8 @@ use vta_sdk::error::VtaError;
 
 use vta_agent_memory::config::Config;
 use vta_agent_memory::connect::agent_enrol::{
-    AGENT_ROLE, Granted, Registered, agent_config, check_granter, created_by, granted,
-    granted_from, granter_matches, probe, register_as_ai_agent,
+    AGENT_ROLE, Granted, Registered, agent_config, check_granter, granted, granted_by,
+    granted_from, granter_matches, granter_recorded, probe, register_as_ai_agent,
 };
 use vta_agent_memory::connect::keys::PendingPairing;
 
@@ -30,8 +30,6 @@ struct FakeVta {
     register_refusal: Mutex<Option<fn() -> VtaError>>,
     /// Memories this agent cannot read.
     unreadable: Mutex<Vec<String>>,
-    /// What acl/show answers for `createdBy`; `None` leaves the member out.
-    created_by: Mutex<Option<String>>,
 }
 
 impl FakeVta {
@@ -60,17 +58,6 @@ impl LoopbackSink for FakeVta {
                 "scopes": self.scopes.lock().unwrap().clone(),
                 "capabilities": ["memory-read", "memory-write"],
             }));
-        }
-        if type_uri.ends_with("/acl/show/0.3") {
-            let mut entry = json!({
-                "subject": payload["subject"].clone(), "role": "application",
-                "act": { "scope": "contexts", "contexts": ["memories"] },
-                "capabilities": { "scope": "ceiling" }, "keys": { "scope": "none" },
-            });
-            if let Some(by) = self.created_by.lock().unwrap().clone() {
-                entry["createdBy"] = json!(by);
-            }
-            return Ok(json!({ "entry": entry }));
         }
         if type_uri.contains("/device/register/") {
             if let Some(refuse) = *self.register_refusal.lock().unwrap() {
@@ -361,28 +348,27 @@ fn control_a_config_from_init_or_setup_still_loads_without_bound_contexts() {
     assert!(Config::load(&path).unwrap().bound_contexts.is_empty());
 }
 
-// --- createdBy (Q6): the granter is read back from the VTA after the swap -----------------------------------------
+// --- granted_by (Q6): the granter the SDK's session store recorded from the swap answer ----------------------------
 
 #[test]
-fn the_entrys_created_by_comes_back_and_a_missing_one_is_refused() {
-    let vta = FakeVta::with("application", &["ctx:memories"]);
-    *vta.created_by.lock().unwrap() = Some("did:web:phone.example#key-1".into());
-    let c = client(&vta);
-    let by = block_on(created_by(&c, K_A)).unwrap();
-    assert_eq!(by, "did:web:phone.example#key-1");
-    let sent = vta.sent();
-    assert!(
-        sent.iter()
-            .any(|(t, p)| t.ends_with("/acl/show/0.3") && p["subject"] == K_A),
-        "{sent:?}"
+fn the_recorded_granter_comes_back_and_a_missing_one_means_re_pair() {
+    assert_eq!(
+        granter_recorded(Some("did:web:phone.example#key-1".into())).unwrap(),
+        "did:web:phone.example#key-1"
     );
+    for missing in [None, Some(String::new()), Some("  ".into())] {
+        let err = granter_recorded(missing).unwrap_err();
+        assert!(err.to_string().contains("Re-pair needed"), "{err}");
+    }
+}
 
-    *vta.created_by.lock().unwrap() = None;
-    let err = block_on(created_by(&c, K_A)).unwrap_err();
-    assert!(
-        err.to_string().contains("does not say who made it"),
-        "{err}"
-    );
+#[test]
+fn a_session_store_with_no_session_records_no_granter() {
+    let dir = tempfile::tempdir().unwrap();
+    let store =
+        vta_sdk::session::SessionStore::new("vta-agent-memory-test", dir.path().to_path_buf());
+    let err = granted_by(&store, "never-paired").unwrap_err();
+    assert!(err.to_string().contains("Re-pair needed"), "{err}");
 }
 
 #[test]

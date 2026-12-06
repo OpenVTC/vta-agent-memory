@@ -1395,3 +1395,29 @@ async fn a_report_queued_again_after_a_stop_is_sent_under_the_same_id() {
         "Keyring drops the repeat by its id"
     );
 }
+
+#[test]
+fn a_re_pair_resets_the_connect_settings_and_a_first_pair_leaves_none() {
+    use vta_agent_memory::connect::settings::{Settings, path_beside};
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let settings_path = path_beside(&config);
+    let shown = at("2026-11-28T10:00:00Z");
+    // A first pair: no settings file is made, and the defaults read.
+    start_after_pairing(&config, shown, None).unwrap();
+    assert!(!settings_path.exists());
+    assert_eq!(Settings::load(&settings_path), Settings::default());
+    // The last agent's settings.
+    Settings {
+        answers_others: true,
+        locale: "fr".into(),
+        handle: Some("old-agent".into()),
+    }
+    .save(&settings_path)
+    .unwrap();
+    assert!(Settings::load(&settings_path).answers_others);
+    // A re-pair resets them to the defaults.
+    start_after_pairing(&config, shown + Duration::hours(1), None).unwrap();
+    assert!(!settings_path.exists());
+    assert_eq!(Settings::load(&settings_path), Settings::default());
+}

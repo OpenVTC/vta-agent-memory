@@ -41,7 +41,7 @@ use std::path::{Path, PathBuf};
 use vti_secrets::onboarding::IntegrationOnboarding;
 
 use crate::config::{CONFIG_VERSION, Config, Identity, write_owner_only};
-use crate::setup::{AGENT_ROLE, SetupOutcome, verify};
+use crate::setup::{AGENT_CAPABILITIES, AGENT_ROLE, SetupOutcome, verify};
 
 /// Pending-file schema version.
 const PENDING_VERSION: u8 = 1;
@@ -107,9 +107,10 @@ impl PendingEnrolment {
                 ctx = self.context_id
             ),
             format!(
-                "pnm acl create --did {} --role {AGENT_ROLE} --contexts {} --purposes {} \
-                 --label vta-agent-memory",
+                "pnm acl create --did {} --role {AGENT_ROLE} --capabilities {} --contexts {} \
+                 --purposes {} --label vta-agent-memory",
                 self.ephemeral_did,
+                AGENT_CAPABILITIES.join(","),
                 self.context_id,
                 crate::store::DEFAULT_PURPOSE
             ),
@@ -357,8 +358,27 @@ mod tests {
         assert_eq!(
             cmds[1],
             "pnm acl create --did did:key:z6MkTemp --role application \
+             --capabilities memory-read,memory-write,room-present,room-open \
              --contexts agent-memory --purposes personalisation --label vta-agent-memory"
         );
+    }
+
+    #[test]
+    fn the_grant_commands_ask_for_none_of_the_six_signing_capabilities() {
+        let acl = pending().grant_commands().remove(1);
+        let listed = acl
+            .split("--capabilities ")
+            .nth(1)
+            .and_then(|r| r.split_whitespace().next())
+            .expect("the command names its capabilities");
+        let names: Vec<&str> = listed.split(',').collect();
+        assert!(!names.is_empty());
+        for n in names {
+            assert!(
+                !crate::setup::PERSONA_SIGNING_CAPABILITIES.contains(&n),
+                "{n}"
+            );
+        }
     }
 
     #[test]

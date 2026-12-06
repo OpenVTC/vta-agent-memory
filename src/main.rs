@@ -1725,7 +1725,7 @@ async fn pair(c: PairCommand) -> anyhow::Result<()> {
         });
 
     // R4: K_t signs in on the mediator and opens both forwarded flags before there is a link to show.
-    let mediator_did = pair_mailbox::mediator_did_for(&c.pair_mediator)?;
+    let mediator_did = pair_mailbox::mediator_did_for(&c.pair_mediator).await?;
     let key = TempKey::mint()?;
     let account = key.account(&mediator_did).await?;
     let opened = pair_mailbox::open_account(&account).await;
@@ -1835,12 +1835,13 @@ async fn pair(c: PairCommand) -> anyhow::Result<()> {
     // Close the socket before anything can fail: the mediator allows one per DID.
     client.shutdown().await;
 
-    let session = vta_sdk::session::SessionStore::new(
+    let store = vta_sdk::session::SessionStore::new(
         vta_agent_memory::enrol::SERVICE_NAME,
         pending.sessions_dir.clone(),
-    )
-    .loaded_session(&pending.session_key)
-    .ok_or_else(|| anyhow::anyhow!("signed in, but the session store has no record of it"))?;
+    );
+    let session = store
+        .loaded_session(&pending.session_key)
+        .ok_or_else(|| anyhow::anyhow!("signed in, but the session store has no record of it"))?;
     pair::check_signed_in(&pending, session.vta_did.as_deref(), &session.client_did)?;
 
     let pending_path = PendingPairing::path_beside(&c.config_path);
@@ -1876,8 +1877,8 @@ async fn pair(c: PairCommand) -> anyhow::Result<()> {
         .unwrap_or_else(|| vta_agent_memory::store::DEFAULT_PURPOSE.to_string());
     let enrolled = async {
         use vta_agent_memory::connect::agent_enrol;
-        let created_by = agent_enrol::created_by(&client, &session.client_did).await?;
-        agent_enrol::check_granter(&created_by, &granter_did)?;
+        let granted_by = agent_enrol::granted_by(&store, &pending.session_key)?;
+        agent_enrol::check_granter(&granted_by, &granter_did)?;
         let registered = agent_enrol::register_as_ai_agent(&client, &c.name).await?;
         let granted = agent_enrol::granted(&client).await?;
         let found = agent_enrol::probe(&client, &granted.contexts, &purpose).await?;

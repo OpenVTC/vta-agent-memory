@@ -461,6 +461,17 @@ async fn an_invalid_claim_is_not_answered_and_draws_no_number() {
 }
 
 #[tokio::test]
+async fn a_claim_naming_the_mediators_did_webvh_is_the_same_mediator() {
+    let mut r = rig(Pin::default());
+    let p = key();
+    let t_did = r.k_t.holder_did().to_string();
+    let now = plus(t0(), 5);
+    let webvh = claim_doc(&p, &t_did, &format!("did:webvh:QmScid:{HOST}"), REQUEST).await;
+    let h = r.agent.handle(&webvh, now).await.unwrap();
+    assert!(matches!(h.event, Event::Scanned { .. }));
+}
+
+#[tokio::test]
 async fn the_number_is_drawn_at_the_claim_and_checked_once_whatever_the_second_message_says() {
     // R2's tests: a wrong number, then the right one with a new id: numberMismatch comes back both times.
     let mut r = rig(Pin::default());
@@ -1014,6 +1025,20 @@ async fn an_unknown_verdict_ends_the_request_with_one_line_and_never_retries_a_n
             Received::CouldNotPair(_)
         ));
     }
+    let (k_t, k_p) = (key(), key());
+    let mut phone = PhoneHalf::new(k_p.clone(), &link(&k_t)).unwrap();
+    phone.claim(t0()).await.unwrap();
+    let major = signed(
+        &k_t,
+        "keyring/agent/pair-verdict/2.0",
+        k_p.holder_did(),
+        json!({"version":"2.0","requestId":REQUEST,"result":"waiting"}),
+    )
+    .await;
+    assert!(matches!(
+        phone.receive(&major, t0()).await,
+        Received::CouldNotPair(_)
+    ));
     let (k_t, k_p) = (key(), key());
     let mut phone = PhoneHalf::new(k_p.clone(), &link(&k_t)).unwrap();
     phone.claim(t0()).await.unwrap();

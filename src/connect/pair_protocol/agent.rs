@@ -137,7 +137,7 @@ impl Handled {
     }
 }
 
-enum State {
+pub(super) enum State {
     /// No claim yet.
     Open,
     /// The first claim was taken; its `waiting` answer is stored for repeats.
@@ -164,7 +164,7 @@ pub struct AgentHalf {
     mediator_host: String,
     expires_at: DateTime<Utc>,
     pin: Pin,
-    state: State,
+    pub(super) state: State,
 }
 
 impl std::fmt::Debug for AgentHalf {

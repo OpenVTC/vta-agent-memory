@@ -26,6 +26,9 @@ pub mod registry;
 pub mod terminal;
 pub mod wire;
 
+#[cfg(test)]
+mod vectors;
+
 use std::time::Duration;
 
 /// How long a code lives from its QR (bam-4 finding 3): claim, number and message all fall inside it.

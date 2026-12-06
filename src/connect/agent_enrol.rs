@@ -16,6 +16,7 @@ use anyhow::{Context, bail};
 use serde_json::{Map, Value, json};
 use vta_sdk::client::VtaClient;
 use vta_sdk::error::VtaError;
+use vta_sdk::session::SessionStore;
 
 use super::keys::PendingPairing;
 use crate::config::{CONFIG_VERSION, Config, Identity};
@@ -98,38 +99,30 @@ pub fn granted_from(answer: &Value) -> anyhow::Result<Granted> {
     })
 }
 
-/// The VTA's own record of who made this agent's entry (D63, bam-4 finding 2 step 9; the plan's Q6): the entry's
-/// `createdBy`, read **after the swap**, as `K_a`.
+/// The VTA's own record of who made this agent's entry (D63, bam-4 finding 2 step 9; the plan's Q6): the `createdBy`
+/// of the `acl/swap-key` answer, which `vta-sdk` (0.101 on) keeps with the session as `SessionStore::granted_by`.
 ///
-/// `vta-sdk` 0.98's `rotate_key_over_client` discards the entry `swap_acl_for` returns, and the session store swaps
-/// inside its first sign-in, so the swap's own answer is out of reach. The swap keeps the entry (it changes the
-/// subject, not who created it), so the plugin reads the entry back with `acl/show` for its own subject once it is
-/// `K_a`. An entry with no `createdBy` is refused, never read as "no granter": the check below needs a value.
-pub async fn created_by(client: &VtaClient, subject: &str) -> anyhow::Result<String> {
-    let entry = client.get_acl(subject).await.map_err(|e| {
-        let said = format!("{e:#}");
-        if said.contains("admin or initiator role required") {
-            // Seen on a real VTA (2026-12-02): `acl/show` is for managers, and the agent's entry is
-            // an `application`. The grant exists; the granter cannot be confirmed, so nothing is kept.
-            anyhow::anyhow!(
-                "the VTA does not let this agent read its own entry (`acl/show` needs an administrator), so who made                  the grant cannot be confirmed and nothing was kept. The entry the VTA made still exists: remove it                  in Keyring or at the VTA. ({said})"
-            )
-        } else {
-            anyhow::anyhow!("reading this agent's own entry back from the VTA: {said}")
-        }
-    })?;
-    anyhow::ensure!(
-        entry.did == subject,
-        "the VTA answered with the entry of {}, not this agent's ({subject})",
-        entry.did
-    );
-    anyhow::ensure!(
-        !entry.created_by.trim().is_empty(),
-        "the VTA's record of this agent's entry does not say who made it, so the grant cannot be checked against \
-         the administrator the phone named. Nothing was kept."
-    );
-    Ok(entry.created_by)
+/// The session store swaps the throwaway key `K_t` for `K_a` inside the first sign-in and records the swap answer's
+/// `createdBy`. Reading it back from the VTA instead (`acl/show`) fails: the swapped `application` entry is not an
+/// administrator and is refused. `None` means the session never rotated or rotated before the SDK recorded this, so
+/// the granter cannot be confirmed: that is refused (never read as "no granter, skip the check") and the agent
+/// pairs again.
+pub fn granted_by(store: &SessionStore, session_key: &str) -> anyhow::Result<String> {
+    granter_recorded(store.granted_by(session_key))
 }
+
+/// [`granted_by`] over the value the session store gave: a missing or blank one is refused with the re-pair line.
+pub fn granter_recorded(recorded: Option<String>) -> anyhow::Result<String> {
+    match recorded {
+        Some(by) if !by.trim().is_empty() => Ok(by),
+        _ => anyhow::bail!(REPAIR_NEEDED_LINE),
+    }
+}
+
+/// The terminal's line when the session records no granter. Nothing was kept; the entry the VTA made still exists.
+pub const REPAIR_NEEDED_LINE: &str = "Re-pair needed: this agent's session does not record who granted it (it never \
+swapped its key, or swapped before the SDK kept the granter), so the grant cannot be checked against the administrator \
+the phone named. Nothing was kept. Remove the entry in Keyring or at the VTA, then pair again.";
 
 /// R5: the VTA's `createdBy` with a `#fragment` removed (a key id names a key of the DID, not another DID), then
 /// compared **exactly** with the granter DID the phone named. No conversion between methods or numalgos.
