@@ -11,7 +11,8 @@
 # (the `workflow hygiene` job fails on one that is not), no secrets are used, and the token is read-only except in
 # the one `publish` job that creates the release.
 #
-# Native runners, no cross-compilation: each target builds on a machine of its own architecture. Linux builds on
+# Native runners: each target builds on a machine of its own architecture, except aarch64-apple-darwin, which is
+# cross-compiled on the Intel macOS runner (its binary is not run by CI). Linux builds on
 # Ubuntu 22.04 (glibc 2.35) rather than `latest`, so the binary also runs on older distributions. The Linux binary
 # links `libdbus-1` dynamically (the keyring dependency), so the machine running it needs that library installed.
 name: Release
@@ -69,8 +70,10 @@ jobs:
           all_targets = [
               {"target": "x86_64-unknown-linux-gnu", "os": "ubuntu-22.04"},
               {"target": "aarch64-unknown-linux-gnu", "os": "ubuntu-22.04-arm"},
-              {"target": "aarch64-apple-darwin", "os": "macos-15"},
-              {"target": "x86_64-apple-darwin", "os": "macos-15-intel"},
+              # Cross-compiled on the Intel runner: GitHub's macOS arm runners are often not acquired. The Intel
+              # runner cannot execute the result, so the smoke test is skipped for it (`cross`).
+              {"target": "aarch64-apple-darwin", "os": "macos-15-intel", "cross": True},
+              {"target": "x86_64-apple-darwin", "os": "macos-15-intel", "cross": False},
           ]
           if os.environ["EVENT"] == "push":
               chosen = all_targets
@@ -121,8 +124,20 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
 
+      - name: Add the cross target
+        if: matrix.cross
+        run: rustup target add "${{ matrix.target }}"
+
       - name: Build
         run: cargo build --release --locked --target "${{ matrix.target }}"
+
+      # A cross-compiled binary cannot run here, so check its architecture instead of running it.
+      - name: Check the architecture
+        if: matrix.cross
+        run: |
+          out=$(file "target/${{ matrix.target }}/release/vta-agent-memory")
+          echo "$out"
+          case "${{ matrix.target }}" in aarch64-apple-darwin) echo "$out" | grep -q "Mach-O.*arm64" ;; esac
 
       - name: Package
         run: |
@@ -137,6 +152,7 @@ jobs:
 
       # A binary that cannot even print its version is not worth a release.
       - name: Smoke test
+        if: ${{ !matrix.cross }}
         run: |
           "dist/vta-agent-memory-${{ matrix.target }}/vta-agent-memory" --version
 
