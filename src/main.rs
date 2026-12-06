@@ -738,6 +738,23 @@ async fn daemon(
         command = %turn.program.display(),
         "running headless: each message from Keyring is one turn of the turn command"
     );
+    // The daemon owns the agent's chat as a `serve` does, and must hold the same lock: otherwise a `serve` started by
+    // its own turn command (`claude -p` loads the plugin) or by any Claude Code session takes it, opens a second
+    // mediator socket for the same DID and advances the inbox under the daemon. Held for the whole run.
+    let _chat_lock = match vta_agent_memory::connect::holder::claim(
+        &vta_agent_memory::connect::holder::path_beside(config_path),
+        std::process::id(),
+        chrono::Utc::now(),
+    )? {
+        vta_agent_memory::connect::holder::Claim::Held(lock) => lock,
+        vta_agent_memory::connect::holder::Claim::Taken(holder) => anyhow::bail!(
+            "{}",
+            holder.map_or_else(
+                || "another process already holds this agent's chat; stop it before starting the daemon".to_string(),
+                |h| h.message(),
+            )
+        ),
+    };
     let lazy = Arc::new(vta_agent_memory::lazy::LazyStore::new(config_path));
     let outbox = Arc::new(std::sync::Mutex::new(
         vta_agent_memory::connect::mediator::Outbox::new(),
