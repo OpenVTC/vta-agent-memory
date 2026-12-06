@@ -125,13 +125,16 @@ fn room_session_print_shows_the_command_and_writes_its_files_owner_only() {
 }
 
 #[test]
-fn the_plugins_hooks_name_the_gate_and_the_recall() {
+fn the_plugins_hooks_name_the_recall_and_no_gate() {
+    // The gate is the room session's own (its `--settings`, under its own `CLAUDE_CONFIG_DIR`, where the plugin does
+    // not load). In the plugin it would run before every tool call of every user, and a binary older than the plugin
+    // (no `hook-gate` subcommand: clap exits 2, a blocking deny) would refuse every tool call in every session.
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("hooks/hooks.json");
     let hooks: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    let pre = hooks["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
-        .as_str()
-        .unwrap();
-    assert!(pre.ends_with("vta-agent-memory hook-gate"), "{pre}");
+    assert!(
+        hooks["hooks"].get("PreToolUse").is_none(),
+        "the plugin registers no PreToolUse hook"
+    );
     let start = hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"]
         .as_str()
         .unwrap();
