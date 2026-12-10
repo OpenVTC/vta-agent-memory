@@ -1270,6 +1270,8 @@ async fn serve(config_path: &std::path::Path, channel: bool) -> anyhow::Result<(
     );
 
     let mut paired = paired_session(config_path);
+    // The session key of a paired agent that went to standby: it asks for the chat again later.
+    let mut standby_paired: Option<String> = None;
     // One `serve` at a time holds the agent's chat. A later one (another Claude Code session on this machine) goes to
     // standby: the memory tools below still work, but it starts no owner, rooms or channel, and says why.
     let _chat_lock = if paired.is_some() {
@@ -1286,7 +1288,7 @@ async fn serve(config_path: &std::path::Path, channel: bool) -> anyhow::Result<(
                 );
                 eprintln!("vta-agent-memory: {line}");
                 tracing::warn!("{line}");
-                paired = None;
+                standby_paired = paired.take();
                 None
             }
             Err(e) => {
@@ -1336,72 +1338,66 @@ async fn serve(config_path: &std::path::Path, channel: bool) -> anyhow::Result<(
         }
     }
 
-    // A paired agent's rooms (plan D53, D56): read here, on the one VTA connection, for the room-only session, and
-    // its replies written here. Nothing of a room reaches this session's model: room lines go to the room inbox.
-    // The room read grant's first start (step R4): no window without a grant, no earlier posts baked into a queued line.
-    if paired.is_some() && _chat_lock.is_some() {
-        vta_agent_memory::connect::room_recent::upgrade(config_path);
-    }
+    // The chat's background work (rooms, headless turns, the owner's mediator session) starts here for the holder, or
+    // later for a standby serve that takes the chat over (see below).
     let rooms_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let rooms = paired.clone().map(|session_key| {
-        let lazy = lazy.clone();
-        let config_path = config_path.to_path_buf();
-        let stop = rooms_stop.clone();
-        tokio::task::spawn_blocking(move || {
-            tokio::runtime::Handle::current().block_on(run_rooms(
+    let turns_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let chat: Arc<std::sync::Mutex<Option<ChatTasks>>> = Arc::new(std::sync::Mutex::new(None));
+    let standby_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut takeover = None;
+    if let (Some(session_key), Some(lock)) = (paired.clone(), _chat_lock) {
+        let tasks = start_chat(
+            &lazy,
+            config_path,
+            session_key,
+            &outbox,
+            &host_claim,
+            &rooms_stop,
+            &turns_stop,
+            lock,
+        );
+        *chat.lock().unwrap() = Some(tasks);
+    } else if let Some(session_key) = standby_paired {
+        // Standby: ask again now and then, and take the chat over when its holder has ended. The model's tools were
+        // listed at start (no `reply`/`inbox`/channel here), so a restart of the session gets those back; the owner,
+        // rooms and headless turns start at once.
+        let (lazy, config_path, outbox, host_claim) = (
+            lazy.clone(),
+            config_path.to_path_buf(),
+            outbox.clone(),
+            host_claim.clone(),
+        );
+        let (chat, rooms_stop, turns_stop, standby_stop) = (
+            chat.clone(),
+            rooms_stop.clone(),
+            turns_stop.clone(),
+            standby_stop.clone(),
+        );
+        takeover = Some(tokio::spawn(async move {
+            let lock = vta_agent_memory::connect::holder::wait_for_chat(
+                vta_agent_memory::connect::holder::path_beside(&config_path),
+                std::process::id(),
+                vta_agent_memory::connect::holder::STANDBY_RETRY,
+                &standby_stop,
+            )
+            .await;
+            let Some(lock) = lock else { return };
+            let line = "the serve that held this agent's chat has ended; this serve now holds it (restart the session to get the reply and inbox tools back)";
+            eprintln!("vta-agent-memory: {line}");
+            tracing::info!("{line}");
+            let tasks = start_chat(
                 &lazy,
                 &config_path,
-                &session_key,
-                &stop,
-            ));
-        })
-    });
-
-    // Headless room turns (Alberto, 2026-12-05): this `serve` answers room mentions in the background, one `claude -p`
-    // turn at a time, while no interactive room session runs. Each turn has the room session's isolation (D56).
-    let turns_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let turns = match (paired.is_some(), std::env::current_exe()) {
-        (true, Ok(exe)) => {
-            let config_path = config_path.to_path_buf();
-            let stop = turns_stop.clone();
-            Some(tokio::spawn(async move {
-                let runner = vta_agent_memory::room_turns::TurnRunner {
-                    program: "claude".into(),
-                    exe,
-                    config_path,
-                    timeout: vta_agent_memory::room_turns::TURN_TIMEOUT,
-                    backoff: vta_agent_memory::room_turns::TURN_BACKOFF,
-                    // Every turn bills the account the room session signs in with: a rolling cap, kept across restarts.
-                    per_window: vta_agent_memory::room_turns::turns_per_hour(
-                        std::env::var(vta_agent_memory::room_turns::TURNS_PER_HOUR_ENV)
-                            .ok()
-                            .as_deref(),
-                    ),
-                    window: vta_agent_memory::room_turns::TURN_WINDOW,
-                };
-                vta_agent_memory::room_turns::keep_turns(
-                    &runner,
-                    || std::env::vars_os().collect(),
-                    &stop,
-                )
-                .await
-            }))
-        }
-        _ => None,
-    };
-
-    // A paired agent's one mediator session: owned here, in the background, so `serve` starts whatever the VTA does.
-    let owner = paired.map(|_| {
-        let lazy = lazy.clone();
-        let config_path = config_path.to_path_buf();
-        let outbox = outbox.clone();
-        let host_claim = host_claim.clone();
-        tokio::spawn(async move {
-            if let Err(e) = run_connect_owner(&lazy, &config_path, outbox, host_claim).await {
-                tracing::warn!(error = %e, "the agent's mediator session stopped");
-            }
-        })
-    });
+                session_key,
+                &outbox,
+                &host_claim,
+                &rooms_stop,
+                &turns_stop,
+                lock,
+            );
+            *chat.lock().unwrap() = Some(tasks);
+        }));
+    }
 
     // Serve, wait, then shut the transport down *however* serving ended. A
     // bare `?` on `waiting()` would skip teardown on the ordinary
@@ -1417,23 +1413,123 @@ async fn serve(config_path: &std::path::Path, channel: bool) -> anyhow::Result<(
     // before its socket is shut and its owner lock let go.
     #[cfg(feature = "hcp")]
     hcp.shutdown().await;
-    // The owner first: it uses the client `lazy` is about to close. Aborted only at an await, never between a seen
-    // id's claim and its inbox line, which run without one.
-    if let Some(owner) = owner {
+    // A standby that never got the chat stops asking; one that did has its tasks in `chat`.
+    standby_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Some(takeover) = takeover {
+        takeover.abort();
+        let _ = takeover.await;
+    }
+    let tasks = chat.lock().unwrap().take();
+    if let Some(ChatTasks {
+        owner,
+        rooms,
+        turns,
+        _lock,
+    }) = tasks
+    {
+        // The owner first: it uses the client `lazy` is about to close. Aborted only at an await, never between a seen
+        // id's claim and its inbox line, which run without one.
         owner.abort();
         let _ = owner.await;
-    }
-    rooms_stop.store(true, std::sync::atomic::Ordering::SeqCst);
-    turns_stop.store(true, std::sync::atomic::Ordering::SeqCst);
-    if let Some(turns) = turns {
+        rooms_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        turns_stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = turns.await;
-    }
-    if let Some(rooms) = rooms {
         // It looks at the flag at least once a second between passes.
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), rooms).await;
     }
     lazy.shutdown().await;
     served
+}
+
+/// What a `serve` that holds the agent's chat runs in the background, and the lock that keeps it the only one.
+struct ChatTasks {
+    owner: tokio::task::JoinHandle<()>,
+    rooms: tokio::task::JoinHandle<()>,
+    turns: tokio::task::JoinHandle<()>,
+    _lock: vta_agent_memory::connect::holder::ChatLock,
+}
+
+/// Start the chat's background work: the rooms, the headless room turns and the owner's mediator session. Called by
+/// the `serve` that holds the chat, at start, or by a standby one that has taken it over.
+#[allow(clippy::too_many_arguments)]
+fn start_chat(
+    lazy: &Arc<vta_agent_memory::lazy::LazyStore>,
+    config_path: &std::path::Path,
+    session_key: String,
+    outbox: &Arc<std::sync::Mutex<vta_agent_memory::connect::mediator::Outbox>>,
+    host_claim: &vta_agent_memory::connect::host::HostClaimCell,
+    rooms_stop: &Arc<std::sync::atomic::AtomicBool>,
+    turns_stop: &Arc<std::sync::atomic::AtomicBool>,
+    lock: vta_agent_memory::connect::holder::ChatLock,
+) -> ChatTasks {
+    // This serve owns the agent's chat: its mediator session keeps what was queued while it was away.
+    lazy.keep_inbox();
+    // The room read grant's first start (step R4): no window without a grant, no earlier posts baked into a queued line.
+    vta_agent_memory::connect::room_recent::upgrade(config_path);
+    // A paired agent's rooms (plan D53, D56): read here, on the one VTA connection, for the room-only session, and
+    // its replies written here. Nothing of a room reaches this session's model: room lines go to the room inbox.
+    let rooms = {
+        let lazy = lazy.clone();
+        let config_path = config_path.to_path_buf();
+        let stop = rooms_stop.clone();
+        tokio::task::spawn_blocking(move || {
+            tokio::runtime::Handle::current().block_on(run_rooms(
+                &lazy,
+                &config_path,
+                &session_key,
+                &stop,
+            ));
+        })
+    };
+    // Headless room turns (Alberto, 2026-12-05): this `serve` answers room mentions in the background, one `claude -p`
+    // turn at a time, while no interactive room session runs. Each turn has the room session's isolation (D56).
+    let turns = {
+        let config_path = config_path.to_path_buf();
+        let stop = turns_stop.clone();
+        tokio::spawn(async move {
+            let Ok(exe) = std::env::current_exe() else {
+                return;
+            };
+            let runner = vta_agent_memory::room_turns::TurnRunner {
+                program: "claude".into(),
+                exe,
+                config_path,
+                timeout: vta_agent_memory::room_turns::TURN_TIMEOUT,
+                backoff: vta_agent_memory::room_turns::TURN_BACKOFF,
+                // Every turn bills the account the room session signs in with: a rolling cap, kept across restarts.
+                per_window: vta_agent_memory::room_turns::turns_per_hour(
+                    std::env::var(vta_agent_memory::room_turns::TURNS_PER_HOUR_ENV)
+                        .ok()
+                        .as_deref(),
+                ),
+                window: vta_agent_memory::room_turns::TURN_WINDOW,
+            };
+            vta_agent_memory::room_turns::keep_turns(
+                &runner,
+                || std::env::vars_os().collect(),
+                &stop,
+            )
+            .await
+        })
+    };
+    // The agent's one mediator session: owned here, in the background, so `serve` starts whatever the VTA does.
+    let owner = {
+        let lazy = lazy.clone();
+        let config_path = config_path.to_path_buf();
+        let outbox = outbox.clone();
+        let host_claim = host_claim.clone();
+        tokio::spawn(async move {
+            if let Err(e) = run_connect_owner(&lazy, &config_path, outbox, host_claim).await {
+                tracing::warn!(error = %e, "the agent's mediator session stopped");
+            }
+        })
+    };
+    ChatTasks {
+        owner,
+        rooms,
+        turns,
+        _lock: lock,
+    }
 }
 
 /// `daemon` (plan §3.12, step 7.19): the owner's mediator session as `serve` runs it, with a turn command as the host

@@ -92,3 +92,57 @@ fn a_held_lock_with_an_unreadable_note_still_refuses() {
     ));
     drop(held);
 }
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use vta_agent_memory::connect::holder::wait_for_chat;
+
+#[tokio::test]
+async fn a_standby_serve_takes_the_chat_when_the_holder_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = path_beside(&dir.path().join("config.toml"));
+    let held = claim(&lock, 100, at(9)).unwrap();
+    let stop = AtomicBool::new(false);
+    let waiter = tokio::spawn({
+        let lock = lock.clone();
+        async move { wait_for_chat(lock, 200, Duration::from_millis(20), &stop).await }
+    });
+    // While the holder lives, the standby keeps waiting and the holder is unchanged.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiter.is_finished(), "a live holder is never displaced");
+    assert_eq!(current(&lock).unwrap().pid, 100);
+    drop(held);
+    let taken = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("the standby retries")
+        .unwrap();
+    assert!(
+        taken.is_some(),
+        "it holds the chat once the holder has ended"
+    );
+    assert_eq!(current(&lock).unwrap().pid, 200);
+}
+
+#[tokio::test]
+async fn a_standby_serve_that_is_stopped_stops_asking() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = path_beside(&dir.path().join("config.toml"));
+    let _held = claim(&lock, 100, at(9)).unwrap();
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let waiter = tokio::spawn({
+        let (lock, stop) = (lock.clone(), stop.clone());
+        async move {
+            wait_for_chat(lock, 200, Duration::from_millis(20), &stop)
+                .await
+                .is_none()
+        }
+    });
+    stop.store(true, Ordering::SeqCst);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    assert_eq!(current(&lock).unwrap().pid, 100, "nothing was taken");
+}

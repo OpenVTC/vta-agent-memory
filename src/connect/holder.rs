@@ -10,6 +10,9 @@
 //! The lock is an `flock` (`File::try_lock`), which the operating system drops when the holder dies, by any means. So
 //! a lock left by a dead process is never in the way: the next `serve` takes it and writes its own pid over the old
 //! one. The file's text alone never decides anything; it only says who, for the message and for `status`.
+//!
+//! A standby `serve` does not stay out for good: [`wait_for_chat`] asks again every [`STANDBY_RETRY`], so when the
+//! holder's session ends this one takes the chat over without anyone restarting it.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -114,5 +117,35 @@ pub fn current(lock_path: &Path) -> Option<Holder> {
         Ok(()) => None,
         Err(TryLockError::WouldBlock) => read_holder(&mut file),
         Err(TryLockError::Error(_)) => None,
+    }
+}
+
+/// How often a standby `serve` asks for the agent's chat again.
+pub const STANDBY_RETRY: Duration = Duration::from_secs(10);
+
+/// Ask for the agent's chat every `every` until it is free, then hold it. Returns `None` when `stop` is set first or
+/// the lock file cannot be used at all (a standby that cannot ask stays standby). The wait never takes the lock for
+/// a holder that is alive: only a free lock (its holder ended, by any means) is taken.
+pub async fn wait_for_chat(
+    lock_path: PathBuf,
+    pid: u32,
+    every: Duration,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Option<ChatLock> {
+    loop {
+        tokio::time::sleep(every).await;
+        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        let path = lock_path.clone();
+        match tokio::task::spawn_blocking(move || claim(&path, pid, Utc::now())).await {
+            Ok(Ok(Claim::Held(lock))) => return Some(lock),
+            Ok(Ok(Claim::Taken(_))) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "this standby serve cannot ask for the agent's chat; it stays standby");
+                return None;
+            }
+            Err(_) => return None,
+        }
     }
 }
