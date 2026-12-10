@@ -1385,6 +1385,10 @@ async fn serve(config_path: &std::path::Path, channel: bool) -> anyhow::Result<(
             let line = "the serve that held this agent's chat has ended; this serve now holds it (restart the session to get the reply and inbox tools back)";
             eprintln!("vta-agent-memory: {line}");
             tracing::info!("{line}");
+            // A memory call in the standby may already have opened a session that flushes the mailbox. Choose to keep
+            // it, then drop that session so the owner's connect (and the next memory call) opens one that does.
+            lazy.keep_inbox();
+            lazy.reset().await;
             let tasks = start_chat(
                 &lazy,
                 &config_path,
