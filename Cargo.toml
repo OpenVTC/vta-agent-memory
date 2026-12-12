@@ -104,7 +104,7 @@ unicode-normalization = "0.1"
 [dev-dependencies]
 tempfile = "3"
 # Decodes the terminal QR code back to the link, so the code `pair` prints is checked by a reader, not by its encoder.
-rqrr = "0.9"
+rqrr = "0.11"
 # `test-loopback` answers the Trust-Task surface in-process, so the integration
 # tests exercise the real payloads `memory_{put,list,delete}` build without a
 # VTA, a mediator, or a socket. Additive and zero-cost outside tests.
