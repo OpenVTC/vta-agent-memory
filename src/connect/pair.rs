@@ -460,7 +460,8 @@ pub fn begin_in(
 /// spaces and its light modules the blocks; on a light terminal it is the other way round. Either way a camera sees
 /// dark modules on a light ground.
 pub fn terminal_qr(link: &str, dark_terminal: bool) -> anyhow::Result<String> {
-    let code = QrCode::new(link.as_bytes()).context("the link does not fit a QR code")?;
+    let code = QrCode::new(link.as_bytes())
+        .map_err(|e| anyhow::anyhow!("the link does not fit a QR code: {e}"))?;
     let mut render = code.render::<Dense1x2>();
     if dark_terminal {
         render
