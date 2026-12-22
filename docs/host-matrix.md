@@ -19,7 +19,7 @@ chat is sent back to Keyring.
 
 | Name | Runs | Model |
 |---|---|---|
-| `claude` | `claude -p --output-format text [--model M]` | optional |
+| `claude` | `claude -p --output-format text --no-session-persistence [--model M]` | optional |
 | `codex` | `codex exec --skip-git-repo-check [-m M] -` | optional |
 | `ollama` | `ollama run M` | required |
 | `llm` | `llm [-m M]` (any model its plugins reach) | optional |
@@ -33,14 +33,26 @@ session) only where the CLI can be told to use one MCP server and no other. The 
 | Name | Memory tools in the turn | How |
 |---|---|---|
 | `claude` | yes | `--strict-mcp-config --allowedTools=mcp__vta-memory --mcp-config FILE` |
-| `codex` | yes, run live once (see Live) | `--ignore-user-config -s read-only` and the server in line: `-c mcp_servers.vta-memory.{command,args,env,default_tools_approval_mode}` |
-| `ollama`, `llm` | no | no such flag; the turn runs without them and the daemon warns at start |
+| `codex` | yes, run live once (see Live) | `--ignore-user-config --ephemeral -s read-only`, `--disable` for apps, plugins, remote_plugin, browser_use, browser_use_external, computer_use, in_app_browser, hooks, multi_agent and image_generation, `-c web_search="disabled" -c agents.enabled=false`, and the server in line: `-c mcp_servers.vta-memory.{command,args,env,default_tools_approval_mode}` |
+| `ollama`, `llm` | no | no such flag; the turn runs without them and the daemon warns at start. Its prompt still carries the recalled memory and the earlier exchanges |
 
 Codex facts (CLI 0.174.0, read from `codex exec --help` and `codex mcp get`, no model run): `-c key=value` takes TOML
 and defines an MCP server; `--ignore-user-config` skips `$CODEX_HOME/config.toml` (sign-in kept); a server's
 `default_tools_approval_mode = "approve"` is the pre-approval. Limits, not hidden: Codex has no `--strict-mcp-config`
-flag, so a project's own `.codex/config.toml` or a managed configuration could still add servers; the model's native
-tools (a read-only shell, web search) are not removed. The daemon only ever runs the owner's own messages (D23), so
+flag, so a project's own `.codex/config.toml` or a managed configuration could still add servers; Codex's own
+shell stays, by design: it is part of how Codex works, and `-s read-only` keeps it from writing. It can still read
+files the owner can read.
+
+Codex's other built-in tools are features or settings, not MCP servers, so `--ignore-user-config` leaves them on. The
+adapter turns off the ones that reach beyond this computer or start more work: `--disable` for the features in the
+table, `web_search="disabled"` for web search, and `agents.enabled=false` for sub-agents, because `--disable
+multi_agent` alone leaves the newer models their sub-agent tools. Measured with 0.174.0 and `gpt-6-luna`, signed in, on
+2026-12-11: without the two settings and the last three features a turn had `web__run`, `image_gen__imagegen` and the
+sub-agent tools, and asked to search the web it did. With them it had none of these, and the same request ran no
+search. The ignored test `the_installed_codex_knows_every_feature_the_adapter_turns_off` checks the names against the
+installed Codex without running a model; run it when the Codex version moves.
+
+A prompt turn carries the recalled memory and the owner's chat, so neither CLI keeps a session file: `--ephemeral` (codex) and `--no-session-persistence` (claude). The daemon only ever runs the owner's own messages (D23), so
 neither sees a stranger's text. The `exec` argv is pinned by a unit test; a real Codex turn listing and calling
 the tools is the live cell below: the listing and a recall are PASS, a save by tool call is not confirmed.
 

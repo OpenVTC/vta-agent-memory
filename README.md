@@ -466,7 +466,8 @@ you can open, and runs `claude` with `--strict-mcp-config` and a generated MCP c
 `serve`, which would open a second mediator socket for the agent and take the daemon's over, and the plugin's
 `SessionStart` recall is skipped for it (`VTA_AGENT_MEMORY_ROLE=daemon-turn`). This needs a unix socket. Codex has no
 MCP configuration flag, so `codex exec` is run with `--ignore-user-config` (none of your own MCP servers; its
-sign-in is kept), `-s read-only`, and the same server given in line as `-c mcp_servers.vta-memory.*` overrides, its
+sign-in is kept), `-s read-only`, its web search, connected apps, sub-agents and other built-in extras turned off
+(its read-only shell stays), and the same server given in line as `-c mcp_servers.vta-memory.*` overrides, its
 tools approved ahead. The `ollama` and `llm` providers have no such route, so their turns run without the memory
 tools, and the daemon logs a warning at start. `reply` and `inbox` are not offered to a turn: its stdout is the reply.
 

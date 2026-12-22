@@ -83,7 +83,14 @@ const MATRIX_ANSWER: &str = "You saved the train times.";
 /// command line is a change to this suite too.
 fn expected_argv(provider: &str) -> Vec<&'static str> {
     match provider {
-        "claude" => vec!["-p", "--output-format", "text", "--model", MATRIX_MODEL],
+        "claude" => vec![
+            "-p",
+            "--output-format",
+            "text",
+            "--no-session-persistence",
+            "--model",
+            MATRIX_MODEL,
+        ],
         "codex" => vec!["exec", "--skip-git-repo-check", "-m", MATRIX_MODEL, "-"],
         "ollama" => vec!["run", MATRIX_MODEL],
         "llm" => vec!["-m", MATRIX_MODEL],

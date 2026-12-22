@@ -38,16 +38,7 @@ pub fn cut_inside_fence(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
     }
-    const OPEN: &str = "<<<UNTRUSTED-MEMORY:";
-    let fenced = text.find(OPEN).and_then(|open_at| {
-        let end_open = open_at + text[open_at..].find(">>>")?;
-        let nonce = &text[open_at + OPEN.len()..end_open];
-        let close = format!("<<</UNTRUSTED-MEMORY:{nonce}>>>");
-        let inner_start = end_open + 3;
-        let close_at = text.rfind(&close).filter(|at| *at >= inner_start)?;
-        Some((inner_start, close_at, close))
-    });
-    match fenced {
+    match inside_fence(text) {
         Some((inner_start, close_at, close)) => {
             let head = &text[..inner_start];
             let budget = max.saturating_sub(head.chars().count() + close.chars().count() + 1);
@@ -60,6 +51,19 @@ pub fn cut_inside_fence(text: &str, max: usize) -> String {
             format!("{cut}\n{CUT_NOTE}")
         }
     }
+}
+
+/// Where the user's text starts and ends in fenced chat text (byte offsets), and the closing delimiter that follows it.
+/// `None` for text that is not fenced.
+pub(crate) fn inside_fence(text: &str) -> Option<(usize, usize, String)> {
+    const OPEN: &str = "<<<UNTRUSTED-MEMORY:";
+    let open_at = text.find(OPEN)?;
+    let end_open = open_at + text[open_at..].find(">>>")?;
+    let nonce = &text[open_at + OPEN.len()..end_open];
+    let close = format!("<<</UNTRUSTED-MEMORY:{nonce}>>>");
+    let inner_start = end_open + 3;
+    let close_at = text.rfind(&close).filter(|at| *at >= inner_start)?;
+    Some((inner_start, close_at, close))
 }
 
 fn content(event: &Event) -> String {

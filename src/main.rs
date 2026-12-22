@@ -1504,7 +1504,12 @@ async fn daemon(
         anyhow::bail!("the turn's memory tools need a unix socket; this platform has none");
     }
     let paths = vta_agent_memory::connect::inbox::Paths::beside(config_path);
-    let host = Arc::new(CommandHost::with_input(turn, input).with_env(turn_env));
+    let prompts = input == vta_agent_memory::daemon::TurnInput::Prompt;
+    let host = Arc::new(
+        CommandHost::with_input(turn, input)
+            .with_env(turn_env)
+            .with_memory_tools(memory),
+    );
     let stop = shutdown_signal();
     tokio::pin!(stop);
     loop {
@@ -1514,6 +1519,24 @@ async fn daemon(
                 "this agent's last reply to Keyring may not have arrived. {}",
                 refusal.line()
             );
+        }
+        // A prompt turn starts with the agent's memory recalled, as the plugin's `SessionStart` hook starts a Claude
+        // Code session: read only when the owner's chat is waiting, over the daemon's own session.
+        if prompts {
+            vta_agent_memory::daemon::refresh_recalled(
+                &host,
+                &paths,
+                vta_agent_memory::daemon::RECALL_TIMEOUT,
+                || {
+                    // A task of its own, so running out of time stops the wait and not the read. The read may be the
+                    // one connecting the daemon's only session: dropped half way, that session would be left open with
+                    // no one holding it.
+                    let lazy = lazy.clone();
+                    let read = tokio::spawn(async move { daemon_recall(&lazy).await });
+                    async move { read.await.unwrap_or_default() }
+                },
+            )
+            .await;
         }
         let pass = {
             let (paths, host) = (paths.clone(), host.clone());
@@ -1540,6 +1563,43 @@ async fn daemon(
     let _ = owner.await;
     lazy.shutdown().await;
     Ok(())
+}
+
+/// The memory a daemon's prompt turn starts with: what `recall --format json` gives a Claude Code session's
+/// `SessionStart` (the agent's bound memories, ranked for no query, the same body and the same bound), read over the
+/// daemon's own store. `None` when there is nothing, or when it could not be read: the turn still has the tools.
+async fn daemon_recall(lazy: &vta_agent_memory::lazy::LazyStore) -> Option<String> {
+    let read = async {
+        let cfg = lazy.config().await?;
+        let store = lazy.store().await?;
+        turn_recall(&store, cfg.recall_limit).await
+    };
+    match read.await {
+        Ok(body) => body,
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "memory recall for the turn unavailable; it runs without it");
+            None
+        }
+    }
+}
+
+/// [`daemon_recall`] over a connected store: the recalled memories, at most `limit`, or `None` when there are none.
+async fn turn_recall(store: &Store, limit: usize) -> anyhow::Result<Option<String>> {
+    let memories = store.memories().join("`, `");
+    let recall = store.recall_bound("", None, limit).await?;
+    unreadable(&recall.unavailable, true);
+    let entries: Vec<_> = recall.hits.iter().map(|(_, h)| &h.entry).collect();
+    if entries.is_empty() && recall.refused.is_empty() && recall.credentials.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(recall_body(
+        &memories,
+        entries,
+        &recall.refused,
+        &recall.credentials,
+        false,
+        Some(MAX_HOOK_CONTEXT_BYTES),
+    )))
 }
 
 /// SIGINT, or SIGTERM where there is one (how a service manager stops the daemon).
@@ -3096,9 +3156,61 @@ fn print_setup_outcome(o: &setup::SetupOutcome) {
     }
 }
 
+/// The integration tests' stand-in for the VTA's memory keyspace.
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_daemon_turn_starts_from_what_the_store_holds_and_from_nothing_when_it_is_empty() {
+        let (store, _vta) = common::store_with("proj");
+        // An empty memory is nothing to say, not an empty section.
+        assert_eq!(turn_recall(&store, 8).await.unwrap(), None);
+        for (name, about) in [
+            ("Grade", "Is in the 10th grade"),
+            ("Club", "Plays in the chess club"),
+        ] {
+            store
+                .save(&record::MemoryRecord::new(
+                    MemoryType::User,
+                    name,
+                    about,
+                    "said in chat",
+                    vec![],
+                ))
+                .await
+                .unwrap();
+        }
+        let body = turn_recall(&store, 8).await.unwrap().expect("two memories");
+        assert!(body.contains("Is in the 10th grade"), "{body}");
+        assert!(body.contains("Plays in the chess club"), "{body}");
+        assert!(body.contains("`proj`"), "{body}");
+        // Stored text is data: it comes inside the fence.
+        assert!(body.contains("<<<UNTRUSTED-MEMORY:"), "{body}");
+        // The configured limit holds.
+        let one = turn_recall(&store, 1).await.unwrap().expect("one memory");
+        assert_eq!(
+            [
+                one.contains("Is in the 10th grade"),
+                one.contains("Plays in the chess club")
+            ]
+            .iter()
+            .filter(|said| **said)
+            .count(),
+            1,
+            "{one}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_daemon_recall_that_cannot_be_read_is_no_recall() {
+        let lazy = vta_agent_memory::lazy::LazyStore::new("/nonexistent/config.json");
+        assert_eq!(daemon_recall(&lazy).await, None);
+    }
 
     #[test]
     fn credentials_render_as_key_and_label_inside_a_fence() {
