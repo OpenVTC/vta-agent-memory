@@ -54,6 +54,16 @@ env:
   # so the version the README promises is the one that is actually tested; the
   # install step fails if the two drift apart.
   RUST_TOOLCHAIN: 1.95.0
+  # Two compilers at a time, not one per core. The generated vti-specs crates
+  # are the largest thing built here: compiling `vti-specs-vtc` peaks near
+  # 8.5 GB and `vti-specs-vta` near 5.5 GB, and with a third beside them a 16 GB
+  # runner is out of memory and the job is killed (exit 143, no message).
+  CARGO_BUILD_JOBS: 2
+  # Line numbers in a panic's backtrace and no more, and no incremental state:
+  # a CI job builds once and nobody attaches a debugger. Less memory and disk.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  CARGO_INCREMENTAL: 0
 
 jobs:
   test:

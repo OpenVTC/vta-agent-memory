@@ -297,6 +297,8 @@ async fn onboard_dedicated_agent(
             // `any` (VTI-VTA-044): the one purpose every memory operation names.
             purposes: vta_sdk::acl::PurposeScope::listed([crate::store::DEFAULT_PURPOSE])
                 .map_err(|e| anyhow::anyhow!("the agent's purposes: {e}"))?,
+            // The agent signs no attestations (VTI-ACL-111).
+            attestation_grants: Vec::new(),
         })
         .await
         .with_context(|| {
