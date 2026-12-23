@@ -27,9 +27,19 @@ updates:
       interval: weekly
     cooldown:
       default-days: 7
-    # Patch releases travel together. Minor bumps stay separate: for the 0.x
-    # `vta-sdk` family a minor bump is a breaking one and needs its own review.
+    # Our own crates move in one PR, minor bumps too: they use each other's types,
+    # so one alone puts two copies of `vta-sdk` in the build and cannot compile
+    # (#95, #96). A 0.x minor bump is a breaking one, so that PR needs review.
+    # This group comes first because a dependency joins the first one it matches.
+    #
+    # Of everything else, patch releases travel together and minor bumps stay
+    # separate.
     groups:
+      vti-stack:
+        patterns:
+          - "vta-*"
+          - "vti-*"
+          - "affinidi-*"
       cargo-patch:
         update-types: ["patch"]
     commit-message:
