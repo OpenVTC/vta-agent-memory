@@ -76,9 +76,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-crypto"
-version = "0.5.0"
+version = "0.5.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ec5febd79585bc9723e158c44cdae404988cb1264cef6079efcd906021ef8bd"
+checksum = "23d5222be7fd317da805f4c08dfecaccd7ab4e87ed40e4e520fa317b4ca01e6a"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
@@ -88,8 +88,10 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.4",
  "hmac 0.13.0",
+ "hpke",
  "k256",
  "ml-dsa",
+ "ml-kem",
  "p256",
  "p384",
  "p521",
@@ -127,6 +129,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "affinidi-data-integrity"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1bcb1442d8d0ae9da6ce0072c8a1fcaac32d94e5f42cd5c927979c2a367697b4"
+dependencies = [
+ "affinidi-crypto",
+ "affinidi-encoding",
+ "affinidi-rdf-encoding",
+ "affinidi-secrets-resolver",
+ "affinidi-time",
+ "async-trait",
+ "ed25519-dalek",
+ "multibase",
+ "serde",
+ "serde_json",
+ "serde_json_canonicalizer",
+ "sha2 0.11.3",
+ "thiserror",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "affinidi-did-authentication"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -134,7 +159,7 @@ checksum = "0f00cfdc77bc76a57e69f63899361687e6422b86e19fb7aee3382e85d75e6a94"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-common",
- "affinidi-did-resolver-cache-sdk",
+ "affinidi-did-resolver-cache-sdk 0.10.2",
  "affinidi-encoding",
  "affinidi-messaging-core",
  "affinidi-messaging-didcomm",
@@ -151,10 +176,34 @@ dependencies = [
 ]
 
 [[package]]
-name = "affinidi-did-common"
-version = "0.6.0"
+name = "affinidi-did-authentication"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b24589a191e087b6e34ce3b251b28ae36b320a1b90fad2357b07781f90e8788f"
+checksum = "cf506d9c25b0d71ec0941b7c7c4ba0828267042513d7307f226b6a6e0af17886"
+dependencies = [
+ "affinidi-crypto",
+ "affinidi-did-common",
+ "affinidi-did-resolver-cache-sdk 0.11.5",
+ "affinidi-encoding",
+ "affinidi-messaging-core",
+ "affinidi-messaging-didcomm",
+ "affinidi-secrets-resolver",
+ "affinidi-time",
+ "base64 0.23.1",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "affinidi-did-common"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b3d339d9033137ea237923fe9f244dcc66e7428539c9472fa59e73a5ad1fa7ac"
 dependencies = [
  "affinidi-crypto",
  "affinidi-encoding",
@@ -176,12 +225,46 @@ dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-traits",
  "affinidi-did-web",
- "affinidi-did-webs",
- "affinidi-task-utils",
+ "affinidi-did-webs 0.16.0",
+ "affinidi-task-utils 0.1.1",
  "ahash",
  "base64 0.23.1",
- "did-scid",
- "didwebvh-rs",
+ "did-scid 0.6.2",
+ "didwebvh-rs 0.8.6",
+ "highway",
+ "moka",
+ "rand 0.10.4",
+ "rustls",
+ "rustls-platform-verifier",
+ "serde",
+ "serde-wasm-bindgen",
+ "serde_json",
+ "sha1 0.11.0",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-socket",
+]
+
+[[package]]
+name = "affinidi-did-resolver-cache-sdk"
+version = "0.11.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "db9c52c0869ec416b3a777e3e5ae98ba573ea56e0bd9a9d0f756e15ee496f4dd"
+dependencies = [
+ "affinidi-did-common",
+ "affinidi-did-resolver-traits",
+ "affinidi-did-web",
+ "affinidi-did-webs 0.17.0",
+ "affinidi-task-utils 0.2.0",
+ "ahash",
+ "base64 0.23.1",
+ "did-scid 0.9.0",
+ "didwebvh-rs 0.11.1",
  "highway",
  "moka",
  "rand 0.10.4",
@@ -237,8 +320,8 @@ dependencies = [
  "affinidi-crypto",
  "affinidi-did-common",
  "affinidi-did-resolver-traits",
- "affinidi-keri-core",
- "affinidi-keri-crypto",
+ "affinidi-keri-core 0.9.0",
+ "affinidi-keri-crypto 0.9.0",
  "affinidi-net-guard",
  "base64 0.23.1",
  "chrono",
@@ -251,11 +334,35 @@ dependencies = [
 ]
 
 [[package]]
-name = "affinidi-encoding"
-version = "0.2.0"
+name = "affinidi-did-webs"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "508445ae5a01caf7b056abd40db7557b770b4277bb02ab82e443218e767775ba"
+checksum = "becc2c8dc17ecfc444be094860cf9d9ccdc9c63a2ad6be59a0828f200bfd92d7"
 dependencies = [
+ "affinidi-cesr",
+ "affinidi-crypto",
+ "affinidi-did-common",
+ "affinidi-did-resolver-traits",
+ "affinidi-keri-core 0.11.0",
+ "affinidi-keri-crypto 0.11.0",
+ "affinidi-net-guard",
+ "affinidi-time",
+ "base64 0.23.1",
+ "ed25519-dalek",
+ "reqwest",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "affinidi-encoding"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "52da3c64d96a976320b9db1c7253bbee5f65fd4be830b5b97fa5ae9e3ac369fc"
+dependencies = [
+ "base64 0.23.1",
  "bs58",
  "serde",
  "thiserror",
@@ -270,8 +377,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9604a0632c6db888ac9cbc664f67fcce4b533bfcda6ca69580ab84f318e5f0b4"
 dependencies = [
  "affinidi-cesr",
- "affinidi-keri-crypto",
+ "affinidi-keri-crypto 0.9.0",
  "chrono",
+ "ciborium",
+ "indexmap 2.14.2",
+ "rmp-serde",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "affinidi-keri-core"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8bea4f5997b94cd8928d5d865206a5f56f3e5ee24861cdd5558cdd82214718f"
+dependencies = [
+ "affinidi-cesr",
+ "affinidi-keri-crypto 0.11.0",
+ "affinidi-time",
  "ciborium",
  "indexmap 2.14.2",
  "rmp-serde",
@@ -285,6 +409,27 @@ name = "affinidi-keri-crypto"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e5709323671506618c8e801bce16adb3da7ac3fe757fd700aabbde22502e86d"
+dependencies = [
+ "affinidi-cesr",
+ "argon2 0.5.3",
+ "blake2 0.10.6",
+ "blake3",
+ "ed25519-dalek",
+ "k256",
+ "p256",
+ "rand 0.10.4",
+ "sha2 0.11.3",
+ "sha3",
+ "subtle",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
+name = "affinidi-keri-crypto"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac0f93d566fd5458efe9e8ea65423855776bd5cb435974590effdf8c0bb942e6"
 dependencies = [
  "affinidi-cesr",
  "argon2 0.5.3",
@@ -337,9 +482,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-didcomm"
-version = "0.17.0"
+version = "0.17.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba3b28f3e7f9d23bf9303b3bfc3a79a2024ef7165bc13adf96c5a55859ef6a85"
+checksum = "6ac928980a4ba50488f7a1cb27e795bae8c2359639290b46c7321d0509692f08"
 dependencies = [
  "affinidi-crypto",
  "base64ct",
@@ -374,22 +519,61 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e1b61c698ffbeff3162bc5b8ca2779c40639490a04779402c3ad37d71de0756d"
 dependencies = [
  "affinidi-crypto",
- "affinidi-did-authentication",
+ "affinidi-did-authentication 0.5.0",
  "affinidi-did-common",
- "affinidi-did-resolver-cache-sdk",
  "affinidi-encoding",
  "affinidi-messaging-core",
  "affinidi-messaging-delivery",
  "affinidi-messaging-didcomm",
  "affinidi-messaging-mediator-types",
  "affinidi-secrets-resolver",
- "affinidi-task-utils",
- "affinidi-tdk-common",
- "affinidi-tsp",
+ "affinidi-task-utils 0.1.1",
+ "affinidi-tdk-common 0.9.0",
  "ahash",
  "async-trait",
  "base64 0.23.1",
  "chrono",
+ "futures-util",
+ "rand 0.10.4",
+ "reqwest",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "sha256",
+ "thiserror",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "trust-tasks-build 0.3.2",
+ "trust-tasks-proof 0.44.5",
+ "trust-tasks-rs 0.44.4",
+ "uuid",
+]
+
+[[package]]
+name = "affinidi-messaging-sdk"
+version = "0.55.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68273876fa18f937ba4027f8ca4ae48a59b39d6b9514d1fe7b1286ed24e67f5"
+dependencies = [
+ "affinidi-crypto",
+ "affinidi-did-authentication 0.6.1",
+ "affinidi-did-common",
+ "affinidi-did-resolver-cache-sdk 0.11.5",
+ "affinidi-encoding",
+ "affinidi-messaging-core",
+ "affinidi-messaging-delivery",
+ "affinidi-messaging-didcomm",
+ "affinidi-messaging-mediator-types",
+ "affinidi-secrets-resolver",
+ "affinidi-task-utils 0.2.0",
+ "affinidi-tdk-common 0.10.1",
+ "affinidi-time",
+ "affinidi-tsp",
+ "ahash",
+ "async-trait",
+ "base64 0.23.1",
  "futures-util",
  "hyper",
  "rand 0.10.4",
@@ -403,9 +587,9 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tracing",
- "trust-tasks-build",
- "trust-tasks-proof",
- "trust-tasks-rs",
+ "trust-tasks-build 0.4.2",
+ "trust-tasks-proof 0.48.1",
+ "trust-tasks-rs 0.46.3",
  "uuid",
 ]
 
@@ -468,11 +652,10 @@ dependencies = [
 
 [[package]]
 name = "affinidi-rdf-encoding"
-version = "0.1.11"
+version = "0.1.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cbcc5467f19e97fbe37821ff9075041775553be5c47d214f3f93797e7603064e"
+checksum = "7849754462c5a588d30c9579505b6930c7f305ee431323861902d5cbda7d4cc4"
 dependencies = [
- "serde",
  "serde_json",
  "sha2 0.11.3",
  "thiserror",
@@ -496,9 +679,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-secrets-resolver"
-version = "0.7.0"
+version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fef9697f6d8ab62094ec98fc8c22436c8d88850bb310aa2111940e6fec029efb"
+checksum = "40b3225f36afa1d5cbebcf5fe8993048d461c9695a98e0e4d89eb757698c02f0"
 dependencies = [
  "affinidi-crypto",
  "affinidi-encoding",
@@ -547,20 +730,58 @@ dependencies = [
 ]
 
 [[package]]
+name = "affinidi-task-utils"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5518bd20b1b5bf52253bf6ad91b451d6e42e7ef7694a4b404187f73e10e54c7e"
+dependencies = [
+ "affinidi-time",
+ "dashmap",
+ "serde",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "affinidi-tdk"
 version = "0.53.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "608d7fb08d072aee162fc41a6bb66a0fe55baaeb2663c26ebe881d50abff2496"
 dependencies = [
  "affinidi-crypto",
- "affinidi-data-integrity",
- "affinidi-did-authentication",
+ "affinidi-data-integrity 0.10.0",
+ "affinidi-did-authentication 0.5.0",
  "affinidi-did-common",
- "affinidi-did-resolver-cache-sdk",
+ "affinidi-did-resolver-cache-sdk 0.10.2",
  "affinidi-messaging-didcomm",
- "affinidi-messaging-sdk",
+ "affinidi-messaging-sdk 0.54.0",
  "affinidi-secrets-resolver",
- "affinidi-tdk-common",
+ "affinidi-tdk-common 0.9.0",
+ "clap",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "affinidi-tdk"
+version = "0.55.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b92bbe45c9c7bfa84169ce26e294116fb96a59e20f9051fb7313dc9c2276f45"
+dependencies = [
+ "affinidi-crypto",
+ "affinidi-data-integrity 0.11.1",
+ "affinidi-did-authentication 0.6.1",
+ "affinidi-did-common",
+ "affinidi-did-resolver-cache-sdk 0.11.5",
+ "affinidi-messaging-didcomm",
+ "affinidi-messaging-sdk 0.55.4",
+ "affinidi-secrets-resolver",
+ "affinidi-tdk-common 0.10.1",
  "affinidi-tsp",
  "clap",
  "rustls",
@@ -577,10 +798,10 @@ version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0a7bc27976859c2cbdc0b68bdc16de7e9516cc0ae9e5b9d5a77f45fb336e7cc4"
 dependencies = [
- "affinidi-data-integrity",
- "affinidi-did-authentication",
+ "affinidi-data-integrity 0.10.0",
+ "affinidi-did-authentication 0.5.0",
  "affinidi-did-common",
- "affinidi-did-resolver-cache-sdk",
+ "affinidi-did-resolver-cache-sdk 0.10.2",
  "affinidi-net-guard",
  "affinidi-secrets-resolver",
  "ahash",
@@ -601,13 +822,54 @@ dependencies = [
 ]
 
 [[package]]
-name = "affinidi-tsp"
-version = "0.6.0"
+name = "affinidi-tdk-common"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "427fbcd8bcc53893f7edea35918162ec6505e7edceb304b1100db36f82bde7a1"
+checksum = "3c5ecf146e934196e0bf26490b9b839ca74444cc5fea5d37e09243b3f517b624"
+dependencies = [
+ "affinidi-data-integrity 0.11.1",
+ "affinidi-did-authentication 0.6.1",
+ "affinidi-did-common",
+ "affinidi-did-resolver-cache-sdk 0.11.5",
+ "affinidi-net-guard",
+ "affinidi-secrets-resolver",
+ "ahash",
+ "apple-native-keyring-store",
+ "base64 0.23.1",
+ "dbus-secret-service-keyring-store",
+ "keyring-core",
+ "moka",
+ "reqwest",
+ "rustls",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "windows-native-keyring-store",
+]
+
+[[package]]
+name = "affinidi-time"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "faab9399a0800ce0a15b1345f6c4af906d94dcecf676c6b4778d242a266a115d"
+dependencies = [
+ "js-sys",
+ "serde",
+ "thiserror",
+ "time",
+]
+
+[[package]]
+name = "affinidi-tsp"
+version = "0.7.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "664c15a268b1ec3ecbbc5a5fd05ffeb076e37acde499294ee903279c68341bf5"
 dependencies = [
  "affinidi-did-common",
- "affinidi-did-resolver-cache-sdk",
+ "affinidi-did-resolver-cache-sdk 0.11.5",
  "affinidi-encoding",
  "blake2 0.11.0",
  "chacha20poly1305",
@@ -1676,7 +1938,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4c4f2972f79341450863419cf05074e69c482fe477d74871bf0f274bff936cd9"
 dependencies = [
  "affinidi-did-common",
- "didwebvh-rs",
+ "didwebvh-rs 0.8.6",
+ "serde_json",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "did-scid"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "727893ab1f7399b394bdfc942fda09e961dac3b863190ea80d92c3bbe7c4617e"
+dependencies = [
+ "affinidi-did-common",
+ "didwebvh-rs 0.11.1",
  "serde_json",
  "thiserror",
  "tracing",
@@ -1688,7 +1963,7 @@ version = "0.8.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b96c3abe371fb42dd5dcb0c124e45c8320d3f1c69e0ce0a4a61564261326a3a6"
 dependencies = [
- "affinidi-data-integrity",
+ "affinidi-data-integrity 0.10.0",
  "affinidi-did-common",
  "affinidi-secrets-resolver",
  "ahash",
@@ -1702,6 +1977,34 @@ dependencies = [
  "serde_json",
  "serde_json_canonicalizer",
  "serde_with",
+ "sha2 0.11.3",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "didwebvh-rs"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "526c801e40485ec09cc606b82e0ab7565e87c589476ec41842a211ac42461cb9"
+dependencies = [
+ "affinidi-data-integrity 0.11.1",
+ "affinidi-did-common",
+ "affinidi-encoding",
+ "affinidi-secrets-resolver",
+ "affinidi-time",
+ "ahash",
+ "async-trait",
+ "base58",
+ "futures-util",
+ "getrandom 0.4.4",
+ "percent-encoding",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_json_canonicalizer",
  "sha2 0.11.3",
  "thiserror",
  "tokio",
@@ -2370,12 +2673,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f512e325a1a71bf3273fb9b7fc9e5d96dac136fb4a95d0e6637001b12ea3e09"
 dependencies = [
  "aead 0.6.1",
+ "aes-gcm",
  "chacha20poly1305",
  "curve25519-dalek",
  "getrandom 0.4.4",
  "hkdf 0.13.0",
  "hybrid-array",
  "ml-kem",
+ "p256",
+ "p384",
+ "p521",
  "rand_core 0.10.1",
  "sha2 0.11.3",
  "sha3",
@@ -2911,12 +3218,41 @@ dependencies = [
  "fraction",
  "getrandom 0.3.4",
  "itoa",
- "jsonschema-regex",
- "jsonschema-value",
+ "jsonschema-regex 0.63.2",
+ "jsonschema-value 0.63.2",
  "num-cmp",
  "num-traits",
  "percent-encoding",
- "referencing",
+ "referencing 0.63.2",
+ "regex",
+ "serde",
+ "serde_json",
+ "strum",
+ "unicode-general-category",
+ "uuid-simd",
+]
+
+[[package]]
+name = "jsonschema"
+version = "0.64.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6721332ada72b7f5856796590e1b2f99983663135c59dd8e151989f4d7ecdb3"
+dependencies = [
+ "ahash",
+ "bytecount",
+ "data-encoding",
+ "email_address",
+ "fancy-regex",
+ "getrandom 0.3.4",
+ "itoa",
+ "jsonschema-regex 0.64.1",
+ "jsonschema-value 0.64.1",
+ "num-bigint",
+ "num-cmp",
+ "num-integer",
+ "num-traits",
+ "percent-encoding",
+ "referencing 0.64.1",
  "regex",
  "serde",
  "serde_json",
@@ -2935,6 +3271,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "jsonschema-regex"
+version = "0.64.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d513bd86526493cd60c1ff718e3d648289fb4f95e47f897bbecb1cae42d4ff2"
+dependencies = [
+ "regex-syntax",
+]
+
+[[package]]
 name = "jsonschema-value"
 version = "0.63.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2943,6 +3288,22 @@ dependencies = [
  "ahash",
  "bytecount",
  "fraction",
+ "getrandom 0.3.4",
+ "memchr",
+ "num-cmp",
+ "num-traits",
+ "serde_json",
+ "zmij",
+]
+
+[[package]]
+name = "jsonschema-value"
+version = "0.64.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "74afb691bf8e8dbd9b4aba7734be50012862ac330497c0d77df58509d48963db"
+dependencies = [
+ "ahash",
+ "bytecount",
  "getrandom 0.3.4",
  "memchr",
  "num-cmp",
@@ -3217,6 +3578,7 @@ dependencies = [
  "hybrid-array",
  "kem",
  "module-lattice",
+ "pkcs8",
  "rand_core 0.10.1",
  "sha3",
  "shake",
@@ -3932,6 +4294,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "referencing"
+version = "0.64.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eaa17476671ba3b2a03813bd53e8bc71bfa749a617abf5ab6f7fbdbbd6bbae63"
+dependencies = [
+ "ahash",
+ "fluent-uri",
+ "getrandom 0.3.4",
+ "hashbrown 0.17.2",
+ "itoa",
+ "micromap",
+ "parking_lot",
+ "percent-encoding",
+ "serde_json",
+]
+
+[[package]]
 name = "regex"
 version = "1.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3989,6 +4368,7 @@ dependencies = [
  "bytes",
  "encoding_rs",
  "futures-core",
+ "futures-util",
  "h2",
  "http",
  "http-body",
@@ -4010,12 +4390,14 @@ dependencies = [
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tower",
  "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wasm-streams",
  "web-sys",
 ]
 
@@ -5223,6 +5605,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "trust-tasks-build"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8639bba3e345e2311a8affc864c9338c8c4b91d578c8d08b26276081d9f4d6ba"
+dependencies = [
+ "anyhow",
+ "heck",
+ "prettyplease",
+ "proc-macro2",
+ "quote",
+ "schemars 0.8.22",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "syn 2.0.119",
+ "toml",
+ "typify",
+]
+
+[[package]]
 name = "trust-tasks-capability-client"
 version = "0.44.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5232,7 +5634,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.44.4",
  "uuid",
 ]
 
@@ -5243,9 +5645,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0686a19c2e22e57c8df7eb0531db0fe52b0b04f061646d55de6344cecd8f9254"
 dependencies = [
  "affinidi-crypto",
- "affinidi-data-integrity",
+ "affinidi-data-integrity 0.10.0",
  "affinidi-did-common",
- "affinidi-did-resolver-cache-sdk",
+ "affinidi-did-resolver-cache-sdk 0.10.2",
  "affinidi-encoding",
  "async-trait",
  "chrono",
@@ -5253,7 +5655,27 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.44.4",
+]
+
+[[package]]
+name = "trust-tasks-proof"
+version = "0.48.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "239d92394586264f04fd72ac6d1b7299bc4a4a4f507dc5cd48ad591c5171b821"
+dependencies = [
+ "affinidi-crypto",
+ "affinidi-data-integrity 0.11.1",
+ "affinidi-did-common",
+ "affinidi-did-resolver-cache-sdk 0.11.5",
+ "affinidi-encoding",
+ "affinidi-time",
+ "async-trait",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "trust-tasks-rs 0.46.3",
 ]
 
 [[package]]
@@ -5264,7 +5686,23 @@ checksum = "b33b502c5bbc8b923e91d978b178940fe5d9bd5a9d40faaf8dc3c040dca27fd6"
 dependencies = [
  "async-trait",
  "chrono",
- "jsonschema",
+ "jsonschema 0.63.2",
+ "regress 0.12.0",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "thiserror",
+]
+
+[[package]]
+name = "trust-tasks-rs"
+version = "0.46.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "54d04c22f9481308845aa0bfb6a8fa33e7bcd7054f2b199f976272f2f8e07db6"
+dependencies = [
+ "affinidi-time",
+ "async-trait",
+ "jsonschema 0.64.1",
  "regress 0.12.0",
  "serde",
  "serde_json",
@@ -5274,16 +5712,15 @@ dependencies = [
 
 [[package]]
 name = "trust-tasks-tsp"
-version = "0.45.0"
+version = "0.48.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f9336f917ec20b1e87f963cd4634c32ba6f379ae93289bf70d9d4c50b07c92f"
+checksum = "fb1c8279164131395ec8905e0cf72850898ef31c6ce0814c6ba4b8b9ed8314a1"
 dependencies = [
  "affinidi-tsp",
- "chrono",
  "serde",
  "serde_json",
  "thiserror",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.46.3",
 ]
 
 [[package]]
@@ -5530,8 +5967,8 @@ checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 name = "vta-agent-memory"
 version = "0.8.4"
 dependencies = [
- "affinidi-did-resolver-cache-sdk",
- "affinidi-tdk",
+ "affinidi-did-resolver-cache-sdk 0.10.2",
+ "affinidi-tdk 0.53.1",
  "anyhow",
  "base64 0.23.1",
  "chrono",
@@ -5558,7 +5995,7 @@ dependencies = [
  "tracing-subscriber",
  "unicode-normalization",
  "url",
- "vta-sdk",
+ "vta-sdk 0.109.0",
  "vti-secrets",
 ]
 
@@ -5569,19 +6006,62 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6fdde96ab4a488c2c048e7e75528f1925e6e6e8ca286e0dc70e6c5a064c095c"
 dependencies = [
  "affinidi-crypto",
- "affinidi-data-integrity",
+ "affinidi-data-integrity 0.10.0",
  "affinidi-did-common",
- "affinidi-did-resolver-cache-sdk",
+ "affinidi-did-resolver-cache-sdk 0.10.2",
  "affinidi-did-resolver-traits",
  "affinidi-messaging-core",
  "affinidi-messaging-delivery",
  "affinidi-messaging-didcomm",
- "affinidi-messaging-sdk",
  "affinidi-openid4vci",
  "affinidi-openid4vp",
  "affinidi-secrets-resolver",
  "affinidi-status-list",
- "affinidi-tdk",
+ "affinidi-tdk 0.53.1",
+ "async-trait",
+ "base64 0.23.1",
+ "chrono",
+ "curve25519-dalek",
+ "dirs",
+ "ed25519-dalek",
+ "futures-util",
+ "getrandom 0.4.4",
+ "multibase",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "trust-tasks-rs 0.44.4",
+ "url",
+ "uuid",
+ "vta-signing 0.1.2",
+ "vti-specs 0.25.1",
+]
+
+[[package]]
+name = "vta-sdk"
+version = "0.109.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26301c38b719a85d18d90eefad01e95a4b810dc6202f51349a749d1222200f66"
+dependencies = [
+ "affinidi-crypto",
+ "affinidi-data-integrity 0.11.1",
+ "affinidi-did-common",
+ "affinidi-did-resolver-cache-sdk 0.11.5",
+ "affinidi-did-resolver-traits",
+ "affinidi-messaging-core",
+ "affinidi-messaging-delivery",
+ "affinidi-messaging-didcomm",
+ "affinidi-messaging-sdk 0.55.4",
+ "affinidi-openid4vci",
+ "affinidi-openid4vp",
+ "affinidi-secrets-resolver",
+ "affinidi-status-list",
+ "affinidi-tdk 0.55.0",
+ "affinidi-time",
  "affinidi-vc",
  "apple-native-keyring-store",
  "async-trait",
@@ -5605,12 +6085,12 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.46.3",
  "trust-tasks-tsp",
  "url",
  "uuid",
- "vta-signing",
- "vti-specs",
+ "vta-signing 0.3.1",
+ "vti-specs 0.29.0",
  "windows-native-keyring-store",
  "zeroize",
 ]
@@ -5632,16 +6112,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "vta-signing"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec62eaa1929a9dd003fb8d7f6743a33516a5f585d616dda90108c137d22fa36e"
+dependencies = [
+ "base64 0.23.1",
+ "ed25519-dalek",
+ "ml-dsa",
+ "multibase",
+ "p256",
+ "serde_json",
+ "serde_json_canonicalizer",
+ "sha2 0.11.3",
+ "zeroize",
+]
+
+[[package]]
 name = "vti-common"
 version = "0.79.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b5231a57351262bafe43b1489d8e030ce542c7946a93365269ae2a14a7fe1de4"
 dependencies = [
- "affinidi-did-resolver-cache-sdk",
+ "affinidi-did-resolver-cache-sdk 0.10.2",
  "affinidi-messaging-core",
  "affinidi-messaging-delivery",
  "affinidi-secrets-resolver",
- "affinidi-tdk",
+ "affinidi-tdk 0.53.1",
  "async-trait",
  "axum",
  "axum-extra",
@@ -5669,9 +6166,9 @@ dependencies = [
  "tokio-util",
  "tracing",
  "trust-tasks-capability-client",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.44.4",
  "uuid",
- "vta-sdk",
+ "vta-sdk 0.103.0",
  "zeroize",
 ]
 
@@ -5692,7 +6189,7 @@ dependencies = [
  "sha2 0.11.3",
  "tokio",
  "tracing",
- "vta-sdk",
+ "vta-sdk 0.103.0",
  "vti-common",
  "zeroize",
 ]
@@ -5703,12 +6200,27 @@ version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d4ca102f8e67b0641b11506fcbb7b7fbb0e4eeb668339d47eecd60e161f3b7d"
 dependencies = [
- "trust-tasks-rs",
- "vti-specs-core",
- "vti-specs-hcp",
- "vti-specs-rooms",
- "vti-specs-vta",
- "vti-specs-vtc",
+ "trust-tasks-rs 0.44.4",
+ "vti-specs-core 0.9.0",
+ "vti-specs-hcp 0.4.1",
+ "vti-specs-rooms 0.13.1",
+ "vti-specs-vta 0.17.0",
+ "vti-specs-vtc 0.13.0",
+ "vti-specs-vtn",
+]
+
+[[package]]
+name = "vti-specs"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "da5a16fa8ef84a25fbca79843bdaac7fa4f1341859a67f1e4ff3ab8182f7953c"
+dependencies = [
+ "trust-tasks-rs 0.46.3",
+ "vti-specs-core 0.12.0",
+ "vti-specs-hcp 0.6.1",
+ "vti-specs-rooms 0.15.1",
+ "vti-specs-vta 0.21.0",
+ "vti-specs-vtc 0.14.1",
  "vti-specs-vtn",
 ]
 
@@ -5718,8 +6230,18 @@ version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "811946699a2a28aa35cdc7473db9c8fc6a0ec87cc422951d213fc6c77bd3408a"
 dependencies = [
- "trust-tasks-build",
- "trust-tasks-rs",
+ "trust-tasks-build 0.3.2",
+ "trust-tasks-rs 0.44.4",
+]
+
+[[package]]
+name = "vti-specs-core"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0937ddae93d3c9aa2213007d971c97d6a37d828b344a710eab2080ec07fac1a5"
+dependencies = [
+ "trust-tasks-build 0.4.2",
+ "trust-tasks-rs 0.46.3",
 ]
 
 [[package]]
@@ -5728,8 +6250,18 @@ version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fe3bf3529e7d98775e1dfed2ed8e8134e9febf25b7d7ec683c7bcb320b19b5be"
 dependencies = [
- "trust-tasks-build",
- "trust-tasks-rs",
+ "trust-tasks-build 0.3.2",
+ "trust-tasks-rs 0.44.4",
+]
+
+[[package]]
+name = "vti-specs-hcp"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8015b2f8dd01b362b240ed51b59368307d19e871f11430003611780a6858583d"
+dependencies = [
+ "trust-tasks-build 0.4.2",
+ "trust-tasks-rs 0.46.3",
 ]
 
 [[package]]
@@ -5738,8 +6270,18 @@ version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c7aed2ad1c03e821887ad16bbfcbf4c25fd23deab7a6b1e03a6f980b882a0f0"
 dependencies = [
- "trust-tasks-build",
- "trust-tasks-rs",
+ "trust-tasks-build 0.3.2",
+ "trust-tasks-rs 0.44.4",
+]
+
+[[package]]
+name = "vti-specs-rooms"
+version = "0.15.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1344cd8eecd11ab8835b5ffd60835cc51512c25e36c71d214a385adbc42f71e"
+dependencies = [
+ "trust-tasks-build 0.4.2",
+ "trust-tasks-rs 0.46.3",
 ]
 
 [[package]]
@@ -5748,8 +6290,18 @@ version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b86adcc333ca92e587266a4be6d214a9985ad77a90164c54d480a713cd149876"
 dependencies = [
- "trust-tasks-build",
- "trust-tasks-rs",
+ "trust-tasks-build 0.3.2",
+ "trust-tasks-rs 0.44.4",
+]
+
+[[package]]
+name = "vti-specs-vta"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "06299f18436c77f62a600a1af83774bbe912e9e46f15934615c433064ec57526"
+dependencies = [
+ "trust-tasks-build 0.4.2",
+ "trust-tasks-rs 0.46.3",
 ]
 
 [[package]]
@@ -5758,8 +6310,18 @@ version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c98bd6f3f4de5fa76c1127b9f20e143495d31d6dfd63d523be42d3bdf5fd3dfa"
 dependencies = [
- "trust-tasks-build",
- "trust-tasks-rs",
+ "trust-tasks-build 0.3.2",
+ "trust-tasks-rs 0.44.4",
+]
+
+[[package]]
+name = "vti-specs-vtc"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5991c97d111050401e5e441558113d985c6fd76732af4f8b347e9e3a2bb69ee"
+dependencies = [
+ "trust-tasks-build 0.4.2",
+ "trust-tasks-rs 0.46.3",
 ]
 
 [[package]]
@@ -5768,8 +6330,8 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6454b41b184434d7d690e47349b07df21f328e304f6da5aff2d6915d64fabad7"
 dependencies = [
- "trust-tasks-build",
- "trust-tasks-rs",
+ "trust-tasks-build 0.3.2",
+ "trust-tasks-rs 0.44.4",
 ]
 
 [[package]]
@@ -5859,6 +6421,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "wasm-streams"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d1ec4f6517c9e11ae630e200b2b65d193279042e28edd4a2cda233e46670bbb"
+dependencies = [
+ "futures-util",
+ "js-sys",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]
