@@ -827,7 +827,9 @@ impl Store {
         }
     }
 
-    /// The live value and version at `key`, unchecked.
+    /// The live value and version at `key`, unchecked. `memory_get_for` sends
+    /// `get/0.2`; see [`decode_page`] for why.
+    #[expect(deprecated)]
     async fn get_raw(&self, key: &str) -> anyhow::Result<Option<(String, u64)>> {
         let resp = self
             .client
@@ -964,6 +966,11 @@ pub fn purpose_refused(e: &VtaError, purpose: &str) -> Option<String> {
 type Page = (Vec<(String, String, u64)>, Option<String>);
 
 /// Decode one `list/0.3` response into a [`Page`].
+///
+/// vta-sdk marks `list/0.3` and `get/0.2` superseded by versions that add each
+/// item's `writer`, which only a newer VTA serves. This store does not use the
+/// writer, so it keeps the versions every VTA it works with answers.
+#[expect(deprecated)]
 fn decode_page(resp: Value) -> anyhow::Result<Page> {
     let page: list_spec::Response = serde_json::from_value(resp)?;
     let mut entries = Vec::with_capacity(page.items.len());
